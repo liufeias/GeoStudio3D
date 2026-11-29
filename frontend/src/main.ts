@@ -1,22 +1,26 @@
 /**
  * @file main.ts
- * @brief GeoStudio 3D 任意多期测绘点云、独立多通道可视化、三角网编辑与土方放坡主应用控制器
+ * @brief GeoStudio 3D 主应用控制器（多期点云三角网 + AutoCAD PLINE/3DPOLY 引擎 + 土方放坡全闭环）
  *
- * 本次完整功能集成与交互健壮性提升：
- *   1. 【全通道独立显示与三维立体控制】：
- *      - 分别绑定并实时同步：三维实体表面、三角网真实拓扑格网线、独立抗锯齿等高线（及计曲线/首曲线间距）、
- *        三维立体浮雕光照 (Hillshade)、点云全局开关与 EDL 眼罩光照、三维工程基准网格、高程垂直夸张倍率
- *        (1.0x ~ 5.0x) 以及 3D 自由透视 / 2D 平面正射俯视一键切换；
- *      - 智能交互提示：当用户关闭三维实体表面后调整设色方案、或将表面/格网/等高线全部隐藏时，状态栏给出
- *        清晰的中文引导提示，杜绝“操作看似无效”的困惑体验。
- *   2. 【任意期数土方数据批量导入与统一坐标对齐】：
- *      - 支持单选或一次批量多选任意数量的 `.dat` / `.txt` / `.csv` 文件，由 C++ 内核自动对齐至全局统一主
- *        RTC 原点，同步更新真实大地等高线基准 `rtcZ` 与联合高程色带极值；
- *      - 单期导入失败自动回滚内核槽位与显存图层，保证状态 100% 一致不残留僵尸期数。
- *   3. 【任意期数交互编辑 + 任意两期精确土方算量 + 任意原地面多级放坡】：
- *      - 完整驱动 7 大拓扑编辑工具与 Ctrl+Z / Ctrl+Y 增量撤销重做；
- *      - 支持从已导入的任意多期中自由挑选两期进行三棱柱布尔叠加精确算量或网格微分快速估算；
- *      - 支持基于任意选定期数作为原地面生成向内/向外多级边坡、马道、坡脚线与原地面无缝缝合地形。
+ * 企业级业务与交互特性总览：
+ *   1. 【全兼容 AutoCAD 操作体验】：
+ *      - 键盘无缝直输：在三维视口中直接键入 `PL` / `PLINE` / `3P` / `3DPOLY`、关键字 (`A/L/C/U/E/T`)、
+ *        坐标 (`E,N,H` / `@dE,dN` / `@距离<角度`) 或直接距离数值，自动聚焦命令行并响应；
+ *      - 经典热键：`Enter` / `Space` 提交命令或重复上一次绘图命令，`Esc` 取消当前命令或弹窗，
+ *        `F8` 切换正交模式，`F3` 切换端点/节点/中点对象捕捉，`Ctrl+Z` / `Ctrl+Y` 撤销重做三角网；
+ *      - 画布右键在绘图时直接确认完成绘制（与 AutoCAD 一致），同时全局拦截浏览器原生右键菜单。
+ *   2. 【三大高程采集模式与 PLINE -> 3DPOLY 双向协同】：
+ *      - 3DPOLY 绘制与 PLINE 转 3DPOLY 均完整支持：
+ *          (a) 从任意指定期数三角网数据自动采集高程（支持长边地形贴合加密）；
+ *          (b) 指定统一大地高程 H；
+ *          (c) 逐节点手动输入高程（每个节点实时显示三角网参考高程，可一键切换采样期数、
+ *              一键采三角网高程或手动输入精确值，并支持回退上一节点与剩余节点一键全采三角网）。
+ *   3. 【CAD 矢量线直接赋能土方工程核心算量与建模】：
+ *      - 闭合 `PLINE` / `3DPOLY` -> 一键设为“两期土方算量范围线 (ROI)”；
+ *      - 开放或闭合 `PLINE` / `3DPOLY` -> 一键嵌入当前编辑期三角网作为强制特征线/断裂线
+ *        （`3DPOLY` 自动保留其真实三维高程嵌入，`PLINE` 支持贴合原地形或保留自身标高）；
+ *      - 闭合 `PLINE` / `3DPOLY` -> 一键平滑裁剪当前编辑期三角网外边界；
+ *      - 闭合 `PLINE` / `3DPOLY` -> 一键设为“多级放坡设计基准轮廓”（支持 3DPOLY 变高程放坡）。
  */
 
 import {
@@ -24,6 +28,14 @@ import {
   frontendLogger,
   IGeoKernelBridge,
 } from './bridge/kernel_bridge';
+import { CadCommandEngine, CadCommandLogEntry } from './cad/cad_command_engine';
+import {
+  CadCommandKeyword,
+  CadConvertTo3DOptions,
+  CadElevationMode,
+  CadStepElevationRequest,
+  computeEntityMetrics,
+} from './cad/cad_types';
 import {
   GeoViewport3D,
   ViewportCameraMode,
@@ -51,7 +63,7 @@ type EditorToolMode =
   | 'grading-poly';
 
 /**
- * 提取跨平台文件路径中的短文件名
+ * 从跨平台完整文件路径中提取短文件名（自动兼容 Windows 反斜杠与 POSIX 正斜杠）
  */
 function extractShortFileName(filePath: string): string {
   const normalized = filePath.replace(/\\/g, '/');
@@ -60,7 +72,7 @@ function extractShortFileName(filePath: string): string {
 }
 
 /**
- * 去除文件扩展名作为默认期数名称后缀
+ * 去除文件扩展名，用于自动生成清晰直观的期数默认名称
  */
 function stripFileExtension(fileName: string): string {
   const dot = fileName.lastIndexOf('.');
@@ -70,8 +82,9 @@ function stripFileExtension(fileName: string): string {
 class GeoStudioApplication {
   private readonly bridge: IGeoKernelBridge;
   private readonly viewport: GeoViewport3D;
+  private readonly cadEngine: CadCommandEngine;
 
-  // 任意期数工程数据有序列表
+  // 任意期数工程数据有序集合（按导入顺序维护，支持动态增删任意期数）
   private readonly periods: PeriodRecord[] = [];
   private nextPeriodDisplaySeq = 1;
   private masterRtcOrigin: [number, number, number] | null = null;
@@ -79,17 +92,26 @@ class GeoStudioApplication {
   private globalMaxZ = 120;
   private isImportBusy = false;
 
-  // 当前选中的交互编辑目标期数、两期算量期数与放坡基准期数
+  // 当前选中的编辑目标期、两期算量基准/对比期、放坡基准原地面期与 CAD 采样期
   private activeEditSlot: SlotId | null = null;
   private selectedEwBaseSlot: SlotId | null = null;
   private selectedEwTargetSlot: SlotId | null = null;
   private selectedGradingBaseSlot: SlotId | null = null;
+  private selectedCadTinSlot: SlotId | null = null;
+
+  // 绑定至工程算量与放坡功能的 CAD 矢量实体 ID
+  private activeRoiEntityId: string | null = null;
+  private activeGradingEntityId: string | null = null;
+  private pendingConvertEntityId: string | null = null;
 
   private activeTool: EditorToolMode = 'orbit';
   private draftVertices: Array<[number, number, number]> = [];
   private customGradingPolygon: Array<[number, number, number]> = [];
 
-  // 默认三级放坡参数配置
+  private lastMouseClientX = 0;
+  private lastMouseClientY = 0;
+
+  // 默认三级边坡参数配置（支持用户在右侧面板动态增删任意级数）
   private gradingStages: SlopeStageSpec[] = [
     { stageHeight: 6.0, slopeRatio: 1.5, bermWidth: 2.0, bermSlopeRatio: -0.02 },
     { stageHeight: 6.0, slopeRatio: 1.75, bermWidth: 2.0, bermSlopeRatio: -0.02 },
@@ -104,15 +126,21 @@ class GeoStudioApplication {
     void frontendLogger.initWithBridge(this.bridge);
 
     this.viewport = new GeoViewport3D(canvas, this.bridge);
+    this.cadEngine = this.createCadEngine();
+
     this.bindViewportEvents();
     this.bindUiEvents();
+    this.bindCadAndKeyboardEvents();
     this.syncInitialDisplayControlsToViewport();
     this.renderPeriodLayersList();
     this.syncAllPeriodSelectors();
+    this.renderCadEntitiesList();
     this.renderGradingStagesList();
     this.startHudMonitor();
 
-    this.setStatus(`内核连接就绪 (${this.bridge.backendName}) — 支持任意多期土方数据与独立图层显示`);
+    this.setStatus(
+      `内核就绪 (${this.bridge.backendName}) — 可导入多期 .dat 或键入 PLINE / 3DPOLY 绘线`
+    );
     frontendLogger.info(
       'APP',
       () => `GeoStudio 3D 主应用初始化完毕 | 后端: ${this.bridge.backendName}`
@@ -120,7 +148,7 @@ class GeoStudioApplication {
   }
 
   /**
-   * 安装全局右键防护与未捕获异常诊断钩子
+   * 安装全局浏览器默认右键菜单防护与未处理异常诊断日志钩子
    */
   private installGlobalProtectionAndErrorHooks(): void {
     const blockContextMenu = (event: MouseEvent): void => {
@@ -132,19 +160,882 @@ class GeoStudioApplication {
     window.addEventListener('error', (ev: ErrorEvent) => {
       frontendLogger.error(
         'GLOBAL',
-        () => `捕获未处理窗口异常: ${ev.message} (${ev.filename}:${ev.lineno}:${ev.colno})`,
+        () => `未处理窗口异常: ${ev.message} (${ev.filename}:${ev.lineno}:${ev.colno})`,
         ev.error
       );
     });
 
     window.addEventListener('unhandledrejection', (ev: PromiseRejectionEvent) => {
-      frontendLogger.error('GLOBAL', '捕获未处理异步 Promise 拒绝异常', ev.reason);
+      frontendLogger.error('GLOBAL', '未处理异步 Promise 拒绝异常', ev.reason);
     });
   }
 
-  /**
-   * 启动时将 HTML 控件初始状态一次性严格同步到三维视口，确保 UI 与渲染管线 100% 一致
-   */
+  // ============================================================================
+  // 一、AutoCAD PLINE / 3DPOLY 命令引擎初始化与宿主回调桥接
+  // ============================================================================
+
+  private createCadEngine(): CadCommandEngine {
+    return new CadCommandEngine({
+      getRtcOrigin: () => this.masterRtcOrigin ?? [0, 0, 0],
+      getActiveTinSlot: () => this.selectedCadTinSlot ?? this.activeEditSlot,
+      getFallbackLocalZ: () => {
+        if (this.periods.length > 0) {
+          return 0.5 * (this.globalMinZ + this.globalMaxZ);
+        }
+        return 0.0;
+      },
+      getSnapRadiusWorld: () => this.viewport.getWorldSnapRadius(),
+      queryTinElevation: (slot, localX, localY) =>
+        this.bridge.queryElevationAt(slot, localX, localY),
+      onLog: (entry) => this.appendCadCommandLog(entry),
+      onPromptChanged: (promptText, keywords, activeCmd) =>
+        this.updateCadPromptBar(promptText, keywords, activeCmd),
+      onPreviewChanged: (preview) => {
+        this.viewport.setCadPreview(preview);
+        this.updateCadCursorHud(preview.active ? preview.cursorHudText : '');
+      },
+      onSnapChanged: (snap) => {
+        this.viewport.setCadSnapIndicator(snap);
+      },
+      onEntitiesChanged: () => {
+        this.cleanupDeletedEntityBindings();
+        this.syncCadEntitiesToViewport();
+        this.renderCadEntitiesList();
+        this.updateBusinessBindingBadges();
+      },
+      onStepElevationPrompt: (req) => this.renderStepElevationFloatingPanel(req),
+      onFocusVertexChanged: (pos) => this.viewport.setCadFocusVertex(pos),
+      onModeFlagsChanged: (flags) => {
+        const rtcZ = this.masterRtcOrigin ? this.masterRtcOrigin[2] : 0;
+        const cfg = this.cadEngine?.getDrawElevationConfig();
+        const fallbackLocalZ =
+          cfg && cfg.mode === 'uniform'
+            ? cfg.uniformGlobalZ - rtcZ
+            : this.periods.length > 0
+              ? 0.5 * (this.globalMinZ + this.globalMaxZ)
+              : 0.0;
+        this.viewport.setCadDrawingActive(flags.drawingActive, fallbackLocalZ);
+
+        const orthoBtn = document.getElementById('btn-cad-ortho');
+        if (orthoBtn) {
+          orthoBtn.classList.toggle('active', flags.ortho);
+          orthoBtn.textContent = `F8 正交: ${flags.ortho ? '开' : '关'}`;
+        }
+        const osnapBtn = document.getElementById('btn-cad-osnap');
+        if (osnapBtn) {
+          osnapBtn.classList.toggle('active', flags.osnap);
+          osnapBtn.textContent = `F3 捕捉: ${flags.osnap ? '开' : '关'}`;
+        }
+        if (!flags.drawingActive) {
+          this.updateCadCursorHud('');
+        }
+      },
+    });
+  }
+
+  private appendCadCommandLog(entry: CadCommandLogEntry): void {
+    const box = document.getElementById('cad-cmd-history');
+    if (!box) return;
+    const line = document.createElement('div');
+    line.className = `cad-log-line ${entry.type}`;
+    line.textContent = `[${entry.timestamp}] ${entry.text}`;
+    box.appendChild(line);
+    // 严格限制命令行历史 DOM 节点上限，确保长时间高频绘图零内存泄漏
+    while (box.children.length > 120) {
+      box.removeChild(box.firstChild as ChildNode);
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+
+  private updateCadPromptBar(
+    promptText: string,
+    keywords: CadCommandKeyword[],
+    activeCommandName: string | null
+  ): void {
+    const badge = document.getElementById('cad-cmd-active-badge');
+    if (badge) {
+      badge.textContent = activeCommandName ?? '就绪';
+      badge.classList.toggle('running', activeCommandName !== null);
+    }
+
+    const promptEl = document.getElementById('cad-cmd-prompt-text');
+    if (promptEl) {
+      promptEl.textContent = promptText;
+    }
+
+    const plineBtn = document.getElementById('btn-cmd-pline');
+    const poly3dBtn = document.getElementById('btn-cmd-3dpoly');
+    plineBtn?.classList.toggle('active', activeCommandName === 'PLINE');
+    poly3dBtn?.classList.toggle('active', activeCommandName === '3DPOLY');
+
+    const kwContainer = document.getElementById('cad-cmd-keywords');
+    if (kwContainer) {
+      kwContainer.innerHTML = '';
+      for (const kw of keywords) {
+        const pill = document.createElement('button');
+        pill.className = 'cad-kw-pill';
+        pill.textContent = kw.label;
+        pill.title = kw.hint;
+        pill.addEventListener('click', () => {
+          void this.cadEngine.triggerKeyword(kw.key);
+        });
+        kwContainer.appendChild(pill);
+      }
+    }
+  }
+
+  private updateCadCursorHud(text: string): void {
+    const hud = document.getElementById('cad-cursor-hud');
+    const container = document.querySelector('.viewport-container');
+    if (!hud || !container) return;
+
+    if (!text) {
+      hud.style.display = 'none';
+      return;
+    }
+    const rect = container.getBoundingClientRect();
+    const x = Math.max(12, Math.min(rect.width - 280, this.lastMouseClientX - rect.left + 16));
+    const y = Math.max(12, Math.min(rect.height - 64, this.lastMouseClientY - rect.top - 30));
+    hud.style.left = `${x}px`;
+    hud.style.top = `${y}px`;
+    hud.textContent = text;
+    hud.style.display = 'block';
+  }
+
+  private renderStepElevationFloatingPanel(req: CadStepElevationRequest | null): void {
+    const panel = document.getElementById('cad-step-elev-panel');
+    if (!panel) return;
+
+    if (!req) {
+      panel.style.display = 'none';
+      return;
+    }
+
+    panel.style.display = 'flex';
+    const titleEl = document.getElementById('step-elev-title');
+    const progEl = document.getElementById('step-elev-progress');
+    const coordsEl = document.getElementById('step-elev-coords');
+    const tinValEl = document.getElementById('step-elev-tin-val');
+    const inpEl = document.getElementById('inp-step-global-z') as HTMLInputElement | null;
+    const allTinBtn = document.getElementById('btn-step-all-tin') as HTMLButtonElement | null;
+    const prevBtn = document.getElementById('btn-step-prev') as HTMLButtonElement | null;
+    const stepTinSel = document.getElementById('sel-step-tin-slot') as HTMLSelectElement | null;
+
+    if (titleEl) titleEl.textContent = req.title;
+    if (progEl) {
+      progEl.textContent =
+        req.totalVertices !== null
+          ? `节点 ${req.vertexIndex + 1} / ${req.totalVertices}`
+          : `第 ${req.vertexIndex + 1} 节点`;
+    }
+    if (coordsEl) {
+      coordsEl.textContent = `大地坐标: E = ${req.geodeticE.toFixed(3)} m, N = ${req.geodeticN.toFixed(3)} m`;
+    }
+    if (tinValEl) {
+      tinValEl.textContent =
+        req.sampledTinGlobalZ !== null
+          ? `三角网高程: ${req.sampledTinGlobalZ.toFixed(3)} m`
+          : '三角网高程: 该点位于三角网外';
+    }
+    if (stepTinSel && req.sampledSlot !== null) {
+      stepTinSel.value = String(req.sampledSlot);
+    }
+    if (allTinBtn) {
+      allTinBtn.style.display = req.source === 'convert_pline' ? 'inline-block' : 'none';
+    }
+    if (prevBtn) {
+      prevBtn.disabled = req.source === 'convert_pline' && req.vertexIndex === 0;
+    }
+    if (inpEl) {
+      inpEl.value = req.suggestedGlobalZ.toFixed(3);
+      // 自动聚焦并选中输入框数值，测量员可直接敲入高程按 Enter，或直接按 T 键一键采三角网高程
+      window.setTimeout(() => {
+        inpEl.focus();
+        inpEl.select();
+      }, 0);
+    }
+  }
+
+  private syncCadEntitiesToViewport(): void {
+    this.viewport.syncCadEntities(
+      this.cadEngine.getEntities(),
+      this.cadEngine.getSelectedEntityId(),
+      this.activeRoiEntityId,
+      this.activeGradingEntityId
+    );
+  }
+
+  private cleanupDeletedEntityBindings(): void {
+    if (this.activeRoiEntityId && !this.cadEngine.getEntityById(this.activeRoiEntityId)) {
+      this.activeRoiEntityId = null;
+    }
+    if (
+      this.activeGradingEntityId &&
+      !this.cadEngine.getEntityById(this.activeGradingEntityId)
+    ) {
+      this.activeGradingEntityId = null;
+      this.customGradingPolygon = [];
+      this.viewport.updateGradingOverlayLines([], []);
+    }
+  }
+
+  private updateBusinessBindingBadges(): void {
+    const roiLbl = document.getElementById('lbl-ew-roi-status');
+    const clearRoiBtn = document.getElementById('btn-clear-ew-roi');
+    const roiEnt = this.activeRoiEntityId
+      ? this.cadEngine.getEntityById(this.activeRoiEntityId)
+      : undefined;
+    if (roiLbl) {
+      roiLbl.textContent = roiEnt
+        ? `算量范围(ROI): ${roiEnt.name}`
+        : '算量范围: 全部重叠区域';
+    }
+    if (clearRoiBtn) {
+      clearRoiBtn.style.display = roiEnt ? 'inline-block' : 'none';
+    }
+
+    const grLbl = document.getElementById('lbl-grade-poly-status');
+    const clearGrBtn = document.getElementById('btn-clear-grade-poly');
+    const grEnt = this.activeGradingEntityId
+      ? this.cadEngine.getEntityById(this.activeGradingEntityId)
+      : undefined;
+    if (grLbl) {
+      if (grEnt) {
+        grLbl.textContent = `设计轮廓: ${grEnt.name}`;
+      } else if (this.customGradingPolygon.length >= 3) {
+        grLbl.textContent = `设计轮廓: 自定义 ${this.customGradingPolygon.length} 边形`;
+      } else {
+        grLbl.textContent = '设计轮廓: 默认场地矩形';
+      }
+    }
+    if (clearGrBtn) {
+      clearGrBtn.style.display =
+        grEnt || this.customGradingPolygon.length >= 3 ? 'inline-block' : 'none';
+    }
+  }
+
+  // ============================================================================
+  // 二、CAD 命令行、快捷键、逐节点浮窗与 PLINE 转 3DPOLY 弹窗事件绑定
+  // ============================================================================
+
+  private bindCadAndKeyboardEvents(): void {
+    const startPline = (): void => {
+      this.switchTool('orbit');
+      this.cadEngine.startPlineCommand();
+      (document.getElementById('cad-cmd-input') as HTMLInputElement | null)?.focus();
+    };
+    const start3DPoly = (): void => {
+      this.switchTool('orbit');
+      this.cadEngine.start3DPolyCommand();
+      (document.getElementById('cad-cmd-input') as HTMLInputElement | null)?.focus();
+    };
+
+    document.getElementById('btn-cmd-pline')?.addEventListener('click', startPline);
+    document.getElementById('btn-panel-pline')?.addEventListener('click', startPline);
+    document.getElementById('btn-cmd-3dpoly')?.addEventListener('click', start3DPoly);
+    document.getElementById('btn-panel-3dpoly')?.addEventListener('click', start3DPoly);
+
+    document.getElementById('btn-clear-cad')?.addEventListener('click', () => {
+      if (this.cadEngine.getEntities().length === 0) return;
+      if (window.confirm('确定清空全部已绘制的 PLINE / 3DPOLY 矢量多段线吗？')) {
+        this.cadEngine.clearAllEntities();
+      }
+    });
+
+    // F8 正交与 F3 对象捕捉状态切换按钮
+    document.getElementById('btn-cad-ortho')?.addEventListener('click', () => {
+      this.cadEngine.toggleOrtho();
+    });
+    document.getElementById('btn-cad-osnap')?.addEventListener('click', () => {
+      this.cadEngine.toggleOsnap();
+    });
+
+    // 绘图高程采集方式配置
+    document.getElementById('sel-cad-elev-mode')?.addEventListener('change', (e) => {
+      const mode = (e.target as HTMLSelectElement).value as CadElevationMode;
+      this.cadEngine.setDrawElevationMode(mode);
+    });
+    document.getElementById('sel-cad-tin-slot')?.addEventListener('change', (e) => {
+      const val = Number.parseInt((e.target as HTMLSelectElement).value, 10);
+      this.selectedCadTinSlot = Number.isInteger(val) ? val : null;
+      this.cadEngine.setTinSampleSlot(this.selectedCadTinSlot);
+    });
+    document.getElementById('num-cad-uniform-z')?.addEventListener('change', (e) => {
+      const h = Number.parseFloat((e.target as HTMLInputElement).value);
+      if (Number.isFinite(h)) {
+        this.cadEngine.setUniformGlobalElevation(h);
+      }
+    });
+
+    // AutoCAD 命令行输入框回车与空格提交
+    const cmdInput = document.getElementById('cad-cmd-input') as HTMLInputElement | null;
+    cmdInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        const text = cmdInput.value;
+        cmdInput.value = '';
+        void this.cadEngine.executeCommandText(text);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        cmdInput.value = '';
+        this.cadEngine.cancelActiveCommand();
+      }
+    });
+
+    // 逐节点高程采集浮窗交互事件
+    const stepInput = document.getElementById('inp-step-global-z') as HTMLInputElement | null;
+    const submitCurrentStepInput = (): void => {
+      if (!stepInput) return;
+      const val = Number.parseFloat(stepInput.value);
+      if (!Number.isFinite(val)) {
+        this.setStatus('请输入有效的数字高程值，或点击“采三角网高程 (T)”');
+        stepInput.focus();
+        stepInput.select();
+        return;
+      }
+      void this.cadEngine.submitStepElevation(val);
+    };
+
+    stepInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitCurrentStepInput();
+      } else if (e.key.toLowerCase() === 't') {
+        e.preventDefault();
+        const slotSel = document.getElementById('sel-step-tin-slot') as HTMLSelectElement | null;
+        const slotVal = slotSel ? Number.parseInt(slotSel.value, 10) : NaN;
+        void this.cadEngine
+          .sampleStepElevationFromTin(Number.isInteger(slotVal) ? slotVal : undefined)
+          .then((sampled) => {
+            if (sampled !== null) {
+              void this.cadEngine.submitStepElevation(sampled);
+            }
+          });
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        this.cadEngine.cancelStepElevation();
+      }
+    });
+
+    document.getElementById('btn-step-confirm')?.addEventListener('click', submitCurrentStepInput);
+
+    document.getElementById('btn-step-pick-tin')?.addEventListener('click', () => {
+      const slotSel = document.getElementById('sel-step-tin-slot') as HTMLSelectElement | null;
+      const slotVal = slotSel ? Number.parseInt(slotSel.value, 10) : NaN;
+      void this.cadEngine
+        .sampleStepElevationFromTin(Number.isInteger(slotVal) ? slotVal : undefined)
+        .then((sampled) => {
+          if (sampled !== null) {
+            void this.cadEngine.submitStepElevation(sampled);
+          }
+        });
+    });
+
+    document.getElementById('btn-step-fill-tin')?.addEventListener('click', () => {
+      const slotSel = document.getElementById('sel-step-tin-slot') as HTMLSelectElement | null;
+      const slotVal = slotSel ? Number.parseInt(slotSel.value, 10) : NaN;
+      void this.cadEngine.sampleStepElevationFromTin(
+        Number.isInteger(slotVal) ? slotVal : undefined
+      );
+    });
+
+    document.getElementById('sel-step-tin-slot')?.addEventListener('change', (e) => {
+      const slotVal = Number.parseInt((e.target as HTMLSelectElement).value, 10);
+      if (Number.isInteger(slotVal)) {
+        void this.cadEngine.sampleStepElevationFromTin(slotVal);
+      }
+    });
+
+    document.getElementById('btn-step-prev')?.addEventListener('click', () => {
+      void this.cadEngine.stepElevationGoPrevious();
+    });
+
+    document.getElementById('btn-step-all-tin')?.addEventListener('click', () => {
+      const slotSel = document.getElementById('sel-step-tin-slot') as HTMLSelectElement | null;
+      const slotVal = slotSel ? Number.parseInt(slotSel.value, 10) : NaN;
+      void this.cadEngine.stepElevationFillRemainingFromTin(
+        Number.isInteger(slotVal) ? slotVal : undefined
+      );
+    });
+
+    document.getElementById('btn-step-cancel')?.addEventListener('click', () => {
+      this.cadEngine.cancelStepElevation();
+    });
+
+    // PLINE -> 3DPOLY 转换配置弹窗事件
+    const convModeSel = document.getElementById('sel-conv-mode') as HTMLSelectElement | null;
+    convModeSel?.addEventListener('change', () => this.refreshConvertModalFieldVisibility());
+    document.getElementById('btn-conv-close')?.addEventListener('click', () => {
+      this.closeConvertModal();
+    });
+    document.getElementById('btn-conv-cancel')?.addEventListener('click', () => {
+      this.closeConvertModal();
+    });
+    document.getElementById('btn-conv-confirm')?.addEventListener('click', () => {
+      void this.confirmConvertModal();
+    });
+
+    // 清除 ROI 与放坡轮廓快捷按钮
+    document.getElementById('btn-clear-ew-roi')?.addEventListener('click', () => {
+      if (this.activeRoiEntityId) {
+        this.cadEngine.setEntityRole(this.activeRoiEntityId, 'general');
+      }
+      this.activeRoiEntityId = null;
+      this.syncCadEntitiesToViewport();
+      this.updateBusinessBindingBadges();
+      this.setStatus('已清除土方算量范围线，恢复计算两期全部重叠区域');
+    });
+
+    document.getElementById('btn-clear-grade-poly')?.addEventListener('click', () => {
+      if (this.activeGradingEntityId) {
+        this.cadEngine.setEntityRole(this.activeGradingEntityId, 'general');
+      }
+      this.activeGradingEntityId = null;
+      this.customGradingPolygon = [];
+      this.viewport.updateGradingOverlayLines([], []);
+      this.syncCadEntitiesToViewport();
+      this.updateBusinessBindingBadges();
+      this.setStatus('已清除自定义放坡轮廓，恢复默认测区中心矩形');
+    });
+
+    // 全局 AutoCAD 键盘事件调度（F8 / F3 / Esc / Enter / Space / Ctrl+Z / 直接敲命令）
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'F8') {
+        e.preventDefault();
+        this.cadEngine.toggleOrtho();
+        return;
+      }
+      if (e.key === 'F3') {
+        e.preventDefault();
+        this.cadEngine.toggleOsnap();
+        return;
+      }
+
+      // Esc 优先关闭转换弹窗 -> 取消逐节点浮窗 -> 取消当前绘图命令
+      if (e.key === 'Escape') {
+        const modal = document.getElementById('modal-convert-3dpoly');
+        if (modal && modal.style.display !== 'none') {
+          e.preventDefault();
+          this.closeConvertModal();
+          return;
+        }
+        if (this.cadEngine.isStepElevationActive()) {
+          e.preventDefault();
+          this.cadEngine.cancelStepElevation();
+          return;
+        }
+        if (this.cadEngine.isDrawingActive()) {
+          e.preventDefault();
+          this.cadEngine.cancelActiveCommand();
+          return;
+        }
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) void this.handleRedo();
+        else void this.handleUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        void this.handleRedo();
+        return;
+      }
+
+      // 若焦点位于表单输入控件内，不劫持常规输入按键
+      const target = e.target as HTMLElement | null;
+      const isEditingControl =
+        target !== null &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT');
+      if (isEditingControl) {
+        return;
+      }
+
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        void this.cadEngine.handleEnterOrSpace();
+        return;
+      }
+
+      // AutoCAD 动态直输体验：未聚焦输入框时直接敲字母/数字/@，自动转入底部命令行
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1 && cmdInput) {
+        cmdInput.focus();
+      }
+    });
+  }
+
+  // ============================================================================
+  // 三、PLINE 转 3DPOLY 配置弹窗控制
+  // ============================================================================
+
+  private openConvertModal(entityId: string): void {
+    const ent = this.cadEngine.getEntityById(entityId);
+    if (!ent) return;
+    if (ent.kind !== 'PLINE') {
+      this.setStatus(`[${ent.name}] 已经是 3DPOLY 三维多段线`);
+      return;
+    }
+
+    this.pendingConvertEntityId = entityId;
+    const lbl = document.getElementById('lbl-conv-source-name');
+    if (lbl) {
+      const rtcZ = this.masterRtcOrigin ? this.masterRtcOrigin[2] : 0;
+      lbl.textContent = `源 PLINE: ${ent.name} (${ent.vertices.length} 顶点, 当前标高 H=${(rtcZ + ent.constantLocalZ).toFixed(2)}m)`;
+    }
+
+    const uniformInp = document.getElementById('inp-conv-uniform-z') as HTMLInputElement | null;
+    if (uniformInp) {
+      const rtcZ = this.masterRtcOrigin ? this.masterRtcOrigin[2] : 0;
+      uniformInp.value = (rtcZ + ent.constantLocalZ).toFixed(2);
+    }
+
+    this.refreshConvertModalFieldVisibility();
+    const modal = document.getElementById('modal-convert-3dpoly');
+    if (modal) {
+      modal.style.display = 'flex';
+    }
+  }
+
+  private closeConvertModal(): void {
+    this.pendingConvertEntityId = null;
+    const modal = document.getElementById('modal-convert-3dpoly');
+    if (modal) {
+      modal.style.display = 'none';
+    }
+  }
+
+  private refreshConvertModalFieldVisibility(): void {
+    const mode =
+      ((document.getElementById('sel-conv-mode') as HTMLSelectElement | null)
+        ?.value as CadElevationMode) ?? 'tin';
+    const rowTin = document.getElementById('row-conv-tin-slot');
+    const rowUni = document.getElementById('row-conv-uniform-z');
+    const rowDen = document.getElementById('row-conv-densify');
+
+    if (rowTin) rowTin.style.display = mode === 'uniform' ? 'none' : 'block';
+    if (rowUni) rowUni.style.display = mode === 'uniform' ? 'block' : 'none';
+    if (rowDen) rowDen.style.display = mode === 'tin' ? 'block' : 'none';
+  }
+
+  private async confirmConvertModal(): Promise<void> {
+    if (!this.pendingConvertEntityId) return;
+    const entityId = this.pendingConvertEntityId;
+
+    const mode =
+      ((document.getElementById('sel-conv-mode') as HTMLSelectElement | null)
+        ?.value as CadElevationMode) ?? 'tin';
+    const slotStr =
+      (document.getElementById('sel-conv-tin-slot') as HTMLSelectElement | null)?.value ?? '';
+    const parsedSlot = Number.parseInt(slotStr, 10);
+    const uniformZ = Number.parseFloat(
+      (document.getElementById('inp-conv-uniform-z') as HTMLInputElement | null)?.value ?? '100'
+    );
+    const arcStep = Number.parseFloat(
+      (document.getElementById('inp-conv-arc-step') as HTMLInputElement | null)?.value ?? '1.0'
+    );
+    const densifyStep = Number.parseFloat(
+      (document.getElementById('inp-conv-densify-step') as HTMLInputElement | null)?.value ?? '2.0'
+    );
+    const keepOrig =
+      (document.getElementById('chk-conv-keep-orig') as HTMLInputElement | null)?.checked ?? true;
+
+    const options: CadConvertTo3DOptions = {
+      elevationMode: mode,
+      uniformGlobalZ: Number.isFinite(uniformZ) ? uniformZ : 100.0,
+      tinSlot: Number.isInteger(parsedSlot) ? parsedSlot : null,
+      arcTessellateStepM: Number.isFinite(arcStep) && arcStep >= 0.1 ? arcStep : 1.0,
+      terrainDensifyStepM: Number.isFinite(densifyStep) && densifyStep >= 0 ? densifyStep : 0.0,
+      keepOriginal: keepOrig,
+    };
+
+    this.closeConvertModal();
+    await this.cadEngine.convertPlineTo3DPoly(entityId, options);
+  }
+
+  // ============================================================================
+  // 四、CAD 矢量实体清单渲染与一键应用至工程业务（ROI / 特征线 / 裁剪 / 放坡）
+  // ============================================================================
+
+  private renderCadEntitiesList(): void {
+    const entities = this.cadEngine.getEntities();
+    const selectedId = this.cadEngine.getSelectedEntityId();
+    const countEl = document.getElementById('lbl-cad-count');
+    if (countEl) countEl.textContent = String(entities.length);
+
+    const container = document.getElementById('cad-entities-list');
+    if (!container) return;
+
+    if (entities.length === 0) {
+      container.innerHTML =
+        '<div class="empty-period-hint">尚未绘制矢量线。可使用 PLINE / 3DPOLY 绘制边界或特征线，支持 PLINE 转 3DPOLY 并一键用于算量范围、特征线嵌入、裁剪或放坡。</div>';
+      return;
+    }
+
+    const rtcZ = this.masterRtcOrigin ? this.masterRtcOrigin[2] : 0;
+    container.innerHTML = '';
+
+    for (const ent of entities) {
+      const metrics = computeEntityMetrics(ent, 1.0);
+      const isSelected = ent.id === selectedId;
+      const isRoi = ent.id === this.activeRoiEntityId;
+      const isGrading = ent.id === this.activeGradingEntityId;
+
+      const card = document.createElement('div');
+      card.className = `cad-entity-card${isSelected ? ' selected' : ''}`;
+      card.addEventListener('click', (e) => {
+        const tag = (e.target as HTMLElement).tagName;
+        if (tag === 'BUTTON' || tag === 'INPUT') {
+          return;
+        }
+        this.cadEngine.selectEntity(ent.id);
+      });
+
+      const header = document.createElement('div');
+      header.className = 'cad-entity-header';
+
+      const titleWrap = document.createElement('div');
+      titleWrap.className = 'period-title-wrap';
+
+      const visChk = document.createElement('input');
+      visChk.type = 'checkbox';
+      visChk.checked = ent.visible;
+      visChk.title = '显示/隐藏该多段线';
+      visChk.addEventListener('change', () => {
+        this.cadEngine.setEntityVisible(ent.id, visChk.checked);
+      });
+
+      const kindBadge = document.createElement('span');
+      kindBadge.className = `cad-kind-badge ${ent.kind === 'PLINE' ? 'pline' : 'poly3d'}`;
+      kindBadge.textContent = ent.kind;
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'period-name';
+      nameEl.textContent = ent.name;
+      nameEl.title = `${ent.name}\n双击可自定义重命名`;
+      nameEl.addEventListener('dblclick', () => {
+        const renamed = window.prompt('请输入该矢量线的新名称:', ent.name);
+        if (renamed && renamed.trim().length > 0) {
+          this.cadEngine.renameEntity(ent.id, renamed);
+        }
+      });
+
+      titleWrap.appendChild(visChk);
+      titleWrap.appendChild(kindBadge);
+      titleWrap.appendChild(nameEl);
+      header.appendChild(titleWrap);
+
+      if (isRoi) {
+        const rb = document.createElement('span');
+        rb.className = 'cad-role-badge';
+        rb.textContent = '算量ROI';
+        header.appendChild(rb);
+      } else if (isGrading) {
+        const gb = document.createElement('span');
+        gb.className = 'cad-role-badge';
+        gb.textContent = '放坡轮廓';
+        header.appendChild(gb);
+      }
+      card.appendChild(header);
+
+      const meta = document.createElement('div');
+      meta.className = 'period-meta';
+      const minH = (rtcZ + metrics.minLocalZ).toFixed(2);
+      const maxH = (rtcZ + metrics.maxLocalZ).toFixed(2);
+      const zSummary = ent.kind === 'PLINE' ? `H=${minH}m` : `H=${minH}~${maxH}m`;
+      const areaSummary = ent.closed ? ` | 面积 ${metrics.area2D.toFixed(1)}m²` : '';
+      meta.textContent = `${metrics.vertexCount}点 | 长 ${metrics.length3D.toFixed(1)}m${areaSummary} | ${zSummary}`;
+      card.appendChild(meta);
+
+      // 业务应用操作按钮网格
+      const actions = document.createElement('div');
+      actions.className = 'cad-entity-actions';
+
+      if (ent.kind === 'PLINE') {
+        const btnConv = document.createElement('button');
+        btnConv.className = 'btn btn-xs btn-cad';
+        btnConv.textContent = '转3DPOLY';
+        btnConv.title = '将此二维多段线转换为三维多段线（支持统一高程/三角网采集/逐节点输入）';
+        btnConv.addEventListener('click', () => this.openConvertModal(ent.id));
+        actions.appendChild(btnConv);
+      }
+
+      const btnRoi = document.createElement('button');
+      btnRoi.className = 'btn btn-xs';
+      btnRoi.textContent = isRoi ? '取消ROI' : '算量范围';
+      btnRoi.title = '设为两期土方算量边界范围线 (仅闭合多段线可用)';
+      btnRoi.disabled = !ent.closed;
+      btnRoi.addEventListener('click', () => this.toggleEntityAsEarthworkRoi(ent.id));
+      actions.appendChild(btnRoi);
+
+      const btnBreak = document.createElement('button');
+      btnBreak.className = 'btn btn-xs';
+      btnBreak.textContent = '特征线';
+      btnBreak.title = '嵌入当前编辑期三角网作为强制特征线/断裂线';
+      btnBreak.addEventListener('click', () => void this.applyEntityAsBreakline(ent.id));
+      actions.appendChild(btnBreak);
+
+      const btnClip = document.createElement('button');
+      btnClip.className = 'btn btn-xs';
+      btnClip.textContent = '裁剪TIN';
+      btnClip.title = '按此闭合多段线平滑裁剪当前编辑期三角网外边界';
+      btnClip.disabled = !ent.closed;
+      btnClip.addEventListener('click', () => void this.applyEntityAsTinClip(ent.id));
+      actions.appendChild(btnClip);
+
+      const btnGrade = document.createElement('button');
+      btnGrade.className = 'btn btn-xs';
+      btnGrade.textContent = isGrading ? '取消放坡' : '放坡轮廓';
+      btnGrade.title = '设为多级放坡基准设计轮廓 (仅闭合多段线可用)';
+      btnGrade.disabled = !ent.closed;
+      btnGrade.addEventListener('click', () => this.toggleEntityAsGradingContour(ent.id));
+      actions.appendChild(btnGrade);
+
+      const btnDel = document.createElement('button');
+      btnDel.className = 'btn btn-xs btn-danger-ghost';
+      btnDel.textContent = '删除';
+      btnDel.addEventListener('click', () => this.cadEngine.deleteEntity(ent.id));
+      actions.appendChild(btnDel);
+
+      card.appendChild(actions);
+      container.appendChild(card);
+    }
+  }
+
+  private toggleEntityAsEarthworkRoi(entityId: string): void {
+    const ent = this.cadEngine.getEntityById(entityId);
+    if (!ent || !ent.closed) {
+      this.setStatus('土方算量范围线必须为闭合多段线');
+      return;
+    }
+
+    if (this.activeRoiEntityId === entityId) {
+      this.cadEngine.setEntityRole(entityId, 'general');
+      this.activeRoiEntityId = null;
+      this.setStatus(`已取消 [${ent.name}] 的算量范围线绑定`);
+    } else {
+      if (this.activeRoiEntityId) {
+        this.cadEngine.setEntityRole(this.activeRoiEntityId, 'general');
+      }
+      this.activeRoiEntityId = entityId;
+      this.cadEngine.setEntityRole(entityId, 'roi');
+      this.setStatus(`已将闭合矢量线 [${ent.name}] 设为两期土方算量范围线 (ROI)`);
+    }
+    this.syncCadEntitiesToViewport();
+    this.renderCadEntitiesList();
+    this.updateBusinessBindingBadges();
+  }
+
+  private toggleEntityAsGradingContour(entityId: string): void {
+    const ent = this.cadEngine.getEntityById(entityId);
+    if (!ent || !ent.closed) {
+      this.setStatus('多级放坡基准设计轮廓必须为闭合多段线');
+      return;
+    }
+
+    if (this.activeGradingEntityId === entityId) {
+      this.cadEngine.setEntityRole(entityId, 'general');
+      this.activeGradingEntityId = null;
+      this.customGradingPolygon = [];
+      this.viewport.updateGradingOverlayLines([], []);
+      this.setStatus(`已取消 [${ent.name}] 的放坡基准轮廓绑定`);
+    } else {
+      if (this.activeGradingEntityId) {
+        this.cadEngine.setEntityRole(this.activeGradingEntityId, 'general');
+      }
+      this.activeGradingEntityId = entityId;
+      this.cadEngine.setEntityRole(entityId, 'grading');
+      this.customGradingPolygon = this.cadEngine.getTessellatedEntityPoints(entityId, 1.0);
+      this.viewport.updateGradingOverlayLines(this.customGradingPolygon, []);
+      const usePolyZChk = document.getElementById(
+        'chk-grade-use-poly-z'
+      ) as HTMLInputElement | null;
+      if (usePolyZChk) {
+        usePolyZChk.checked = ent.kind === '3DPOLY';
+      }
+      this.setStatus(
+        `已将 [${ent.name}] 设为多级放坡基准设计轮廓 (${this.customGradingPolygon.length} 个轮廓节点)`
+      );
+    }
+    this.syncCadEntitiesToViewport();
+    this.renderCadEntitiesList();
+    this.updateBusinessBindingBadges();
+  }
+
+  private async applyEntityAsBreakline(entityId: string): Promise<void> {
+    if (this.activeEditSlot === null) {
+      this.setStatus('请先导入并选择一个目标编辑期数后再嵌入特征线');
+      return;
+    }
+    const ent = this.cadEngine.getEntityById(entityId);
+    if (!ent) return;
+
+    const pts = this.cadEngine.getTessellatedEntityPoints(entityId, 1.0);
+    if (ent.closed && pts.length >= 3) {
+      // 闭合特征线需显式补回起点以锁定最后一条封闭约束边
+      pts.push([...pts[0]]);
+    }
+    if (pts.length < 2) {
+      this.setStatus('特征线至少需要 2 个有效顶点');
+      return;
+    }
+
+    try {
+      // 3DPOLY 直接采用其真实三维高程嵌入三角网；PLINE 自动贴合当前三角网表面高程嵌入
+      const interpolateFromTin = ent.kind === 'PLINE';
+      await this.bridge.insertBreakline(
+        this.activeEditSlot,
+        pts,
+        201,
+        interpolateFromTin
+      );
+      await this.viewport.getTinManager(this.activeEditSlot)?.syncDirtyTiles();
+      await this.refreshUndoRedoButtons();
+      this.cadEngine.setEntityRole(entityId, 'breakline');
+      this.setStatus(
+        `已将 [${ent.name}] (${pts.length} 节点) 嵌入当前编辑期三角网并锁定约束特征边`
+      );
+    } catch (err) {
+      frontendLogger.error('CAD', '矢量线嵌入三角网特征线失败', err);
+      this.setStatus(`嵌入特征线失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async applyEntityAsTinClip(entityId: string): Promise<void> {
+    if (this.activeEditSlot === null) {
+      this.setStatus('请先导入并选择一个目标编辑期数后再执行多边形裁剪');
+      return;
+    }
+    const ent = this.cadEngine.getEntityById(entityId);
+    if (!ent || !ent.closed) {
+      this.setStatus('三角网裁剪边界必须为闭合多段线');
+      return;
+    }
+
+    const pts = this.cadEngine.getTessellatedEntityPoints(entityId, 1.0);
+    if (pts.length < 3) {
+      this.setStatus('裁剪多边形至少需要 3 个顶点');
+      return;
+    }
+
+    try {
+      await this.bridge.clipByPolygon(this.activeEditSlot, pts, true);
+      await this.viewport.getTinManager(this.activeEditSlot)?.syncDirtyTiles();
+      await this.refreshUndoRedoButtons();
+      this.cadEngine.setEntityRole(entityId, 'clip');
+      this.setStatus(`已按闭合多段线 [${ent.name}] 完成当前编辑期三角网平滑裁剪`);
+    } catch (err) {
+      frontendLogger.error('CAD', '矢量线裁剪三角网失败', err);
+      this.setStatus(`裁剪三角网失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // ============================================================================
+  // 五、常规显示控制初始化与三维视口交互绑定
+  // ============================================================================
+
   private syncInitialDisplayControlsToViewport(): void {
     const isChecked = (id: string, fallback: boolean): boolean => {
       const el = document.getElementById(id) as HTMLInputElement | null;
@@ -187,9 +1078,6 @@ class GeoStudioApplication {
     return this.periods.find((p) => p.slot === slot);
   }
 
-  /**
-   * 汇总全部已导入期数的联合局部包围盒、高程极值与统一主 RTC 参考高程 Z
-   */
   private recomputeGlobalBounds(): {
     min: [number, number, number];
     max: [number, number, number];
@@ -228,26 +1116,35 @@ class GeoStudioApplication {
     };
   }
 
-  // ============================================================================
-  // 1. 视口鼠标实时拾取与任意期数拓扑编辑响应
-  // ============================================================================
-
   private bindViewportEvents(): void {
     this.viewport.onCursorTerrainMove = (localPos, slot) => {
       const coordEl = document.getElementById('hud-cursor-coord');
       if (!coordEl) return;
-      if (!localPos || !this.masterRtcOrigin) {
+      if (!localPos) {
         coordEl.textContent = '大地坐标: E = ---, N = ---, H = ---';
         return;
       }
+      const rtc = this.masterRtcOrigin ?? [0, 0, 0];
       const period = this.findPeriodBySlot(slot);
       const tag = period ? `[${period.name}] ` : '';
-      const easting = (this.masterRtcOrigin[0] + localPos[0]).toFixed(3);
-      const northing = (this.masterRtcOrigin[1] + localPos[1]).toFixed(3);
-      const elev = (this.masterRtcOrigin[2] + localPos[2]).toFixed(3);
+      const easting = (rtc[0] + localPos[0]).toFixed(3);
+      const northing = (rtc[1] + localPos[1]).toFixed(3);
+      const elev = (rtc[2] + localPos[2]).toFixed(3);
       coordEl.textContent = `${tag}大地坐标: E = ${easting} m, N = ${northing} m, H = ${elev} m`;
     };
 
+    // CAD 绘图事件转发
+    this.viewport.onCadPointerMove = (localPos, hitTin, clientX, clientY) => {
+      this.lastMouseClientX = clientX;
+      this.lastMouseClientY = clientY;
+      this.cadEngine.handlePointerMove(localPos, hitTin);
+    };
+
+    this.viewport.onCadPointerClick = (localPos, hitTin, button) => {
+      void this.cadEngine.handlePointerClick(localPos, hitTin, button);
+    };
+
+    // 常规地形与拓扑编辑拾取事件
     this.viewport.onViewportClickPick = (ev: ViewportPickEvent) => {
       if (ev.button === 2 && this.draftVertices.length > 0) {
         void this.commitActivePolylineTool();
@@ -384,8 +1281,10 @@ class GeoStudioApplication {
           this.setStatus('放坡设计轮廓至少需要 3 个顶点');
           return;
         }
+        this.activeGradingEntityId = null;
         this.customGradingPolygon = pts;
         this.viewport.updateGradingOverlayLines(this.customGradingPolygon, []);
+        this.updateBusinessBindingBadges();
         this.setStatus(`已锁定 ${pts.length} 边形放坡设计轮廓，请点击“生成放坡与算量”`);
       }
     } catch (err) {
@@ -399,7 +1298,7 @@ class GeoStudioApplication {
   }
 
   // ============================================================================
-  // 2. 顶部工具栏、独立显示控制与三栏业务事件绑定
+  // 六、面板基础 UI 事件绑定
   // ============================================================================
 
   private applyContourIntervalFromUi(): void {
@@ -420,7 +1319,7 @@ class GeoStudioApplication {
     this.setStatus(
       mode === '3d'
         ? '已切换至 3D 立体透视模式（左键自由旋转、右键平移、滚轮缩放）'
-        : '已切换至 2D 平面正射俯视模式（北朝上，便于精准核对平面三角网与等高线）'
+        : '已切换至 2D 平面正射俯视模式（北朝上，最适合 AutoCAD 风格精准平面绘线）'
     );
   }
 
@@ -441,20 +1340,16 @@ class GeoStudioApplication {
   }
 
   private bindUiEvents(): void {
-    // 批量/单次导入任意期数点云文件
     document.getElementById('btn-import-periods')?.addEventListener('click', () => {
       void this.handleImportPeriods();
     });
     document.getElementById('btn-quick-add-period')?.addEventListener('click', () => {
       void this.handleImportPeriods();
     });
-
-    // 清空全部期数
     document.getElementById('btn-clear-periods')?.addEventListener('click', () => {
       void this.handleClearAllPeriods();
     });
 
-    // 3D 立体 / 2D 平面俯视快捷切换
     document.getElementById('btn-view-3d')?.addEventListener('click', () => {
       this.switchViewModeUi('3d');
     });
@@ -462,21 +1357,9 @@ class GeoStudioApplication {
       this.switchViewModeUi('2d');
     });
 
-    // 撤销 / 重做按钮与键盘快捷键
     document.getElementById('btn-undo')?.addEventListener('click', () => void this.handleUndo());
     document.getElementById('btn-redo')?.addEventListener('click', () => void this.handleRedo());
-    window.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
-        e.preventDefault();
-        if (e.shiftKey) void this.handleRedo();
-        else void this.handleUndo();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
-        e.preventDefault();
-        void this.handleRedo();
-      }
-    });
 
-    // 全图居中（覆盖全部已导入期数）
     document.getElementById('btn-reset-camera')?.addEventListener('click', () => {
       const bounds = this.recomputeGlobalBounds();
       if (bounds) {
@@ -484,7 +1367,6 @@ class GeoStudioApplication {
       }
     });
 
-    // 系统派生放坡图层开关
     document.getElementById('chk-layer-grading')?.addEventListener('change', (e) => {
       this.viewport
         .getTinManager(SurfaceSlot.GradingDesignOnly)
@@ -496,20 +1378,16 @@ class GeoStudioApplication {
         ?.setVisible((e.target as HTMLInputElement).checked);
     });
 
-    // 8 项完全解耦的独立显示开关
     document.getElementById('chk-show-3d-surface')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      this.viewport.setAllTinSurfaceVisible(checked);
+      this.viewport.setAllTinSurfaceVisible((e.target as HTMLInputElement).checked);
       this.checkTinChannelsNotice();
     });
     document.getElementById('chk-tin-wireframe')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      this.viewport.setAllTinWireframe(checked);
+      this.viewport.setAllTinWireframe((e.target as HTMLInputElement).checked);
       this.checkTinChannelsNotice();
     });
     document.getElementById('chk-show-contours')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      this.viewport.setAllTinContoursVisible(checked);
+      this.viewport.setAllTinContoursVisible((e.target as HTMLInputElement).checked);
       this.checkTinChannelsNotice();
     });
     document.getElementById('chk-3d-shading')?.addEventListener('change', (e) => {
@@ -518,8 +1396,7 @@ class GeoStudioApplication {
       this.setStatus(checked ? '已开启三维地形立体浮雕太阳光照' : '已切换为无影平面设色模式');
     });
     document.getElementById('chk-show-pointcloud')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      this.viewport.setGlobalPointCloudVisible(checked);
+      this.viewport.setGlobalPointCloudVisible((e.target as HTMLInputElement).checked);
       this.viewport.rebalancePointBudgets();
     });
     document.getElementById('chk-edl-enable')?.addEventListener('change', (e) => {
@@ -529,11 +1406,9 @@ class GeoStudioApplication {
       this.viewport.setReferenceGridVisible((e.target as HTMLInputElement).checked);
     });
     document.getElementById('chk-pc-period-tint')?.addEventListener('change', (e) => {
-      const useTint = (e.target as HTMLInputElement).checked;
-      this.viewport.setPointCloudTintMix(useTint ? 0.85 : 0.0);
+      this.viewport.setPointCloudTintMix((e.target as HTMLInputElement).checked ? 0.85 : 0.0);
     });
 
-    // 三维实体设色方案实时切换
     document.getElementById('sel-tin-shader')?.addEventListener('change', (e) => {
       const sel = e.target as HTMLSelectElement;
       const mode = Number.parseInt(sel.value, 10) as TinRenderMode;
@@ -541,14 +1416,13 @@ class GeoStudioApplication {
       const label = sel.options[sel.selectedIndex]?.text ?? '';
       const surfOn = (document.getElementById('chk-show-3d-surface') as HTMLInputElement | null)
         ?.checked;
-      if (surfOn) {
-        this.setStatus(`三维实体设色方案已切换为: ${label}`);
-      } else {
-        this.setStatus(`已切换设色方案为 [${label}]（请勾选“三维实体表面”以显示着色曲面）`);
-      }
+      this.setStatus(
+        surfOn
+          ? `三维实体设色方案已切换为: ${label}`
+          : `已切换设色方案为 [${label}]（请勾选“三维实体表面”以显示着色曲面）`
+      );
     });
 
-    // 等高线间距与首曲线倍距实时调节
     document.getElementById('num-contour-interval')?.addEventListener('change', () => {
       this.applyContourIntervalFromUi();
     });
@@ -556,7 +1430,6 @@ class GeoStudioApplication {
       this.applyContourIntervalFromUi();
     });
 
-    // 三维高程立体夸张倍率实时调节
     document.getElementById('rng-z-exaggeration')?.addEventListener('input', (e) => {
       const val = Number.parseFloat((e.target as HTMLInputElement).value);
       if (Number.isFinite(val)) {
@@ -566,7 +1439,6 @@ class GeoStudioApplication {
       }
     });
 
-    // 点云单帧总预算实时调节
     document.getElementById('rng-point-budget')?.addEventListener('input', (e) => {
       const budget = Number.parseInt((e.target as HTMLInputElement).value, 10);
       this.viewport.setGlobalPointBudget(budget);
@@ -574,7 +1446,6 @@ class GeoStudioApplication {
       if (lbl) lbl.textContent = `${Math.round(budget / 10000)} 万点`;
     });
 
-    // 按当前抽稀步长/外围长边裁剪参数重建当前编辑期三角网
     document.getElementById('btn-rebuild-active-tin')?.addEventListener('click', () => {
       if (this.activeEditSlot !== null) {
         void this.handleRebuildPeriodTin(this.activeEditSlot);
@@ -583,7 +1454,6 @@ class GeoStudioApplication {
       }
     });
 
-    // 编辑目标期数选择器
     document.getElementById('sel-edit-period')?.addEventListener('change', (e) => {
       const val = Number.parseInt((e.target as HTMLSelectElement).value, 10);
       if (Number.isInteger(val)) {
@@ -591,7 +1461,6 @@ class GeoStudioApplication {
       }
     });
 
-    // 土方算量两期选择器与互换按钮
     document.getElementById('sel-ew-base-period')?.addEventListener('change', (e) => {
       const val = Number.parseInt((e.target as HTMLSelectElement).value, 10);
       this.selectedEwBaseSlot = Number.isInteger(val) ? val : null;
@@ -607,16 +1476,17 @@ class GeoStudioApplication {
       this.syncAllPeriodSelectors();
     });
 
-    // 放坡基准原地面选择器
     document.getElementById('sel-grading-base-period')?.addEventListener('change', (e) => {
       const val = Number.parseInt((e.target as HTMLSelectElement).value, 10);
       this.selectedGradingBaseSlot = Number.isInteger(val) ? val : null;
     });
 
-    // 交互编辑工具切换
     document.querySelectorAll<HTMLButtonElement>('.tool-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tool = (btn.dataset.tool ?? 'orbit') as EditorToolMode;
+        if (this.cadEngine.isDrawingActive()) {
+          this.cadEngine.cancelActiveCommand(true);
+        }
         this.switchTool(tool);
       });
     });
@@ -629,7 +1499,6 @@ class GeoStudioApplication {
       this.switchTool('orbit');
     });
 
-    // 任意两期土方算量按钮
     document.getElementById('btn-calc-ew-exact')?.addEventListener('click', () => {
       void this.handleComputeEarthwork(true);
     });
@@ -637,7 +1506,6 @@ class GeoStudioApplication {
       void this.handleComputeEarthwork(false);
     });
 
-    // 多级放坡操作按钮
     document.getElementById('btn-add-stage')?.addEventListener('click', () => {
       this.gradingStages.push({
         stageHeight: 6.0,
@@ -648,6 +1516,9 @@ class GeoStudioApplication {
       this.renderGradingStagesList();
     });
     document.getElementById('btn-draw-grade-poly')?.addEventListener('click', () => {
+      if (this.cadEngine.isDrawingActive()) {
+        this.cadEngine.cancelActiveCommand(true);
+      }
       this.switchTool('grading-poly');
     });
     document.getElementById('btn-run-grading')?.addEventListener('click', () => {
@@ -677,9 +1548,9 @@ class GeoStudioApplication {
       'edit-z': '修改点高程：左键点击任意三角网顶点，输入新的大地高程 H 并刷新局部法线。',
       'insert-pt': '插入新测点：左键点击三角形内部，输入高程自动剖分并恢复局部 Delaunay 性质。',
       'delete-pt': '删除顶点：左键点击待删顶点，自动提取星形空腔并局部重剖分三角网。',
-      breakline: '绘制特征线：依次左键点击坎顶/坎脚/道路边线节点，点击“完成并嵌入”锁定约束边。',
-      'clip-poly': '多边形裁剪：依次左键点击测区外边界顶点，完成后自动平滑裁剪多边形外部三角形。',
-      'grading-poly': '框选放坡轮廓：依次左键点击场地或基坑轮廓角点，完成后点击“生成放坡与算量”。',
+      breakline: '绘制特征线：依次左键点击节点，点击“完成并嵌入”锁定约束边（亦可先画 PLINE/3DPOLY 再一键嵌入）。',
+      'clip-poly': '多边形裁剪：依次左键点击外边界顶点，完成后自动平滑裁剪多边形外部三角形。',
+      'grading-poly': '框选放坡轮廓：依次左键点击轮廓角点，完成后点击“生成放坡与算量”。',
     };
     const hintEl = document.getElementById('lbl-tool-hint');
     if (hintEl) hintEl.textContent = hintMap[tool];
@@ -705,7 +1576,7 @@ class GeoStudioApplication {
   }
 
   // ============================================================================
-  // 3. 任意期数土方数据批量/增量导入、重建与卸载管理
+  // 七、任意期数土方数据批量/增量导入、重建与卸载管理
   // ============================================================================
 
   private async handleImportPeriods(): Promise<void> {
@@ -732,8 +1603,7 @@ class GeoStudioApplication {
         const periodIdx = this.nextPeriodDisplaySeq++;
         const defaultName = `第${periodIdx}期 · ${stripFileExtension(fileName)}`;
         const colorHex = PERIOD_COLOR_PALETTE[(periodIdx - 1) % PERIOD_COLOR_PALETTE.length];
-        const progressTag =
-          filePaths.length > 1 ? `[${i + 1}/${filePaths.length}] ` : '';
+        const progressTag = filePaths.length > 1 ? `[${i + 1}/${filePaths.length}] ` : '';
 
         let allocatedSlot: SlotId | null = null;
         try {
@@ -742,20 +1612,25 @@ class GeoStudioApplication {
 
           const datSummary = await this.bridge.loadDatFile(allocatedSlot, filePath, 0);
 
-          // 首次导入锁定全局主 RTC 原点，后续期数由内核自动精确归算对齐
           if (!this.masterRtcOrigin) {
             this.masterRtcOrigin = [...datSummary.rtcOrigin];
             const rtcEl = document.getElementById('hud-rtc-origin');
             if (rtcEl) {
               rtcEl.textContent = `E=${datSummary.rtcOrigin[0].toFixed(0)}, N=${datSummary.rtcOrigin[1].toFixed(0)}, H=${datSummary.rtcOrigin[2].toFixed(0)}`;
             }
+            const midGlobalZ =
+              datSummary.rtcOrigin[2] +
+              0.5 * (datSummary.localMin[2] + datSummary.localMax[2]);
             const elevInput = document.getElementById('num-grade-elev') as HTMLInputElement | null;
             if (elevInput) {
-              const midGlobalZ =
-                datSummary.rtcOrigin[2] +
-                0.5 * (datSummary.localMin[2] + datSummary.localMax[2]) +
-                8.0;
-              elevInput.value = midGlobalZ.toFixed(1);
+              elevInput.value = (midGlobalZ + 8.0).toFixed(1);
+            }
+            const cadUniformInp = document.getElementById(
+              'num-cad-uniform-z'
+            ) as HTMLInputElement | null;
+            if (cadUniformInp) {
+              cadUniformInp.value = midGlobalZ.toFixed(2);
+              this.cadEngine.setUniformGlobalElevation(midGlobalZ);
             }
           }
 
@@ -770,18 +1645,15 @@ class GeoStudioApplication {
             zBias
           );
 
-          // 构建八叉树 LOD
           this.setStatus(
             `${progressTag}${defaultName} 解析完毕 (${datSummary.validPoints.toLocaleString()} 点)，正在构建八叉树...`
           );
           const octreeSummary = await this.bridge.buildOctree(allocatedSlot);
           octree.clearAll();
           octree.setBuilt(true);
-          // 默认仅对首期勾选点云以便直观浏览，后续期数默认突出清晰的三维三角网曲面（可随时勾选开启点云）
           const initialShowPc = isFirst;
           octree.setVisible(initialShowPc);
 
-          // 构建空间分块 Delaunay 三角网并上传 GPU 瓦片
           this.setStatus(`${progressTag}正在构建 ${defaultName} 分块 Delaunay 三角网...`);
           const tinSummary = await this.bridge.buildTin(
             allocatedSlot,
@@ -816,6 +1688,10 @@ class GeoStudioApplication {
             this.activeEditSlot = allocatedSlot;
             this.viewport.setActiveInteractionSlot(allocatedSlot);
           }
+          if (this.selectedCadTinSlot === null) {
+            this.selectedCadTinSlot = allocatedSlot;
+            this.cadEngine.setTinSampleSlot(allocatedSlot);
+          }
           if (this.selectedEwBaseSlot === null) {
             this.selectedEwBaseSlot = allocatedSlot;
           } else if (
@@ -832,12 +1708,6 @@ class GeoStudioApplication {
           this.viewport.rebalancePointBudgets();
           this.renderPeriodLayersList();
           this.syncAllPeriodSelectors();
-
-          frontendLogger.info(
-            'IMPORT',
-            () =>
-              `期数 ${defaultName} (slot=${allocatedSlot}) 导入完成: ${datSummary.validPoints} 点, ${tinSummary.tinTriangles} 三角形`
-          );
         } catch (err) {
           if (allocatedSlot !== null) {
             this.viewport.removePeriodLayer(allocatedSlot);
@@ -856,9 +1726,8 @@ class GeoStudioApplication {
           this.viewport.focusOnLocalBounds(unionBounds.min, unionBounds.max);
         }
         await this.refreshUndoRedoButtons();
-        const elevSpan = Math.max(0, this.globalMaxZ - this.globalMinZ).toFixed(1);
         this.setStatus(
-          `成功导入 ${successCount} 期数据（共 ${this.periods.length} 期，高程落差 ${elevSpan}m，可按需调节高程夸张或等高距）`
+          `成功导入 ${successCount} 期数据（共 ${this.periods.length} 期，已统一坐标系，可使用 PLINE / 3DPOLY 绘制范围线与特征线）`
         );
       }
     } finally {
@@ -911,17 +1780,21 @@ class GeoStudioApplication {
         this.masterRtcOrigin = null;
         this.nextPeriodDisplaySeq = 1;
         this.activeEditSlot = null;
+        this.selectedCadTinSlot = null;
+        this.cadEngine.setTinSampleSlot(null);
         this.selectedEwBaseSlot = null;
         this.selectedEwTargetSlot = null;
         this.selectedGradingBaseSlot = null;
-        this.customGradingPolygon = [];
-        this.viewport.updateGradingOverlayLines([], []);
         const rtcEl = document.getElementById('hud-rtc-origin');
         if (rtcEl) rtcEl.textContent = '未加载';
       } else {
         if (this.activeEditSlot === slot) {
           this.activeEditSlot = this.periods[0].slot;
           this.viewport.setActiveInteractionSlot(this.activeEditSlot);
+        }
+        if (this.selectedCadTinSlot === slot) {
+          this.selectedCadTinSlot = this.periods[0].slot;
+          this.cadEngine.setTinSampleSlot(this.selectedCadTinSlot);
         }
         if (this.selectedEwBaseSlot === slot) {
           this.selectedEwBaseSlot = this.periods[0].slot;
@@ -964,10 +1837,11 @@ class GeoStudioApplication {
       this.nextPeriodDisplaySeq = 1;
       this.masterRtcOrigin = null;
       this.activeEditSlot = null;
+      this.selectedCadTinSlot = null;
+      this.cadEngine.setTinSampleSlot(null);
       this.selectedEwBaseSlot = null;
       this.selectedEwTargetSlot = null;
       this.selectedGradingBaseSlot = null;
-      this.customGradingPolygon = [];
 
       const rtcEl = document.getElementById('hud-rtc-origin');
       if (rtcEl) rtcEl.textContent = '未加载';
@@ -982,10 +1856,6 @@ class GeoStudioApplication {
       this.setStatus(`清空失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-
-  // ============================================================================
-  // 4. 多期图层卡片与下拉选择器同步渲染
-  // ============================================================================
 
   private renderPeriodLayersList(): void {
     const countEl = document.getElementById('lbl-period-count');
@@ -1082,7 +1952,7 @@ class GeoStudioApplication {
 
       const opacityWrap = document.createElement('div');
       opacityWrap.className = 'period-opacity-wrap';
-      opacityWrap.title = '调节该期三角网不透明度，方便多期叠加透视对比';
+      opacityWrap.title = '调节该期三角网不透明度';
       const opText = document.createElement('span');
       opText.textContent = `${Math.round(period.tinOpacity * 100)}%`;
       const opRange = document.createElement('input');
@@ -1116,7 +1986,6 @@ class GeoStudioApplication {
       const btnFocus = document.createElement('button');
       btnFocus.className = 'btn btn-xs';
       btnFocus.textContent = '居中';
-      btnFocus.title = '将三维相机居中定位至本期测区范围';
       btnFocus.addEventListener('click', () => {
         this.viewport.focusOnLocalBounds(
           period.datSummary.localMin,
@@ -1127,7 +1996,6 @@ class GeoStudioApplication {
       const btnRebuild = document.createElement('button');
       btnRebuild.className = 'btn btn-xs';
       btnRebuild.textContent = '重构网';
-      btnRebuild.title = '使用当前抽稀步长与外围长边裁剪阈值重新构建本期三角网';
       btnRebuild.addEventListener('click', () => {
         void this.handleRebuildPeriodTin(period.slot);
       });
@@ -1184,10 +2052,13 @@ class GeoStudioApplication {
     populateSelect('sel-ew-base-period', this.selectedEwBaseSlot, '请先导入至少两期数据');
     populateSelect('sel-ew-target-period', this.selectedEwTargetSlot, '请先导入至少两期数据');
     populateSelect('sel-grading-base-period', this.selectedGradingBaseSlot, '请先导入原地面数据');
+    populateSelect('sel-cad-tin-slot', this.selectedCadTinSlot, '无可用三角网');
+    populateSelect('sel-conv-tin-slot', this.selectedCadTinSlot, '无可用三角网');
+    populateSelect('sel-step-tin-slot', this.selectedCadTinSlot, '无可用三角网');
   }
 
   // ============================================================================
-  // 5. 撤销 / 重做（自动作用于当前选中的编辑目标期数）
+  // 八、撤销/重做、两期土方算量（含 CAD 范围线 ROI）与多级放坡建模
   // ============================================================================
 
   private async handleUndo(): Promise<void> {
@@ -1198,7 +2069,6 @@ class GeoStudioApplication {
       await this.refreshUndoRedoButtons();
       this.setStatus('已撤销当前编辑期最近一次三角网拓扑修改');
     } catch (err) {
-      frontendLogger.error('HISTORY', '撤销三角网编辑失败', err);
       this.setStatus(`撤销失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -1211,7 +2081,6 @@ class GeoStudioApplication {
       await this.refreshUndoRedoButtons();
       this.setStatus('已重做当前编辑期三角网拓扑修改');
     } catch (err) {
-      frontendLogger.error('HISTORY', '重做三角网编辑失败', err);
       this.setStatus(`重做失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -1234,10 +2103,6 @@ class GeoStudioApplication {
     }
   }
 
-  // ============================================================================
-  // 6. 任意两期三角网高精度土方算量
-  // ============================================================================
-
   private async handleComputeEarthwork(exactMode: boolean): Promise<void> {
     if (this.periods.length < 2) {
       this.setStatus('请至少导入 2 期土方点云数据后再执行两期土方算量');
@@ -1248,8 +2113,22 @@ class GeoStudioApplication {
       return;
     }
     if (this.selectedEwBaseSlot === this.selectedEwTargetSlot) {
-      this.setStatus('基准期与对比期不能相同，请选择两个不同期数进行土方计算');
+      this.setStatus('基准期与对比期不能相同，请选择两个不同期数');
       return;
+    }
+
+    // 若用户已指定闭合 CAD 矢量线作为计算范围线 (ROI)，自动将其离散为多边形传入内核
+    let roiPolygon: Array<[number, number, number]> | undefined;
+    let roiDesc = '全部重叠区';
+    if (this.activeRoiEntityId) {
+      const roiEnt = this.cadEngine.getEntityById(this.activeRoiEntityId);
+      if (roiEnt && roiEnt.closed) {
+        const pts = this.cadEngine.getTessellatedEntityPoints(this.activeRoiEntityId, 1.0);
+        if (pts.length >= 3) {
+          roiPolygon = pts;
+          roiDesc = `范围线 ${roiEnt.name}`;
+        }
+      }
     }
 
     const basePeriod = this.findPeriodBySlot(this.selectedEwBaseSlot);
@@ -1257,34 +2136,31 @@ class GeoStudioApplication {
     const pairLabel = `${basePeriod?.name ?? this.selectedEwBaseSlot} → ${targetPeriod?.name ?? this.selectedEwTargetSlot}`;
 
     try {
-      frontendLogger.info(
-        'EARTHWORK',
-        () =>
-          `启动任意两期土方算量: base=${this.selectedEwBaseSlot}, target=${this.selectedEwTargetSlot}, exact=${exactMode}`
-      );
       this.setStatus(
         exactMode
-          ? `正在执行 [${pairLabel}] 高精度三棱柱布尔叠加土方计算...`
-          : `正在执行 [${pairLabel}] 并行网格微分快速土方估算...`
+          ? `正在执行 [${pairLabel} | ${roiDesc}] 高精度三棱柱布尔叠加土方计算...`
+          : `正在执行 [${pairLabel} | ${roiDesc}] 并行网格微分快速土方估算...`
       );
 
       const report: EarthworkSummary = exactMode
         ? await this.bridge.computeEarthworkExact(
             this.selectedEwBaseSlot,
-            this.selectedEwTargetSlot
+            this.selectedEwTargetSlot,
+            roiPolygon
           )
         : await this.bridge.computeEarthworkGrid(
             this.selectedEwBaseSlot,
             this.selectedEwTargetSlot,
-            1.0
+            1.0,
+            roiPolygon
           );
 
       this.updateEarthworkUi(report);
       this.setStatus(
-        `[${pairLabel}] 算量完成 (${(report.elapsedSeconds * 1000).toFixed(1)} ms, 积分微元: ${report.intersectedPrisms.toLocaleString()})`
+        `[${pairLabel} | ${roiDesc}] 算量完成 (${(report.elapsedSeconds * 1000).toFixed(1)} ms, 积分微元: ${report.intersectedPrisms.toLocaleString()})`
       );
     } catch (err) {
-      frontendLogger.error('EARTHWORK', '任意两期土方算量失败', err);
+      frontendLogger.error('EARTHWORK', '两期土方算量失败', err);
       this.setStatus(`土方算量失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -1301,10 +2177,6 @@ class GeoStudioApplication {
     setTxt('res-ew-maxcut', `${rep.maxCutDepthM.toFixed(2)} m`);
     setTxt('res-ew-maxfill', `${rep.maxFillHeightM.toFixed(2)} m`);
   }
-
-  // ============================================================================
-  // 7. 基于任意基准期原地面的向内/向外多级放坡建模
-  // ============================================================================
 
   private renderGradingStagesList(): void {
     const container = document.getElementById('grading-stages-list');
@@ -1385,6 +2257,9 @@ class GeoStudioApplication {
       const sampleStep = Number.parseFloat(
         (document.getElementById('num-grade-step') as HTMLInputElement).value
       );
+      const usePolyOwnZ =
+        (document.getElementById('chk-grade-use-poly-z') as HTMLInputElement | null)?.checked ??
+        false;
       const autoDaylight = (
         document.getElementById('chk-grade-daylight') as HTMLInputElement
       ).checked;
@@ -1394,7 +2269,18 @@ class GeoStudioApplication {
 
       const localDesignZ = globalDesignElev - this.masterRtcOrigin[2];
 
-      let basePoly = this.customGradingPolygon;
+      // 若绑定了 CAD 实体，实时提取其最新离散点（确保转换 3DPOLY 后立刻生效）
+      let basePoly: Array<[number, number, number]> = [];
+      if (this.activeGradingEntityId) {
+        const ent = this.cadEngine.getEntityById(this.activeGradingEntityId);
+        if (ent && ent.closed) {
+          basePoly = this.cadEngine.getTessellatedEntityPoints(this.activeGradingEntityId, 1.0);
+        }
+      } else if (this.customGradingPolygon.length >= 3) {
+        basePoly = this.customGradingPolygon.map((p) => [p[0], p[1], p[2]]);
+      }
+
+      const useUniformElev = !(usePolyOwnZ && basePoly.length >= 3);
       if (basePoly.length < 3) {
         const cx =
           0.5 * (basePeriod.datSummary.localMin[0] + basePeriod.datSummary.localMax[0]);
@@ -1406,14 +2292,14 @@ class GeoStudioApplication {
           [cx + 30, cy + 20, localDesignZ],
           [cx - 30, cy + 20, localDesignZ],
         ];
-      } else {
+      } else if (useUniformElev) {
         basePoly = basePoly.map((p) => [p[0], p[1], localDesignZ]);
       }
 
       const params: GradingParams = {
         direction: dirVal,
         verticalMode: vModeVal,
-        useUniformBaseElevation: true,
+        useUniformBaseElevation: useUniformElev,
         baseElevation: localDesignZ,
         autoDaylightToTerrain: autoDaylight,
         capInwardBottom: true,

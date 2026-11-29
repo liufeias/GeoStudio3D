@@ -1,6 +1,5 @@
 /* ============================================================================
- * GeoStudio 3D 企业级任意多期测绘点云、独立等高线与三维土方放坡系统主样式表
- * 采用暗色工程级高对比度配色方案，凸显三维地形立体晕渲、等高线与真实三角网拓扑格网
+ * GeoStudio 3D 企业级多期点云、AutoCAD PLINE/3DPOLY 绘测与三维土方放坡系统主样式表
  * ============================================================================ */
 
 :root {
@@ -14,7 +13,9 @@
   --accent-primary: #2563eb;
   --accent-hover: #1d4ed8;
   --accent-cyan: #0ea5e9;
+  --accent-cad: #0891b2;
   --accent-amber: #f59e0b;
+  --accent-green: #22c55e;
   --accent-danger: #ef4444;
   --font-mono: 'JetBrains Mono', 'Consolas', 'Courier New', monospace;
   --font-sans: 'Microsoft YaHei', 'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif;
@@ -71,14 +72,16 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 14px;
+  padding: 0 12px;
   flex-shrink: 0;
+  gap: 8px;
 }
 
 .brand-area {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
 }
 
 .brand-badge {
@@ -89,19 +92,24 @@ body,
   font-size: 11px;
   padding: 3px 8px;
   border-radius: 4px;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.4px;
+  flex-shrink: 0;
 }
 
 .brand-title {
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .toolbar-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .toolbar-divider {
@@ -121,7 +129,7 @@ body,
 }
 
 .view-mode-btn {
-  padding: 5px 10px;
+  padding: 5px 9px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
@@ -143,7 +151,7 @@ body,
 
 /* 通用按钮与表单控件 */
 .btn {
-  padding: 6px 12px;
+  padding: 5px 10px;
   border-radius: 4px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-card);
@@ -152,6 +160,7 @@ body,
   font-weight: 500;
   cursor: pointer;
   transition: all 0.15s ease;
+  white-space: nowrap;
 }
 
 .btn:hover:not(:disabled) {
@@ -175,6 +184,25 @@ body,
   border-color: var(--accent-hover);
 }
 
+.btn-cad {
+  background: rgba(8, 145, 178, 0.24);
+  border-color: rgba(14, 165, 233, 0.55);
+  color: #7dd3fc;
+}
+
+.btn-cad:hover:not(:disabled) {
+  background: rgba(14, 165, 233, 0.36);
+  border-color: #38bdf8;
+  color: #ffffff;
+}
+
+.btn-cad.active {
+  background: #0284c7;
+  border-color: #38bdf8;
+  color: #ffffff;
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.45);
+}
+
 .btn-danger-ghost {
   background: rgba(239, 68, 68, 0.1);
   border-color: rgba(239, 68, 68, 0.35);
@@ -188,7 +216,7 @@ body,
 }
 
 .btn-sm {
-  padding: 3px 8px;
+  padding: 4px 8px;
   font-size: 11px;
 }
 
@@ -224,7 +252,7 @@ body,
 }
 
 .side-panel {
-  width: 318px;
+  width: 312px;
   background: var(--bg-panel);
   padding: 10px;
   overflow-y: auto;
@@ -239,7 +267,7 @@ body,
 }
 
 .right-panel {
-  width: 330px;
+  width: 344px;
   border-left: 1px solid var(--border-subtle);
 }
 
@@ -304,13 +332,13 @@ body,
   display: flex;
   flex-direction: column;
   gap: 7px;
-  max-height: 230px;
+  max-height: 220px;
   overflow-y: auto;
   margin-bottom: 8px;
 }
 
 .empty-period-hint {
-  padding: 12px 10px;
+  padding: 10px;
   background: var(--bg-input);
   border: 1px dashed var(--border-subtle);
   border-radius: 4px;
@@ -417,7 +445,7 @@ body,
 }
 
 .period-opacity-wrap input[type='range'] {
-  width: 56px;
+  width: 54px;
   height: 4px;
 }
 
@@ -437,6 +465,100 @@ body,
   padding-top: 8px;
 }
 
+/* CAD 矢量实体列表与高程配置盒 */
+.cad-elev-config-box {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 7px 8px;
+  margin-bottom: 8px;
+}
+
+.cad-entity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 245px;
+  overflow-y: auto;
+}
+
+.cad-entity-card {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+
+.cad-entity-card.selected {
+  border-color: #facc15;
+  box-shadow: inset 2px 0 0 #facc15;
+}
+
+.cad-entity-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+}
+
+.cad-kind-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.cad-kind-badge.pline {
+  background: rgba(56, 189, 248, 0.2);
+  color: #38bdf8;
+}
+
+.cad-kind-badge.poly3d {
+  background: rgba(168, 85, 247, 0.24);
+  color: #d8b4fe;
+}
+
+.cad-role-badge {
+  font-size: 10px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(34, 197, 94, 0.2);
+  color: #86efac;
+  flex-shrink: 0;
+}
+
+.cad-entity-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+
+.cad-entity-actions .btn {
+  text-align: center;
+  padding: 3px 4px;
+}
+
+.roi-status-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: rgba(14, 165, 233, 0.1);
+  border: 1px solid rgba(14, 165, 233, 0.28);
+  border-radius: 4px;
+  padding: 4px 8px;
+  margin-bottom: 8px;
+  font-size: 11px;
+  color: #7dd3fc;
+}
+
+/* 通用表单 */
 .checkbox-row {
   display: flex;
   align-items: center;
@@ -478,6 +600,13 @@ body,
   color: var(--text-primary);
   font-size: 12px;
   font-family: var(--font-mono);
+}
+
+.form-control-xs {
+  padding: 2px 6px;
+  font-size: 11px;
+  width: auto;
+  min-width: 130px;
 }
 
 .form-control:focus {
@@ -547,10 +676,19 @@ input[type='range'] {
   flex: 1;
 }
 
-/* 中央 3D 视口与 HUD 信息浮层 */
+/* 中央工作区：三维主视口 + AutoCAD 经典命令行停靠栏 */
+.center-stage {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .viewport-container {
   flex: 1;
   position: relative;
+  min-height: 0;
   min-width: 0;
   background: #0f1722;
 }
@@ -586,7 +724,7 @@ input[type='range'] {
 .hud-bottom-bar {
   left: 10px;
   right: 10px;
-  bottom: 10px;
+  bottom: 8px;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -596,6 +734,316 @@ input[type='range'] {
 #hud-status-msg {
   color: #38bdf8;
   text-align: right;
+}
+
+/* AutoCAD 绘图动态光标提示浮标 */
+.cad-cursor-hud {
+  position: absolute;
+  pointer-events: none;
+  z-index: 30;
+  background: rgba(11, 18, 28, 0.92);
+  border: 1px solid #facc15;
+  border-radius: 4px;
+  padding: 3px 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #fef08a;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+}
+
+/* 逐节点高程采集浮动交互面板 */
+.cad-step-elev-panel {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  width: min(560px, calc(100% - 24px));
+  background: rgba(17, 25, 38, 0.96);
+  backdrop-filter: blur(8px);
+  border: 1px solid #38bdf8;
+  border-radius: 8px;
+  padding: 10px 12px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.step-elev-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12.5px;
+  color: #7dd3fc;
+}
+
+.step-progress-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 10px;
+  background: rgba(14, 165, 233, 0.22);
+  color: #38bdf8;
+}
+
+.step-elev-coords {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.step-elev-tin-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  flex-wrap: wrap;
+}
+
+.tin-ref-badge {
+  font-family: var(--font-mono);
+  color: #4ade80;
+  font-weight: 600;
+}
+
+.step-elev-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.step-elev-input-row label {
+  font-size: 11.5px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.step-elev-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+/* AutoCAD 经典底部命令行停靠栏 */
+.cad-command-dock {
+  background: #0c121b;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+}
+
+.cad-cmd-history {
+  height: 54px;
+  overflow-y: auto;
+  padding: 4px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  font-size: 11px;
+  line-height: 1.45;
+  user-select: text;
+}
+
+.cad-log-line {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cad-log-line.cmd {
+  color: #7dd3fc;
+}
+
+.cad-log-line.info {
+  color: #cbd5e1;
+}
+
+.cad-log-line.warn {
+  color: #fbbf24;
+}
+
+.cad-log-line.error {
+  color: #f87171;
+}
+
+.cad-cmd-prompt-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  background: #111a27;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  min-height: 28px;
+  flex-wrap: wrap;
+}
+
+.cad-active-badge {
+  background: #1e293b;
+  color: #94a3b8;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 3px;
+}
+
+.cad-active-badge.running {
+  background: rgba(14, 165, 233, 0.25);
+  color: #38bdf8;
+}
+
+.cad-prompt-text {
+  font-size: 11px;
+  color: #e2e8f0;
+}
+
+.cad-keywords-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.cad-kw-pill {
+  padding: 2px 7px;
+  border-radius: 3px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(14, 165, 233, 0.14);
+  color: #bae6fd;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.cad-kw-pill:hover {
+  background: rgba(14, 165, 233, 0.34);
+  border-color: #38bdf8;
+  color: #ffffff;
+}
+
+.cad-cmd-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  background: #090e15;
+}
+
+.cad-cmd-label {
+  color: #38bdf8;
+  font-size: 12px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.cad-cmd-input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  outline: none;
+  user-select: text;
+}
+
+.cad-cmd-input::placeholder {
+  color: #4b5d73;
+}
+
+.cad-status-pill {
+  padding: 3px 8px;
+  border-radius: 3px;
+  border: 1px solid var(--border-subtle);
+  background: #141e2b;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.cad-status-pill.active {
+  background: rgba(34, 197, 94, 0.18);
+  border-color: rgba(34, 197, 94, 0.6);
+  color: #86efac;
+}
+
+/* 模态弹窗（PLINE 转 3DPOLY 配置） */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: rgba(6, 10, 16, 0.72);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.modal-dialog {
+  width: 440px;
+  max-width: calc(100vw - 24px);
+  background: var(--bg-card);
+  border: 1px solid #38bdf8;
+  border-radius: 8px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+}
+
+.modal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 11px 14px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.modal-header h3 {
+  font-size: 13px;
+  color: #7dd3fc;
+}
+
+.modal-close-btn {
+  background: none;
+  border: none;
+  color: var(--text-secondary);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.modal-close-btn:hover {
+  color: #ffffff;
+}
+
+.modal-body {
+  padding: 12px 14px;
+}
+
+.modal-entity-info {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 6px 8px;
+  margin-bottom: 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #facc15;
+}
+
+.modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border-subtle);
 }
 
 /* 土方与放坡结果统计栅格 */
@@ -642,7 +1090,7 @@ input[type='range'] {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 185px;
+  max-height: 170px;
   overflow-y: auto;
 }
 
