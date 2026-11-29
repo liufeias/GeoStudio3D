@@ -1,26 +1,22 @@
 #pragma once
-
 /**
  * @file slope_grading.hpp
- * @brief 向内与向外多级放坡建模、原地面动态求交（Daylighting）、地形缝合与放坡土方算量引擎
+ * @brief 向内与向外多级放坡建模、最后一级自动延长至原地面求交（Daylighting）、地形缝合与土方算量引擎
  *
  * 核心工程能力：
  *   1. 双向多级放坡支持（GradingDirection）：
- *      - kOutward（向外放坡）：适用于填方路基、场地平整垫高、高填方边坡及外扩式露天边坡。
- *        支持每级独立配置坡高、坡比 (1:m)、马道/平台宽度及马道排水横坡。
- *      - kInward（向内放坡）：适用于深基坑分级开挖、水库/蓄水池库盆开挖、露天矿坑阶梯边坡。
- *        支持凹角收缩自相交消解、窄腰多环分裂处理以及闭合基底平台自动封底。
- *   2. 自动挖填判定与原地面动态求交（Auto Cut/Fill & Daylighting）：
- *      - 支持显式指定向下放坡 (-1)、向上放坡 (+1) 或自动按设计高程与原地面高差判定挖填方向 (0)。
- *      - 沿基准多边形轮廓按设定步长加密剖面线，逐级向空间延伸并与第一期原地面 TIN 实时求交；
- *        一旦坡面穿透原地面，立即通过二分迭代精确锁定毫米级**坡脚线/开挖边线 (Daylight Line)**。
- *   3. 三维坡体网格构建与原地面无缝缝合（Seamless Terrain Stitching）：
- *      - 自动生成包含基底/顶面平台、各级边坡面（按挖/填自动着色标签）及各级马道平台的
- *        水密三维三角网（`out_grading_surface`）。
- *      - 同时将坡脚线作为约束边界裁剪原地面 TIN 内部区域，并与放坡设计面沿坡脚线精确缝合，
- *        输出完整的“放坡设计后整体地形模型”（`out_merged_terrain`）。
- *   4. 放坡工程量精确统计：
- *      - 调用精确三棱柱叠加积分器计算放坡挖方量、填方量、净土方量、坡面展开面积及马道面积。
+ *      - kOutward（向外放坡）：适用于填方路基、场地平整垫高、高填方边坡与外扩式边坡；
+ *      - kInward（向内放坡）：适用于深基坑分级开挖、水库/蓄水池库盆开挖、露天矿坑阶梯边坡，
+ *        自动处理凹角内收自相交消解与坑底封底平台。
+ *   2. 自动挖填判定与最后一级边坡自动延长至原地面（extend_last_stage_to_terrain）：
+ *      - 实际工程中设计平台高程与复杂起伏原地面之间的总高差无法预先手算确定；
+ *      - 当 `auto_daylight_to_terrain == true` 且 `extend_last_stage_to_terrain == true` 时：
+ *        前 `N - 1` 级严格按各自设定的级高与马道逐级放坡（若中途提前触及原地面则立即二分锁定坡脚）；
+ *        到达最后一级（第 `N` 级）时，自动沿最后一级设定的坡比 `1:m` 持续向外/向内延长（直至达到
+ *        `max_extension_height` 安全上限），精准追踪并与原地面三角网交汇生成毫米级封闭坡脚线。
+ *   3. 三维水密坡体网格构建与原地面无缝缝合：
+ *      - 采用规范化等长环表（Canonical Ring Grid）构建 100% 水密、零越界、零退化面片的三维放坡网；
+ *      - 可选输出与第一期原地面合并缝合后的完整设计地形，并调用高精度三棱柱叠加引擎统计挖填土方量。
  */
 
 #include <cstdint>
@@ -53,9 +49,9 @@ enum class GradingVerticalMode : int32_t {
  * @brief 单级放坡与马道参数配置
  */
 struct SlopeStageSpec {
-    double stage_height = 8.0;          ///< 本级边坡最大垂直高差（米，必须 > 0）
+    double stage_height = 8.0;          ///< 本级边坡垂直高差（米；若为最后一级且开启自动延长则作为名义参考值）
     double slope_ratio = 1.5;           ///< 边坡坡比 1:m 中的 m 值（水平宽度 / 垂直高度，如 1.5 表示 1:1.5）
-    double berm_width = 2.0;            ///< 本级坡顶/坡底马道（平台）水平宽度（米，0 表示无马道）
+    double berm_width = 2.0;            ///< 本级坡底/坡顶马道（平台）水平宽度（米，0 表示无马道）
     double berm_slope_ratio = 0.0;      ///< 马道排水坡度（垂直高差 / 水平宽度，如 -0.02 表示向外排水 2%）
 };
 
@@ -68,23 +64,31 @@ struct MultiStageGradingOptions {
 
     /**
      * @brief 基准设计轮廓多边形（RTC 局部坐标系，至少 3 个顶点，自动闭合）
-     *        若 use_uniform_base_elevation 为 true，则所有顶点高程统一采用 base_elevation。
      */
     std::vector<Vec3d> base_polygon;
     bool use_uniform_base_elevation = false;
     double base_elevation = 0.0;
 
     /**
-     * @brief 多级边坡参数序列（至少包含 1 级；若设有多级则按顺序逐级外扩或内收）
+     * @brief 多级边坡参数序列（至少包含 1 级）
      */
     std::vector<SlopeStageSpec> stages;
 
     /**
      * @brief 是否自动与原地面三角网求交并在坡脚线/开挖边线处终止放坡（Daylighting）
-     *        - true : 遇到原地面立即终止，生成自然贴合地形的封闭坡脚线/开挖线
-     *        - false: 严格按所有 stages 规定的总高差完整放坡（适用于固定底标高基坑/水池设计）
      */
     bool auto_daylight_to_terrain = true;
+
+    /**
+     * @brief 是否允许最后一级边坡按其坡比自动无限延伸（受 max_extension_height 安全上限约束）
+     *        直至与原地面三角网相交，解决设计面到原地面总高差无法提前手算的问题（默认 true）
+     */
+    bool extend_last_stage_to_terrain = true;
+
+    /**
+     * @brief 最后一级自动延长时的安全最大垂直高差上限（米，默认 500.0m，防止无原地面区域无限延伸）
+     */
+    double max_extension_height = 500.0;
 
     /**
      * @brief 向内放坡（kInward）且未触及地形时，是否自动封底生成基坑/库盆底板平面（默认 true）
@@ -92,7 +96,7 @@ struct MultiStageGradingOptions {
     bool cap_inward_bottom = true;
 
     /**
-     * @brief 基准轮廓沿边加密采样步长（米，默认 1.5m，越小则坡脚线贴合起伏地形越精细）
+     * @brief 基准轮廓沿边加密采样步长（米，默认 1.5m，越小坡脚线贴合地形越精细）
      */
     double perimeter_sample_step = 1.5;
 
@@ -113,7 +117,7 @@ struct MultiStageGradingResult {
     double berm_surface_area_m2 = 0.0;      ///< 各级马道平台三维总面积（平方米）
     double base_pad_area_m2 = 0.0;          ///< 基准设计平台/坑底平面面积（平方米）
     uint32_t actual_stages_used = 0;        ///< 实际参与放坡的最大级数
-    bool daylight_converged = false;        ///< 是否全部轮廓均成功与原地面相交闭合
+    bool daylight_converged = false;        ///< 是否全部轮廓断面均成功与原地面相交闭合
     double elapsed_seconds = 0.0;           ///< 放坡建模与算量总耗时（秒）
 };
 
@@ -127,13 +131,6 @@ public:
 
     /**
      * @brief 执行多级放坡建模、坡脚线求交提取、原地面缝合及放坡土方算量
-     *
-     * @param original_terrain 第一期原始地面三角网（当 auto_daylight_to_terrain 为 true 或需缝合/算量时必须有效）
-     * @param options 多级放坡设计参数
-     * @param out_grading_surface 输出：纯放坡设计面三角网（含基准面、各级坡面及马道，region_tag 区分区域）
-     * @param out_merged_terrain 可选输出：与原地面沿坡脚线裁剪缝合后的完整设计地形三角网（传 nullptr 则跳过缝合）
-     * @param out_result 输出：完整放坡统计与土方工程量报告
-     * @return 操作结果状态
      */
     [[nodiscard]] OperationResult GenerateMultiStageGrading(
         const TiledTinSurface& original_terrain,

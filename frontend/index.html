@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GeoStudio 3D — 任意多期点云三角网、CAD 矢量绘线与土方放坡系统</title>
+  <title>GeoStudio 3D — 多期测绘点云、CAD 矢量绘线与三维土方放坡系统</title>
   <!--
     文档解析最早期注册全局捕获阶段右键菜单屏蔽器：
     1. 彻底阻止 WebView2 / WebKitGTK / WKWebView 弹出浏览器默认 HTML 右键菜单；
-    2. 仅调用 preventDefault() 而不阻断事件冒泡，确保 Three.js 右键平移以及 AutoCAD 右键确认结束绘制完整可用。
+    2. 仅调用 preventDefault() 而不阻断事件传播，确保 Three.js 右键平移与 AutoCAD 右键完成绘线正常触发。
   -->
   <script>
     (function () {
@@ -294,7 +294,7 @@
             <div>统一 RTC 原点: <span id="hud-rtc-origin">未加载</span></div>
           </div>
 
-          <!-- AutoCAD 绘图动态光标提示浮标（实时显示距离、方位角、高差、捕捉状态） -->
+          <!-- AutoCAD 绘图动态光标提示浮标 -->
           <div id="cad-cursor-hud" class="cad-cursor-hud" style="display: none;"></div>
 
           <!-- 逐节点高程交互采集浮窗（3DPOLY 逐点模式 & PLINE 转 3DPOLY 逐点模式共用） -->
@@ -399,7 +399,6 @@
             <button id="btn-panel-3dpoly" class="btn btn-cad btn-sm">绘制 3DPOLY (3P)</button>
           </div>
 
-          <!-- 3DPOLY / PLINE 高程采集方式设置 -->
           <div class="cad-elev-config-box">
             <div class="form-group" style="margin-bottom: 6px;">
               <label for="sel-cad-elev-mode">绘制高程采集方式</label>
@@ -427,7 +426,6 @@
             </div>
           </div>
 
-          <!-- 持久化多段线实体清单 -->
           <div id="cad-entities-list" class="cad-entity-list">
             <div class="empty-period-hint">
               尚未绘制矢量线。可使用 PLINE / 3DPOLY 绘制边界或特征线，支持 PLINE 转 3DPOLY 并一键用于算量范围、特征线嵌入、裁剪或放坡。
@@ -435,7 +433,7 @@
           </div>
         </section>
 
-        <!-- 任意两期三角网土方算量（支持绑定 CAD 闭合多段线作为 ROI 算量范围线） -->
+        <!-- 任意两期三角网土方算量 -->
         <section class="panel-card">
           <h2 class="card-title">任意两期三角网土方算量</h2>
           <div class="roi-status-bar">
@@ -469,7 +467,7 @@
           </div>
         </section>
 
-        <!-- 向内/向外多级放坡设计 -->
+        <!-- 向内/向外多级放坡设计（支持最后一级边坡自动延长至与原地面相交） -->
         <section class="panel-card">
           <h2 class="card-title">向内 / 向外多级放坡设计</h2>
           <div class="roi-status-bar">
@@ -523,6 +521,25 @@
             <input type="checkbox" id="chk-grade-daylight" checked />
             <span>自动与原地面求交生成坡脚线 (Daylighting)</span>
           </label>
+          <label
+            class="checkbox-row"
+            title="开启后无需提前手算总高差：最后一级边坡将按设定坡比持续自动延长直至精准穿透原地面三角网"
+          >
+            <input type="checkbox" id="chk-grade-extend-last" checked />
+            <span>最后一级边坡自动延长至与原地面相交</span>
+          </label>
+          <div class="form-group" id="row-grade-max-ext-h">
+            <label for="num-grade-max-ext-h">自动延长最大安全高差上限 (m)</label>
+            <input
+              type="number"
+              id="num-grade-max-ext-h"
+              class="form-control"
+              value="500.0"
+              min="5"
+              max="5000"
+              step="10"
+            />
+          </div>
           <label class="checkbox-row">
             <input type="checkbox" id="chk-grade-stitch" checked />
             <span>生成与原地面无缝缝合完整地形</span>

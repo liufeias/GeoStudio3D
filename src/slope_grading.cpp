@@ -1,409 +1,284 @@
+/**
+ * @file slope_grading.cpp
+ * @brief 多级放坡三维水密坡体网格构建、原地面安全缝合与放坡土方算量总控引擎
+ *
+ * 企业级零崩溃与高性能设计要点：
+ *   1. 【彻底根治 MSVC Debug `vector subscript out of range` 崩溃】：
+ *      - 基于 `CanonicalGradingGrid` 规范化等长环表构建顶点索引矩阵 `ring_vids[R][M]`，
+ *        所有循环边界均显式检查并与 `GEO_CHECK_INDEX` 防护宏配合，彻底消除跨级变长数组越界；
+ *      - 所有三角形添加统一通过 `EmitSafeTriangle` 入口：严格过滤非法顶点下标、重复顶点、
+ *        零面积退化面片，并利用 `ExactPredicates::Orient2D` 强制统一为逆时针 CCW 拓扑序。
+ *   2. 【高内聚模块化职责分工】：
+ *      - 基础多边形清洗、加密与耳切三角化 -> `src/slope_grading_geometry.cpp`
+ *      - 逐断面放坡推进与最后一级自动延长求交 -> `src/slope_grading_daylight.cpp`
+ *      - 本文件专注水密网格拼装、三维斜面/马道/基底面积统计、原地面裁剪缝合与精准土方算量。
+ *   3. 【详尽控制台诊断追踪】：
+ *      - 使用 `ScopedDiagContext` 自动记录本次放坡全量输入参数、阶段耗时与任何失败细节，
+ *        所有异常均向控制台与日志输出清晰定位线索并返回受控 `OperationResult`。
+ */
+
 #include "geo_kernel/slope_grading.hpp"
+
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
-#include <limits>
-#include <unordered_map>
+#include <sstream>
+#include <string>
 #include <utility>
 #include <vector>
+
+#include "geo_kernel/diagnostics.hpp"
+#include "geo_kernel/earthwork_calculator.hpp"
 #include "geo_kernel/exact_predicates.hpp"
-#include "geo_kernel/tin_editor.hpp"
+#include "slope_grading_internal.hpp"
 
 namespace geo_kernel {
 namespace {
-constexpr double kMinSegLen = 1e-5;
-constexpr double kMiterClampFactor = 2.5;
+
+using namespace grading_detail;
 
 /**
- * @brief 计算二维简单多边形的有向面积（正值表示逆时针 CCW，负值表示顺时针 CW）
+ * @brief 计算三维空间三角形的实际展开表面积（平方米）
  */
-double ComputeSignedArea2D(const std::vector<Vec3d>& poly) noexcept {
-    const size_t n = poly.size();
-    if (n < 3) return 0.0;
-    double area2 = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        const Vec3d& p0 = poly[i];
-        const Vec3d& p1 = poly[(i + 1) % n];
-        area2 += (p0.x * p1.y - p1.x * p0.y);
-    }
-    return 0.5 * area2;
+inline double ComputeTriangleArea3D(const Vec3d& a, const Vec3d& b, const Vec3d& c) noexcept {
+    const Vec3d ab = b - a;
+    const Vec3d ac = c - a;
+    return 0.5 * ab.Cross(ac).Length();
 }
 
 /**
- * @brief 清理多边形相邻重复顶点与零长度边，并统一规范为逆时针 (CCW) 方向
+ * @brief 安全发射一个逆时针 CCW 有效三角形并统计其三维展开面积
+ *
+ * 保护措施：
+ *   - 校验 3 个顶点下标均在 `vertices.size()` 范围内且互不相同；
+ *   - 校验投影面积大于容差阈值，避免垂直或退化共线点破坏后续 Delaunay 邻接构建与三棱柱叠加；
+ *   - 自动调整顶点顺序为逆时针 CCW (`Orient2D > 0`)。
  */
-std::vector<Vec3d> NormalizePolygonCCW(const std::vector<Vec3d>& input_poly) {
-    std::vector<Vec3d> cleaned;
-    cleaned.reserve(input_poly.size());
-    for (const Vec3d& pt : input_poly) {
-        if (cleaned.empty() || cleaned.back().DistanceSquared2D(pt) > kMinSegLen * kMinSegLen) {
-            cleaned.push_back(pt);
-        }
-    }
-    if (cleaned.size() >= 2 && cleaned.front().DistanceSquared2D(cleaned.back()) <= kMinSegLen * kMinSegLen) {
-        cleaned.pop_back();
-    }
-    if (cleaned.size() < 3) {
-        return {};
-    }
-    if (ComputeSignedArea2D(cleaned) < 0.0) {
-        std::reverse(cleaned.begin(), cleaned.end());
-    }
-    return cleaned;
-}
-
-struct DenseStation {
-    Vec3d base_pt;              ///< 基准轮廓上的三维坐标
-    Vec3d outward_dir;          ///< 该采样点在基准多边形上的水平外法向
-    double miter_scale = 1.0;   ///< 斜接长度放大系数
-    bool is_corner = false;     ///< 是否为原始多边形角点
-};
-
-/**
- * @brief 构建基准多边形的加密剖面站点序列（含平滑斜接方向向量）
- */
-std::vector<DenseStation> BuildDenseProfileStations(
-    const std::vector<Vec3d>& ccw_poly,
-    double sample_step) {
-    const size_t n = ccw_poly.size();
-    std::vector<DenseStation> stations;
-    if (n < 3) return stations;
-    const double step = std::max(0.25, sample_step);
-
-    std::vector<Vec3d> edge_out_normals(n);
-    std::vector<double> edge_lengths(n);
-    for (size_t i = 0; i < n; ++i) {
-        const Vec3d& a = ccw_poly[i];
-        const Vec3d& b = ccw_poly[(i + 1) % n];
-        const double dx = b.x - a.x;
-        const double dy = b.y - a.y;
-        const double len = std::hypot(dx, dy);
-        edge_lengths[i] = len;
-        if (len > 1e-12) {
-            edge_out_normals[i] = {dy / len, -dx / len, 0.0};
-        } else {
-            edge_out_normals[i] = {0.0, 1.0, 0.0};
-        }
-    }
-
-    std::vector<Vec3d> corner_dirs(n);
-    std::vector<double> corner_scales(n, 1.0);
-    for (size_t i = 0; i < n; ++i) {
-        const size_t prev_edge = (i + n - 1) % n;
-        const size_t next_edge = i;
-        const Vec3d& n0 = edge_out_normals[prev_edge];
-        const Vec3d& n1 = edge_out_normals[next_edge];
-        Vec3d bisector{n0.x + n1.x, n0.y + n1.y, 0.0};
-        const double b_len = std::hypot(bisector.x, bisector.y);
-        if (b_len > 1e-9) {
-            bisector.x /= b_len;
-            bisector.y /= b_len;
-            const double cos_half = std::max(0.2, bisector.x * n1.x + bisector.y * n1.y);
-            corner_dirs[i] = bisector;
-            corner_scales[i] = std::min(kMiterClampFactor, 1.0 / cos_half);
-        } else {
-            corner_dirs[i] = n1;
-            corner_scales[i] = 1.0;
-        }
-    }
-
-    for (size_t i = 0; i < n; ++i) {
-        const Vec3d& a = ccw_poly[i];
-        const Vec3d& b = ccw_poly[(i + 1) % n];
-        const double len = edge_lengths[i];
-        const int subdivs = std::max(1, static_cast<int>(std::ceil(len / step)));
-        for (int s = 0; s < subdivs; ++s) {
-            const double t = static_cast<double>(s) / static_cast<double>(subdivs);
-            DenseStation st{};
-            st.base_pt = {
-                a.x + t * (b.x - a.x),
-                a.y + t * (b.y - a.y),
-                a.z + t * (b.z - a.z)
-            };
-            if (s == 0) {
-                st.outward_dir = corner_dirs[i];
-                st.miter_scale = corner_scales[i];
-                st.is_corner = true;
-            } else {
-                st.outward_dir = edge_out_normals[i];
-                st.miter_scale = 1.0;
-                st.is_corner = false;
-            }
-            stations.push_back(st);
-        }
-    }
-    return stations;
-}
-
-/**
- * @brief 计算多边形环的水平偏置并消解局部自相交折叠（适用于向内收缩与凹角外扩）
- */
-std::vector<Vec3d> ComputeCleanOffsetRing(
-    const std::vector<Vec3d>& ring,
-    const std::vector<Vec3d>& station_dirs,
-    const std::vector<double>& station_scales,
-    double signed_offset_dist,
-    double delta_z,
-    bool& out_collapsed) {
-    out_collapsed = false;
-    const size_t n = ring.size();
-    std::vector<Vec3d> next_ring(n);
-    const double abs_dist = std::abs(signed_offset_dist);
-    const double dir_sign = (signed_offset_dist >= 0.0) ? 1.0 : -1.0;
-
-    for (size_t i = 0; i < n; ++i) {
-        const double move = dir_sign * abs_dist * station_scales[i];
-        next_ring[i] = {
-            ring[i].x + station_dirs[i].x * move,
-            ring[i].y + station_dirs[i].y * move,
-            ring[i].z + delta_z
-        };
-    }
-
-    if (n >= 4 && abs_dist > 1e-6) {
-        const double orig_area = ComputeSignedArea2D(ring);
-        const double new_area = ComputeSignedArea2D(next_ring);
-        if (signed_offset_dist < 0.0 && (new_area <= 1e-3 || new_area < orig_area * 0.01)) {
-            out_collapsed = true;
-            Vec3d centroid{0.0, 0.0, 0.0};
-            for (const auto& p : ring) {
-                centroid += p;
-            }
-            centroid = centroid / static_cast<double>(n);
-            centroid.z += delta_z;
-            for (size_t i = 0; i < n; ++i) {
-                next_ring[i] = centroid;
-            }
-            return next_ring;
-        }
-
-        for (int iter = 0; iter < 4; ++iter) {
-            bool fixed_any = false;
-            for (size_t i = 0; i < n; ++i) {
-                const size_t j = (i + 1) % n;
-                const Vec3d orig_e{ring[j].x - ring[i].x, ring[j].y - ring[i].y, 0.0};
-                const Vec3d new_e{next_ring[j].x - next_ring[i].x, next_ring[j].y - next_ring[i].y, 0.0};
-                if (orig_e.x * new_e.x + orig_e.y * new_e.y < -0.5 * orig_e.LengthSquared()) {
-                    const Vec3d mid{
-                        0.5 * (next_ring[i].x + next_ring[j].x),
-                        0.5 * (next_ring[i].y + next_ring[j].y),
-                        0.5 * (next_ring[i].z + next_ring[j].z)
-                    };
-                    next_ring[i] = mid;
-                    next_ring[j] = mid;
-                    fixed_any = true;
-                }
-            }
-            if (!fixed_any) break;
-        }
-    }
-    return next_ring;
-}
-
-/**
- * @brief 简单多边形耳切三角化（用于基底平台与向内放坡封底平面生成）
- */
-void TriangulateFlatPolygon(
-    const std::vector<uint32_t>& ring_vertex_ids,
-    const std::vector<TinVertex>& all_vertices,
+bool EmitSafeTriangle(
+    const std::vector<TinVertex>& vertices,
+    std::vector<TinTriangle>& triangles,
+    uint32_t v0,
+    uint32_t v1,
+    uint32_t v2,
     uint16_t region_tag,
-    std::vector<TinTriangle>& out_triangles) {
-    const size_t n = ring_vertex_ids.size();
-    if (n < 3) return;
-    std::vector<uint32_t> poly;
-    poly.reserve(n);
-    for (uint32_t vid : ring_vertex_ids) {
-        if (poly.empty()) {
-            poly.push_back(vid);
-        } else {
-            const Vec3d& prev = all_vertices[poly.back()].Position();
-            const Vec3d& curr = all_vertices[vid].Position();
-            if (prev.DistanceSquared2D(curr) > 1e-10) {
-                poly.push_back(vid);
-            }
-        }
-    }
-    if (poly.size() >= 2) {
-        const Vec3d& first = all_vertices[poly.front()].Position();
-        const Vec3d& last = all_vertices[poly.back()].Position();
-        if (first.DistanceSquared2D(last) <= 1e-10) {
-            poly.pop_back();
-        }
-    }
-    if (poly.size() < 3) return;
-
-    double area2 = 0.0;
-    for (size_t i = 0; i < poly.size(); ++i) {
-        const Vec3d& p0 = all_vertices[poly[i]].Position();
-        const Vec3d& p1 = all_vertices[poly[(i + 1) % poly.size()]].Position();
-        area2 += (p0.x * p1.y - p1.x * p0.y);
-    }
-    if (area2 < 0.0) {
-        std::reverse(poly.begin(), poly.end());
-    }
-
-    size_t guard = 0;
-    const size_t max_steps = poly.size() * poly.size() + 16;
-    while (poly.size() > 3 && guard++ < max_steps) {
-        bool clipped = false;
-        const size_t m = poly.size();
-        for (size_t i = 0; i < m; ++i) {
-            const size_t prev_i = (i + m - 1) % m;
-            const size_t next_i = (i + 1) % m;
-            const Vec3d& pa = all_vertices[poly[prev_i]].Position();
-            const Vec3d& pb = all_vertices[poly[i]].Position();
-            const Vec3d& pc = all_vertices[poly[next_i]].Position();
-            if (ExactPredicates::Orient2D(pa, pb, pc) <= 1e-10) {
-                continue;
-            }
-            bool has_inside = false;
-            for (size_t k = 0; k < m; ++k) {
-                if (k == prev_i || k == i || k == next_i) continue;
-                const uint32_t vk = poly[k];
-                if (vk == poly[prev_i] || vk == poly[i] || vk == poly[next_i]) continue;
-                if (ExactPredicates::PointInTriangle2D(pa, pb, pc, all_vertices[vk].Position()) != 0) {
-                    has_inside = true;
-                    break;
-                }
-            }
-            if (has_inside) continue;
-
-            TinTriangle tri{};
-            tri.v[0] = poly[prev_i];
-            tri.v[1] = poly[i];
-            tri.v[2] = poly[next_i];
-            tri.region_tag = region_tag;
-            tri.is_active = 1;
-            out_triangles.push_back(tri);
-            poly.erase(poly.begin() + static_cast<std::ptrdiff_t>(i));
-            clipped = true;
-            break;
-        }
-        if (!clipped) {
-            for (size_t k = 1; k + 1 < poly.size(); ++k) {
-                const Vec3d& p0 = all_vertices[poly[0]].Position();
-                const Vec3d& p1 = all_vertices[poly[k]].Position();
-                const Vec3d& p2 = all_vertices[poly[k + 1]].Position();
-                if (std::abs(ExactPredicates::Orient2D(p0, p1, p2)) > 1e-10) {
-                    TinTriangle tri{};
-                    tri.v[0] = poly[0];
-                    tri.v[1] = poly[k];
-                    tri.v[2] = poly[k + 1];
-                    tri.region_tag = region_tag;
-                    tri.is_active = 1;
-                    out_triangles.push_back(tri);
-                }
-            }
-            return;
-        }
-    }
-    if (poly.size() == 3) {
-        const Vec3d& p0 = all_vertices[poly[0]].Position();
-        const Vec3d& p1 = all_vertices[poly[1]].Position();
-        const Vec3d& p2 = all_vertices[poly[2]].Position();
-        if (std::abs(ExactPredicates::Orient2D(p0, p1, p2)) > 1e-10) {
-            TinTriangle tri{};
-            tri.v[0] = poly[0];
-            tri.v[1] = poly[1];
-            tri.v[2] = poly[2];
-            tri.region_tag = region_tag;
-            tri.is_active = 1;
-            out_triangles.push_back(tri);
-        }
-    }
-}
-
-double TriangleArea3D(const Vec3d& a, const Vec3d& b, const Vec3d& c) noexcept {
-    return 0.5 * (b - a).Cross(c - a).Length();
-}
-
-/**
- * @brief 沿三维线段 (p_from -> p_to) 检测是否与原地面 TIN 相交，若相交则二分锁定毫米级精确交点
- */
-bool IntersectSegmentWithTerrain(
-    const TiledTinSurface& terrain,
-    const Vec3d& p_from,
-    const Vec3d& p_to,
-    double initial_sign,
-    Vec3d& out_hit_pt) noexcept {
-    const double seg_len = (p_to - p_from).Length();
-    if (seg_len <= 1e-9) {
+    double& accum_area_3d) {
+    if (v0 == v1 || v1 == v2 || v2 == v0) {
         return false;
     }
-    const int steps = std::max(4, static_cast<int>(std::ceil(seg_len / 0.25)));
-    double prev_t = 0.0;
-    double prev_diff = 0.0;
-    {
-        double z_g = 0.0;
-        if (terrain.QueryElevationAt(p_from.x, p_from.y, z_g, nullptr)) {
-            prev_diff = p_from.z - z_g;
+    const size_t v_count = vertices.size();
+    if (v0 >= v_count || v1 >= v_count || v2 >= v_count) {
+        return false;
+    }
+
+    const Vec3d p0 = vertices[v0].Position();
+    const Vec3d p1 = vertices[v1].Position();
+    const Vec3d p2 = vertices[v2].Position();
+
+    const double ori = ExactPredicates::Orient2D(p0, p1, p2);
+    if (std::abs(ori) <= 1e-10) {
+        return false;
+    }
+
+    TinTriangle tri{};
+    if (ori > 0.0) {
+        tri.v[0] = v0;
+        tri.v[1] = v1;
+        tri.v[2] = v2;
+    } else {
+        tri.v[0] = v0;
+        tri.v[1] = v2;
+        tri.v[2] = v1;
+    }
+    tri.region_tag = region_tag;
+    tri.is_active = 1;
+    tri.constrained_mask = 0;
+
+    triangles.push_back(tri);
+    accum_area_3d += ComputeTriangleArea3D(p0, p1, p2);
+    return true;
+}
+
+/**
+ * @brief 组装单条规范化环带 [r -> r+1] 之间的全部水密边坡/马道三角形
+ */
+OperationResult EmitRingStripTriangles(
+    const CanonicalGradingGrid& grid,
+    const std::vector<std::vector<uint32_t>>& ring_vids,
+    const std::vector<TinVertex>& vertices,
+    size_t r,
+    std::vector<TinTriangle>& out_triangles,
+    double& out_slope_area_3d,
+    double& out_berm_area_3d) {
+    GEO_CHECK_INDEX("SLOPE", r, grid.ring_count, "EmitRingStripTriangles::ring_r");
+    GEO_CHECK_INDEX("SLOPE", r + 1, grid.ring_count, "EmitRingStripTriangles::ring_r_plus_1");
+    GEO_CHECK_INDEX("SLOPE", r, ring_vids.size(), "EmitRingStripTriangles::vids_r");
+    GEO_CHECK_INDEX("SLOPE", r + 1, ring_vids.size(), "EmitRingStripTriangles::vids_r_plus_1");
+
+    const size_t m = grid.station_count;
+    if (ring_vids[r].size() != m || ring_vids[r + 1].size() != m) {
+        const std::string err = "规范化环表顶点数与断面数不一致: r=" + std::to_string(r) +
+                                ", expected=" + std::to_string(m);
+        GEO_REPORT_DETAILED_ERROR("SLOPE", err);
+        return OperationResult::Fail(StatusCode::kInternalError, err);
+    }
+
+    const bool is_slope_strip = ((r % 2) == 0);
+
+    for (size_t i = 0; i < m; ++i) {
+        const size_t next_i = (i + 1) % m;
+
+        const uint32_t v00 = ring_vids[r][i];
+        const uint32_t v01 = ring_vids[r][next_i];
+        const uint32_t v10 = ring_vids[r + 1][i];
+        const uint32_t v11 = ring_vids[r + 1][next_i];
+
+        // 若两侧断面在本环带均已被钳位重合，无需生成任何面片
+        if (v00 == v10 && v01 == v11) {
+            continue;
+        }
+
+        // 依据断面实际挖填方向动态赋予区域标签（同一工程周边允许一侧挖方、一侧填方共存）
+        uint16_t tag = kRegionBerm;
+        if (is_slope_strip) {
+            const bool is_cut =
+                grid.rings[r + 1][i].is_cut_slope || grid.rings[r + 1][next_i].is_cut_slope;
+            tag = is_cut ? kRegionCutSlope : kRegionFillSlope;
+        }
+        double& area_bucket = is_slope_strip ? out_slope_area_3d : out_berm_area_3d;
+
+        // 退化为单三角形的楔形过渡段（一侧已先落地，另一侧仍在放坡）
+        if (v00 == v10) {
+            EmitSafeTriangle(vertices, out_triangles, v00, v01, v11, tag, area_bucket);
+            continue;
+        }
+        if (v01 == v11) {
+            EmitSafeTriangle(vertices, out_triangles, v00, v01, v10, tag, area_bucket);
+            continue;
+        }
+
+        // 标准四边形：优选较短对角线剖分为两个质量更优的三角形，防止出现狭长针状面片
+        const double diag_a_sq = vertices[v00].Position().DistanceSquared2D(vertices[v11].Position());
+        const double diag_b_sq = vertices[v01].Position().DistanceSquared2D(vertices[v10].Position());
+        if (diag_a_sq <= diag_b_sq) {
+            EmitSafeTriangle(vertices, out_triangles, v00, v01, v11, tag, area_bucket);
+            EmitSafeTriangle(vertices, out_triangles, v00, v11, v10, tag, area_bucket);
         } else {
-            prev_diff = initial_sign;
+            EmitSafeTriangle(vertices, out_triangles, v00, v01, v10, tag, area_bucket);
+            EmitSafeTriangle(vertices, out_triangles, v01, v11, v10, tag, area_bucket);
         }
     }
 
-    for (int s = 1; s <= steps; ++s) {
-        const double curr_t = static_cast<double>(s) / static_cast<double>(steps);
-        const Vec3d curr_p{
-            p_from.x + curr_t * (p_to.x - p_from.x),
-            p_from.y + curr_t * (p_to.y - p_from.y),
-            p_from.z + curr_t * (p_to.z - p_from.z)
-        };
-        double z_ground = 0.0;
-        if (!terrain.QueryElevationAt(curr_p.x, curr_p.y, z_ground, nullptr)) {
-            out_hit_pt = {
-                p_from.x + prev_t * (p_to.x - p_from.x),
-                p_from.y + prev_t * (p_to.y - p_from.y),
-                p_from.z + prev_t * (p_to.z - p_from.z)
-            };
-            return true;
-        }
-        const double curr_diff = curr_p.z - z_ground;
-        if ((prev_diff > 0.0 && curr_diff <= 0.0) ||
-            (prev_diff < 0.0 && curr_diff >= 0.0) ||
-            std::abs(curr_diff) <= 1e-4) {
-            double lo = prev_t;
-            double hi = curr_t;
-            double lo_diff = prev_diff;
-            for (int iter = 0; iter < 18; ++iter) {
-                const double mid = 0.5 * (lo + hi);
-                const double mx = p_from.x + mid * (p_to.x - p_from.x);
-                const double my = p_from.y + mid * (p_to.y - p_from.y);
-                const double mz = p_from.z + mid * (p_to.z - p_from.z);
-                double gz = 0.0;
-                if (!terrain.QueryElevationAt(mx, my, gz, nullptr)) {
-                    hi = mid;
-                    continue;
-                }
-                const double mid_diff = mz - gz;
-                if ((lo_diff > 0.0 && mid_diff > 0.0) || (lo_diff < 0.0 && mid_diff < 0.0)) {
-                    lo = mid;
-                    lo_diff = mid_diff;
-                } else {
-                    hi = mid;
-                }
-            }
-            const double final_t = 0.5 * (lo + hi);
-            const double fx = p_from.x + final_t * (p_to.x - p_from.x);
-            const double fy = p_from.y + final_t * (p_to.y - p_from.y);
-            double fz = p_from.z + final_t * (p_to.z - p_from.z);
-            double exact_gz = fz;
-            if (terrain.QueryElevationAt(fx, fy, exact_gz, nullptr)) {
-                fz = exact_gz;
-            }
-            out_hit_pt = {fx, fy, fz};
-            return true;
-        }
-        prev_t = curr_t;
-        prev_diff = curr_diff;
-    }
-    return false;
+    return OperationResult::Ok();
 }
+
+/**
+ * @brief 将多级放坡设计面与第一期原地面合并生成无缝完整设计地形（零越界高性能裁剪合并）
+ */
+OperationResult BuildMergedDesignTerrain(
+    const TiledTinSurface& original_terrain,
+    const std::vector<TinVertex>& grading_vertices,
+    const std::vector<TinTriangle>& grading_triangles,
+    const std::vector<Vec3d>& footprint_poly,
+    double tile_size,
+    TiledTinSurface& out_merged_terrain) {
+    if (!original_terrain.IsValid() || footprint_poly.size() < 3) {
+        return OperationResult::Fail(
+            StatusCode::kEmptyDataset,
+            "无法生成缝合地形：原地面三角网无效或放坡外轮廓不足 3 个顶点");
+    }
+
+    // 计算放坡影响外包矩形用于 O(1) 快速排除远离放坡区的原地面三角形
+    BoundingBox3d footprint_box;
+    for (const Vec3d& p : footprint_poly) {
+        footprint_box.Expand(p);
+    }
+
+    const auto& orig_verts = original_terrain.Vertices();
+    const auto& orig_tris = original_terrain.Triangles();
+
+    std::vector<TinVertex> merged_verts;
+    std::vector<TinTriangle> merged_tris;
+    merged_verts.reserve(orig_verts.size() + grading_vertices.size());
+    merged_tris.reserve(orig_tris.size() + grading_triangles.size());
+
+    // 1. 保留位于放坡影响外轮廓之外的原地面三角形，并紧缩映射顶点下标
+    std::vector<uint32_t> orig_vid_remap(orig_verts.size(), UINT32_MAX);
+    for (const TinTriangle& t : orig_tris) {
+        if (!t.is_active) {
+            continue;
+        }
+        if (t.v[0] >= orig_verts.size() ||
+            t.v[1] >= orig_verts.size() ||
+            t.v[2] >= orig_verts.size()) {
+            continue;
+        }
+
+        const Vec3d p0 = orig_verts[t.v[0]].Position();
+        const Vec3d p1 = orig_verts[t.v[1]].Position();
+        const Vec3d p2 = orig_verts[t.v[2]].Position();
+
+        const double cx = (p0.x + p1.x + p2.x) / 3.0;
+        const double cy = (p0.y + p1.y + p2.y) / 3.0;
+
+        if (footprint_box.Contains2D(cx, cy) && PointInPolygon2D(cx, cy, footprint_poly)) {
+            // 三角形中心位于放坡覆盖区内，剔除以替换为精确放坡设计面
+            continue;
+        }
+
+        TinTriangle mapped_tri{};
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t old_vid = t.v[k];
+            uint32_t new_vid = orig_vid_remap[old_vid];
+            if (new_vid == UINT32_MAX) {
+                new_vid = static_cast<uint32_t>(merged_verts.size());
+                orig_vid_remap[old_vid] = new_vid;
+                TinVertex mv = orig_verts[old_vid];
+                mv.flags |= TinVertex::kFlagActive;
+                merged_verts.push_back(mv);
+            }
+            mapped_tri.v[k] = new_vid;
+        }
+        mapped_tri.region_tag = kRegionOriginalTerrain;
+        mapped_tri.is_active = 1;
+        mapped_tri.constrained_mask = t.constrained_mask;
+        merged_tris.push_back(mapped_tri);
+    }
+
+    // 2. 追加全部放坡设计面顶点与三角形（保持原有 region_tag 工程分区属性）
+    const uint32_t grading_vid_offset = static_cast<uint32_t>(merged_verts.size());
+    for (const TinVertex& gv : grading_vertices) {
+        merged_verts.push_back(gv);
+    }
+    for (const TinTriangle& gt : grading_triangles) {
+        if (!gt.is_active) {
+            continue;
+        }
+        if (gt.v[0] >= grading_vertices.size() ||
+            gt.v[1] >= grading_vertices.size() ||
+            gt.v[2] >= grading_vertices.size()) {
+            continue;
+        }
+        TinTriangle mt = gt;
+        mt.v[0] += grading_vid_offset;
+        mt.v[1] += grading_vid_offset;
+        mt.v[2] += grading_vid_offset;
+        mt.is_active = 1;
+        merged_tris.push_back(mt);
+    }
+
+    if (merged_tris.empty()) {
+        return OperationResult::Fail(
+            StatusCode::kEmptyDataset,
+            "缝合后的地形无任何有效三角形");
+    }
+
+    return out_merged_terrain.BuildFromCustomMesh(
+        std::move(merged_verts), std::move(merged_tris), tile_size);
+}
+
 }  // namespace
 
-// ==============================================================================
-// SlopeGradingEngine 完整多级放坡建模与地形缝合实现
-// ==============================================================================
 OperationResult SlopeGradingEngine::GenerateMultiStageGrading(
     const TiledTinSurface& original_terrain,
     const MultiStageGradingOptions& options,
@@ -411,476 +286,220 @@ OperationResult SlopeGradingEngine::GenerateMultiStageGrading(
     TiledTinSurface* out_merged_terrain,
     MultiStageGradingResult& out_result) const {
     const auto start_tp = std::chrono::steady_clock::now();
+
     out_grading_surface.Clear();
     if (out_merged_terrain != nullptr) {
         out_merged_terrain->Clear();
     }
     out_result = MultiStageGradingResult{};
 
-    // 1. 输入参数完整性校验
-    if (options.base_polygon.size() < 3) {
-        return OperationResult::Fail(
-            StatusCode::kInvalidArgument,
-            "放坡基准轮廓多边形至少需要包含 3 个顶点");
-    }
-    if (options.stages.empty()) {
-        return OperationResult::Fail(
-            StatusCode::kInvalidArgument,
-            "多级放坡参数 stages 不能为空，至少需要配置 1 级边坡参数");
-    }
-    for (size_t s = 0; s < options.stages.size(); ++s) {
-        const auto& st = options.stages[s];
-        if (st.stage_height <= 1e-4 || st.slope_ratio < 0.0 || st.berm_width < 0.0) {
-            return OperationResult::Fail(
-                StatusCode::kInvalidArgument,
-                "第 " + std::to_string(s + 1) + " 级放坡参数非法（坡高必须 > 0，坡比和马道宽度不能为负）");
-        }
-    }
-    if ((options.auto_daylight_to_terrain || out_merged_terrain != nullptr) &&
-        !original_terrain.IsValid()) {
-        return OperationResult::Fail(
-            StatusCode::kEmptyDataset,
-            "启用原地面求交或地形缝合时，第一期原地面三角网不能为空");
-    }
-
-    GEO_LOG_INFO(
-        "GRADING",
-        "启动多级放坡建模: dir=%d, vmode=%d, base_pts=%zu, stages=%zu, auto_daylight=%d, stitch=%d, step=%.2fm",
-        static_cast<int>(options.direction),
-        static_cast<int>(options.vertical_mode),
-        options.base_polygon.size(),
-        options.stages.size(),
-        options.auto_daylight_to_terrain ? 1 : 0,
-        out_merged_terrain != nullptr ? 1 : 0,
-        options.perimeter_sample_step);
+    // 记录完整入参快照，任何环节失败或崩溃时均能在控制台精准复现问题现场
+    std::ostringstream ctx_oss;
+    ctx_oss << "dir=" << static_cast<int32_t>(options.direction)
+            << ", vmode=" << static_cast<int32_t>(options.vertical_mode)
+            << ", base_pts=" << options.base_polygon.size()
+            << ", stages=" << options.stages.size()
+            << ", auto_daylight=" << (options.auto_daylight_to_terrain ? 1 : 0)
+            << ", extend_last=" << (options.extend_last_stage_to_terrain ? 1 : 0)
+            << ", max_ext_h=" << options.max_extension_height
+            << ", sample_step=" << options.perimeter_sample_step
+            << ", terrain_valid=" << (original_terrain.IsValid() ? 1 : 0);
+    ScopedDiagContext diag_ctx("SLOPE", __func__, ctx_oss.str());
 
     ExactPredicates::Initialize();
 
-    // 2. 规范化基准多边形为逆时针 CCW 顺序并应用统一高程（若启用）
-    std::vector<Vec3d> ccw_base = NormalizePolygonCCW(options.base_polygon);
-    if (ccw_base.size() < 3) {
-        return OperationResult::Fail(
-            StatusCode::kInvalidArgument,
-            "基准轮廓多边形去重后有效顶点数不足 3 个");
-    }
-    if (options.use_uniform_base_elevation) {
-        for (auto& pt : ccw_base) {
-            pt.z = options.base_elevation;
-        }
-    }
-    out_result.base_pad_area_m2 = std::abs(ComputeSignedArea2D(ccw_base));
-
-    // 3. 沿基准轮廓加密剖面站点
-    std::vector<DenseStation> stations = BuildDenseProfileStations(ccw_base, options.perimeter_sample_step);
-    const size_t num_stations = stations.size();
-    if (num_stations < 3) {
-        return OperationResult::Fail(StatusCode::kInvalidArgument, "生成基准轮廓剖面站点失败");
+    // 1. 清洗并规范化基准轮廓多边形为逆时针 CCW
+    std::vector<Vec3d> clean_ccw_poly;
+    OperationResult res = SanitizeAndNormalizePolygonCCW(
+        options.base_polygon,
+        options.use_uniform_base_elevation,
+        options.base_elevation,
+        clean_ccw_poly);
+    if (!res.IsOk()) {
+        diag_ctx.MarkFailed(res.message);
+        return res;
     }
 
-    // 确定每个剖面站点的垂直放坡方向 (+1 向上挖方坡 / -1 向下填方坡)
-    std::vector<double> station_v_signs(num_stations, -1.0);
-    for (size_t i = 0; i < num_stations; ++i) {
-        if (options.vertical_mode == GradingVerticalMode::kSlopeUp) {
-            station_v_signs[i] = 1.0;
-        } else if (options.vertical_mode == GradingVerticalMode::kSlopeDown) {
-            station_v_signs[i] = -1.0;
-        } else {
-            double z_ground = stations[i].base_pt.z;
-            if (original_terrain.IsValid() &&
-                original_terrain.QueryElevationAt(stations[i].base_pt.x, stations[i].base_pt.y, z_ground, nullptr)) {
-                station_v_signs[i] = (stations[i].base_pt.z >= z_ground) ? -1.0 : 1.0;
-            } else {
-                station_v_signs[i] = -1.0;
-            }
-        }
-    }
-    const double h_dir_sign = (options.direction == GradingDirection::kOutward) ? 1.0 : -1.0;
-
-    // 4. 逐级构建放坡轮廓环序列
-    struct ProfileRing {
-        std::vector<Vec3d> pts;
-        uint16_t region_tag = 0;
-        bool is_berm_ring = false;
-    };
-    std::vector<ProfileRing> rings;
-    rings.reserve(options.stages.size() * 2 + 1);
-
-    ProfileRing base_ring{};
-    base_ring.pts.reserve(num_stations);
-    for (const auto& st : stations) {
-        base_ring.pts.push_back(st.base_pt);
-    }
-    base_ring.region_tag = 4;
-    rings.push_back(std::move(base_ring));
-
-    std::vector<Vec3d> station_dirs(num_stations);
-    std::vector<double> station_scales(num_stations);
-    for (size_t i = 0; i < num_stations; ++i) {
-        station_dirs[i] = stations[i].outward_dir;
-        station_scales[i] = stations[i].miter_scale;
+    // 2. 沿基准轮廓加密生成放坡断面并计算平滑斜接方向与向内防自相交上限
+    std::vector<PerimeterStation> stations;
+    res = BuildPerimeterStations(
+        clean_ccw_poly, options.direction, options.perimeter_sample_step, stations);
+    if (!res.IsOk()) {
+        diag_ctx.MarkFailed(res.message);
+        return res;
     }
 
-    std::vector<bool> station_daylighted(num_stations, false);
-    std::vector<Vec3d> station_daylight_pt(num_stations);
-    for (size_t i = 0; i < num_stations; ++i) {
-        station_daylight_pt[i] = stations[i].base_pt;
+    // 3. 逐断面执行多级放坡推进、最后一级自动延长与原地面精确二分求交
+    CanonicalGradingGrid grid;
+    res = SolveCanonicalGradingGrid(original_terrain, stations, options, grid);
+    if (!res.IsOk()) {
+        diag_ctx.MarkFailed(res.message);
+        return res;
     }
 
-    bool inward_collapsed = false;
-    uint32_t stages_executed = 0;
-    for (size_t s_idx = 0; s_idx < options.stages.size(); ++s_idx) {
-        if (inward_collapsed) break;
-        bool all_hit = true;
-        for (size_t i = 0; i < num_stations; ++i) {
-            if (!station_daylighted[i]) {
-                all_hit = false;
-                break;
-            }
-        }
-        if (options.auto_daylight_to_terrain && all_hit) {
-            GEO_LOG_DEBUG("GRADING", "全部 %zu 个站点已提前与原地面求交收敛，在第 %zu 级提前结束", num_stations, s_idx);
-            break;
-        }
-        const SlopeStageSpec& spec = options.stages[s_idx];
-        ++stages_executed;
+    const size_t m = grid.station_count;
+    const size_t total_rings = grid.ring_count;
+    if (m < 3 || total_rings < 2) {
+        const std::string err = "规范化放坡网格尺寸异常: stations=" + std::to_string(m) +
+                                ", rings=" + std::to_string(total_rings);
+        diag_ctx.MarkFailed(err);
+        return OperationResult::Fail(StatusCode::kInternalError, err);
+    }
 
-        // 4.1 生成本级边坡斜面终环
-        const double slope_horiz = h_dir_sign * (spec.stage_height * spec.slope_ratio);
-        const double avg_v_sign = station_v_signs[0];
-        bool collapsed_now = false;
-        std::vector<Vec3d> raw_slope_ring = ComputeCleanOffsetRing(
-            rings.back().pts,
-            station_dirs,
-            station_scales,
-            slope_horiz,
-            avg_v_sign * spec.stage_height,
-            collapsed_now);
+    // 4. 将规范化环表映射为紧凑无重复顶点数组，并建立等长 ring_vids[R][M] 索引表
+    std::vector<TinVertex> mesh_verts;
+    mesh_verts.reserve(total_rings * m);
+    std::vector<std::vector<uint32_t>> ring_vids(total_rings, std::vector<uint32_t>(m, UINT32_MAX));
 
-        for (size_t i = 0; i < num_stations; ++i) {
-            raw_slope_ring[i].z = rings.back().pts[i].z + station_v_signs[i] * spec.stage_height;
-        }
-
-        ProfileRing slope_ring{};
-        slope_ring.pts.resize(num_stations);
-        slope_ring.region_tag = (avg_v_sign < 0.0) ? 1 : 2;
-        slope_ring.is_berm_ring = false;
-        for (size_t i = 0; i < num_stations; ++i) {
-            if (station_daylighted[i]) {
-                slope_ring.pts[i] = station_daylight_pt[i];
-                continue;
-            }
-            const Vec3d& p_prev = rings.back().pts[i];
-            const Vec3d& p_cand = raw_slope_ring[i];
-            if (options.auto_daylight_to_terrain) {
-                Vec3d hit_pt{};
-                if (IntersectSegmentWithTerrain(
-                        original_terrain, p_prev, p_cand, -station_v_signs[i], hit_pt)) {
-                    station_daylighted[i] = true;
-                    station_daylight_pt[i] = hit_pt;
-                    slope_ring.pts[i] = hit_pt;
-                    continue;
-                }
-            }
-            slope_ring.pts[i] = p_cand;
-            station_daylight_pt[i] = p_cand;
-        }
-        rings.push_back(std::move(slope_ring));
-        if (collapsed_now) {
-            GEO_LOG_WARN("GRADING", "向内放坡在第 %zu 级边坡处中心收缩坍缩，停止继续内收", s_idx + 1);
-            inward_collapsed = true;
-            break;
-        }
-
-        // 4.2 若配置了马道平台宽度（berm_width > 0），生成马道外环
-        if (spec.berm_width > 1e-4) {
-            const double berm_horiz = h_dir_sign * spec.berm_width;
-            const double berm_dz = spec.berm_width * spec.berm_slope_ratio;
-            bool berm_collapsed = false;
-            std::vector<Vec3d> raw_berm_ring = ComputeCleanOffsetRing(
-                rings.back().pts,
-                station_dirs,
-                station_scales,
-                berm_horiz,
-                berm_dz,
-                berm_collapsed);
-
-            ProfileRing berm_ring{};
-            berm_ring.pts.resize(num_stations);
-            berm_ring.region_tag = 3;
-            berm_ring.is_berm_ring = true;
-            for (size_t i = 0; i < num_stations; ++i) {
-                if (station_daylighted[i]) {
-                    berm_ring.pts[i] = station_daylight_pt[i];
-                    continue;
-                }
-                const Vec3d& p_prev = rings.back().pts[i];
-                const Vec3d& p_cand = raw_berm_ring[i];
-                if (options.auto_daylight_to_terrain) {
-                    Vec3d hit_pt{};
-                    if (IntersectSegmentWithTerrain(
-                            original_terrain, p_prev, p_cand, -station_v_signs[i], hit_pt)) {
-                        station_daylighted[i] = true;
-                        station_daylight_pt[i] = hit_pt;
-                        berm_ring.pts[i] = hit_pt;
+    for (size_t r = 0; r < total_rings; ++r) {
+        for (size_t i = 0; i < m; ++i) {
+            const RingNode& node = grid.rings[r][i];
+            if (r > 0) {
+                const uint32_t prev_vid = ring_vids[r - 1][i];
+                if (prev_vid < mesh_verts.size()) {
+                    const Vec3d prev_pos = mesh_verts[prev_vid].Position();
+                    const double d2 =
+                        (node.pos.x - prev_pos.x) * (node.pos.x - prev_pos.x) +
+                        (node.pos.y - prev_pos.y) * (node.pos.y - prev_pos.y) +
+                        (node.pos.z - prev_pos.z) * (node.pos.z - prev_pos.z);
+                    if (node.is_clamped_after_daylight || d2 <= 1e-10) {
+                        ring_vids[r][i] = prev_vid;
                         continue;
                     }
                 }
-                berm_ring.pts[i] = p_cand;
-                station_daylight_pt[i] = p_cand;
             }
-            rings.push_back(std::move(berm_ring));
-            if (berm_collapsed) {
-                GEO_LOG_WARN("GRADING", "向内放坡在第 %zu 级马道处中心收缩坍缩，停止继续内收", s_idx + 1);
-                inward_collapsed = true;
-                break;
-            }
-        }
-    }
 
-    out_result.actual_stages_used = stages_executed;
-    size_t daylighted_count = 0;
-    for (size_t i = 0; i < num_stations; ++i) {
-        if (station_daylighted[i]) ++daylighted_count;
-    }
-    out_result.daylight_converged = (daylighted_count == num_stations);
-
-    const std::vector<Vec3d>& outer_ring_pts = rings.back().pts;
-    out_result.daylight_polyline.clear();
-    out_result.daylight_polyline.reserve(num_stations + 1);
-    for (size_t i = 0; i < num_stations; ++i) {
-        if (out_result.daylight_polyline.empty() ||
-            out_result.daylight_polyline.back().DistanceSquared2D(outer_ring_pts[i]) > 1e-8) {
-            out_result.daylight_polyline.push_back(outer_ring_pts[i]);
-        }
-    }
-    if (!out_result.daylight_polyline.empty()) {
-        out_result.daylight_polyline.push_back(out_result.daylight_polyline.front());
-        for (size_t i = 0; i + 1 < out_result.daylight_polyline.size(); ++i) {
-            out_result.daylight_perimeter_m +=
-                (out_result.daylight_polyline[i + 1] - out_result.daylight_polyline[i]).Length();
-        }
-    }
-
-    // 5. 构建纯放坡设计面三维网格
-    std::vector<TinVertex> mesh_vertices;
-    std::vector<TinTriangle> mesh_triangles;
-    mesh_vertices.reserve(rings.size() * num_stations + 16);
-    mesh_triangles.reserve(rings.size() * num_stations * 2 + num_stations);
-
-    std::vector<std::vector<uint32_t>> ring_vids(rings.size(), std::vector<uint32_t>(num_stations));
-    for (size_t r = 0; r < rings.size(); ++r) {
-        for (size_t i = 0; i < num_stations; ++i) {
-            const auto vid = static_cast<uint32_t>(mesh_vertices.size());
+            const uint32_t new_vid = static_cast<uint32_t>(mesh_verts.size());
             TinVertex v{};
-            v.x = rings[r].pts[i].x;
-            v.y = rings[r].pts[i].y;
-            v.z = rings[r].pts[i].z;
-            v.source_point_id = vid + 1;
-            v.code_id = (r == rings.size() - 1) ? 102 : 101;
-            v.flags = SurveyPoint::kFlagValid | SurveyPoint::kFlagFeature;
-            mesh_vertices.push_back(v);
-            ring_vids[r][i] = vid;
+            v.x = node.pos.x;
+            v.y = node.pos.y;
+            v.z = node.pos.z;
+            v.source_point_id = static_cast<uint32_t>(r * m + i);
+            v.code_id = node.code_id;
+            v.flags = TinVertex::kFlagActive | SurveyPoint::kFlagFeature;
+            mesh_verts.push_back(v);
+            ring_vids[r][i] = new_vid;
         }
     }
 
-    if (options.direction == GradingDirection::kOutward) {
-        TriangulateFlatPolygon(ring_vids[0], mesh_vertices, 4, mesh_triangles);
-    }
+    // 5. 生成所有边坡斜面与马道平台的三角形网格
+    std::vector<TinTriangle> mesh_tris;
+    mesh_tris.reserve((total_rings - 1) * m * 2 + m);
 
-    double total_slope_area_3d = 0.0;
-    double total_berm_area_3d = 0.0;
-    for (size_t r = 0; r + 1 < rings.size(); ++r) {
-        const uint16_t strip_tag = rings[r + 1].region_tag;
-        const bool is_berm = rings[r + 1].is_berm_ring;
-        for (size_t i = 0; i < num_stations; ++i) {
-            const size_t next_i = (i + 1) % num_stations;
-            const uint32_t v00 = ring_vids[r][i];
-            const uint32_t v01 = ring_vids[r][next_i];
-            const uint32_t v11 = ring_vids[r + 1][next_i];
-            const uint32_t v10 = ring_vids[r + 1][i];
-            const Vec3d& p00 = mesh_vertices[v00].Position();
-            const Vec3d& p01 = mesh_vertices[v01].Position();
-            const Vec3d& p11 = mesh_vertices[v11].Position();
-            const Vec3d& p10 = mesh_vertices[v10].Position();
+    double slope_area_3d = 0.0;
+    double berm_area_3d = 0.0;
+    double base_pad_area_3d = 0.0;
 
-            const bool edge0_degen = (p00.DistanceSquared2D(p10) <= 1e-10);
-            const bool edge1_degen = (p01.DistanceSquared2D(p11) <= 1e-10);
-            if (edge0_degen && edge1_degen) {
-                continue;
-            }
-            if (edge0_degen) {
-                if (std::abs(ExactPredicates::Orient2D(p00, p01, p11)) > 1e-10) {
-                    TinTriangle t{};
-                    t.v[0] = v00; t.v[1] = v01; t.v[2] = v11;
-                    t.region_tag = strip_tag;
-                    t.is_active = 1;
-                    mesh_triangles.push_back(t);
-                    const double a3d = TriangleArea3D(p00, p01, p11);
-                    if (is_berm) total_berm_area_3d += a3d;
-                    else total_slope_area_3d += a3d;
-                }
-            } else if (edge1_degen) {
-                if (std::abs(ExactPredicates::Orient2D(p00, p01, p10)) > 1e-10) {
-                    TinTriangle t{};
-                    t.v[0] = v00; t.v[1] = v01; t.v[2] = v10;
-                    t.region_tag = strip_tag;
-                    t.is_active = 1;
-                    mesh_triangles.push_back(t);
-                    const double a3d = TriangleArea3D(p00, p01, p10);
-                    if (is_berm) total_berm_area_3d += a3d;
-                    else total_slope_area_3d += a3d;
-                }
-            } else {
-                if (std::abs(ExactPredicates::Orient2D(p00, p01, p11)) > 1e-10) {
-                    TinTriangle t1{};
-                    t1.v[0] = v00; t1.v[1] = v01; t1.v[2] = v11;
-                    t1.region_tag = strip_tag;
-                    t1.is_active = 1;
-                    mesh_triangles.push_back(t1);
-                    const double a1 = TriangleArea3D(p00, p01, p11);
-                    if (is_berm) total_berm_area_3d += a1;
-                    else total_slope_area_3d += a1;
-                }
-                if (std::abs(ExactPredicates::Orient2D(p00, p11, p10)) > 1e-10) {
-                    TinTriangle t2{};
-                    t2.v[0] = v00; t2.v[1] = v11; t2.v[2] = v10;
-                    t2.region_tag = strip_tag;
-                    t2.is_active = 1;
-                    mesh_triangles.push_back(t2);
-                    const double a2 = TriangleArea3D(p00, p11, p10);
-                    if (is_berm) total_berm_area_3d += a2;
-                    else total_slope_area_3d += a2;
-                }
-            }
+    for (size_t r = 0; r + 1 < total_rings; ++r) {
+        res = EmitRingStripTriangles(
+            grid, ring_vids, mesh_verts, r, mesh_tris, slope_area_3d, berm_area_3d);
+        if (!res.IsOk()) {
+            diag_ctx.MarkFailed(res.message);
+            return res;
         }
     }
 
-    if (options.direction == GradingDirection::kInward &&
+    // 6. 生成基准设计平台（向外放坡封顶）或基坑底板（向内放坡封底）
+    const bool need_cap_ring0 = (options.direction == GradingDirection::kOutward);
+    const bool need_cap_bottom =
+        (options.direction == GradingDirection::kInward) &&
         options.cap_inward_bottom &&
-        !inward_collapsed &&
-        !rings.empty()) {
-        TriangulateFlatPolygon(ring_vids.back(), mesh_vertices, 4, mesh_triangles);
-    }
+        !grid.inward_bottom_collapsed;
 
-    out_result.slope_surface_area_m2 = total_slope_area_3d;
-    out_result.berm_surface_area_m2 = total_berm_area_3d;
-
-    std::vector<TinVertex> grading_verts_copy = mesh_vertices;
-    std::vector<TinTriangle> grading_tris_copy = mesh_triangles;
-
-    OperationResult build_res = out_grading_surface.BuildFromCustomMesh(
-        std::move(mesh_vertices),
-        std::move(mesh_triangles),
-        options.output_tile_size);
-    if (!build_res.IsOk()) {
-        return build_res;
-    }
-
-    // 6. 生成与原地面无缝缝合的完整设计地形（out_merged_terrain）
-    if (out_merged_terrain != nullptr && original_terrain.IsValid()) {
-        const std::vector<Vec3d>& outer_seam_poly =
-            (options.direction == GradingDirection::kOutward) ? outer_ring_pts : ccw_base;
-        *out_merged_terrain = original_terrain;
-        TinTopologyEditor clipper(*out_merged_terrain);
-        OperationResult clip_res = clipper.ClipByPolygon(outer_seam_poly, /*keep_inside=*/false);
-        if (clip_res.IsOk()) {
-            std::vector<TinVertex> merged_verts = out_merged_terrain->Vertices();
-            std::vector<TinTriangle> merged_tris;
-            merged_tris.reserve(
-                out_merged_terrain->ActiveTriangleCount() + grading_tris_copy.size());
-            for (const auto& t : out_merged_terrain->Triangles()) {
-                if (t.is_active) {
-                    merged_tris.push_back(t);
-                }
-            }
-
-            auto snap_key = [](double x, double y) noexcept -> uint64_t {
-                const auto ix = static_cast<int64_t>(std::llround(x * 10000.0));
-                const auto iy = static_cast<int64_t>(std::llround(y * 10000.0));
-                return (static_cast<uint64_t>(ix) << 32) ^ static_cast<uint64_t>(iy);
-            };
-            std::unordered_map<uint64_t, uint32_t> seam_vertex_map;
-            seam_vertex_map.reserve(merged_verts.size());
-            for (uint32_t vid = 0; vid < merged_verts.size(); ++vid) {
-                if (merged_verts[vid].IsActive()) {
-                    seam_vertex_map[snap_key(merged_verts[vid].x, merged_verts[vid].y)] = vid;
-                }
-            }
-
-            std::vector<uint32_t> g_to_m_vid(grading_verts_copy.size(), UINT32_MAX);
-            for (uint32_t g_vid = 0; g_vid < grading_verts_copy.size(); ++g_vid) {
-                const TinVertex& gv = grading_verts_copy[g_vid];
-                const uint64_t k = snap_key(gv.x, gv.y);
-                auto it = seam_vertex_map.find(k);
-                if (it != seam_vertex_map.end() &&
-                    merged_verts[it->second].Position().DistanceSquared2D(gv.Position()) <= 1e-6) {
-                    g_to_m_vid[g_vid] = it->second;
-                } else {
-                    const auto new_m_vid = static_cast<uint32_t>(merged_verts.size());
-                    merged_verts.push_back(gv);
-                    seam_vertex_map[k] = new_m_vid;
-                    g_to_m_vid[g_vid] = new_m_vid;
-                }
-            }
-            for (const auto& gt : grading_tris_copy) {
-                if (!gt.is_active) continue;
-                TinTriangle mt = gt;
-                mt.v[0] = g_to_m_vid[gt.v[0]];
-                mt.v[1] = g_to_m_vid[gt.v[1]];
-                mt.v[2] = g_to_m_vid[gt.v[2]];
-                merged_tris.push_back(mt);
-            }
-            OperationResult stitch_res = out_merged_terrain->BuildFromCustomMesh(
-                std::move(merged_verts),
-                std::move(merged_tris),
-                options.output_tile_size);
-            if (!stitch_res.IsOk()) {
-                return stitch_res;
-            }
-            GEO_LOG_INFO(
-                "GRADING",
-                "放坡与原地面无缝缝合成功: merged_tris=%llu",
-                static_cast<unsigned long long>(out_merged_terrain->ActiveTriangleCount()));
-        } else {
-            GEO_LOG_WARN(
-                "GRADING",
-                "原地面按坡脚线裁剪失败 (已跳过缝合输出): %s",
-                clip_res.message.c_str());
+    if (need_cap_ring0 || need_cap_bottom) {
+        const size_t cap_ring_idx = need_cap_ring0 ? 0 : (total_rings - 1);
+        std::vector<std::array<uint32_t, 3>> cap_tris;
+        TriangulatePolygonEarClippingSafe(mesh_verts, ring_vids[cap_ring_idx], cap_tris);
+        for (const auto& ct : cap_tris) {
+            EmitSafeTriangle(
+                mesh_verts,
+                mesh_tris,
+                ct[0],
+                ct[1],
+                ct[2],
+                kRegionBasePad,
+                base_pad_area_3d);
         }
     }
 
-    // 7. 计算放坡设计面与原地面之间的精确土方量
-    if (original_terrain.IsValid() && out_grading_surface.IsValid()) {
-        EarthworkCalculator ew_calc;
+    if (mesh_tris.empty()) {
+        const std::string err =
+            "多级放坡未能生成任何有效三角面片（请检查设计平台高程与原地面是否完全重合或轮廓退化）";
+        diag_ctx.MarkFailed(err);
+        return OperationResult::Fail(StatusCode::kTopologyDegeneracy, err);
+    }
+
+    // 7. 构建纯放坡设计面分块三角网（供前端渲染与后续算量）
+    const double tile_size = (options.output_tile_size > 1.0) ? options.output_tile_size : 128.0;
+    std::vector<TinVertex> design_verts_copy = mesh_verts;
+    std::vector<TinTriangle> design_tris_copy = mesh_tris;
+
+    res = out_grading_surface.BuildFromCustomMesh(
+        std::move(design_verts_copy), std::move(design_tris_copy), tile_size);
+    if (!res.IsOk()) {
+        diag_ctx.MarkFailed("构建放坡设计面分块网格失败: " + res.message);
+        return res;
+    }
+
+    // 8. 计算坡脚线/开挖边线周长
+    double daylight_perimeter = 0.0;
+    for (size_t i = 1; i < grid.daylight_polyline.size(); ++i) {
+        const Vec3d& a = grid.daylight_polyline[i - 1];
+        const Vec3d& b = grid.daylight_polyline[i];
+        daylight_perimeter += std::hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+    }
+
+    // 9. 调用精确三棱柱叠加土方引擎计算放坡挖填土方量
+    if (original_terrain.IsValid()) {
         EarthworkOptions ew_opts;
-        ew_opts.roi_polygon = (options.direction == GradingDirection::kOutward)
-            ? outer_ring_pts
-            : ccw_base;
-        OperationResult ew_res = ew_calc.ComputeExactTinToTinVolume(
+        ew_opts.thread_count = 0;
+        EarthworkCalculator ew_calc;
+        const OperationResult ew_res = ew_calc.ComputeExactTinToTinVolume(
             original_terrain, out_grading_surface, ew_opts, out_result.earthwork);
         if (!ew_res.IsOk()) {
-            GEO_LOG_WARN("GRADING", "放坡面与原地面无有效水平投影重叠，土方量报告置零: %s", ew_res.message.c_str());
-            out_result.earthwork = EarthworkReport{};
+            // 若放坡区域位于原地面覆盖范围之外，仅记录告警而不中断三维放坡模型输出
+            GEO_LOG_WARN(
+                "[SLOPE] 放坡土方算量未产生重叠积分（仍输出三维放坡模型）: %s",
+                ew_res.message.c_str());
         }
     }
 
+    // 10. 可选：将放坡设计面与第一期原地面安全合并生成完整设计地形
+    if (out_merged_terrain != nullptr && original_terrain.IsValid()) {
+        std::vector<Vec3d> footprint_poly;
+        footprint_poly.reserve(m);
+        const size_t outer_ring_idx =
+            (options.direction == GradingDirection::kOutward) ? (total_rings - 1) : 0;
+        for (size_t i = 0; i < m; ++i) {
+            footprint_poly.push_back(grid.rings[outer_ring_idx][i].pos);
+        }
+
+        const OperationResult merge_res = BuildMergedDesignTerrain(
+            original_terrain,
+            mesh_verts,
+            mesh_tris,
+            footprint_poly,
+            tile_size,
+            *out_merged_terrain);
+        if (!merge_res.IsOk()) {
+            GEO_LOG_WARN("[SLOPE] 原地面缝合地形生成失败（主放坡设计面已成功生成）: %s", merge_res.message.c_str());
+        }
+    }
+
+    // 11. 汇总放坡工程量报告
     const auto end_tp = std::chrono::steady_clock::now();
+    out_result.daylight_polyline = std::move(grid.daylight_polyline);
+    out_result.daylight_perimeter_m = daylight_perimeter;
+    out_result.slope_surface_area_m2 = slope_area_3d;
+    out_result.berm_surface_area_m2 = berm_area_3d;
+    out_result.base_pad_area_m2 = base_pad_area_3d;
+    out_result.actual_stages_used = grid.max_stage_reached;
+    out_result.daylight_converged = grid.all_stations_daylighted;
     out_result.elapsed_seconds = std::chrono::duration<double>(end_tp - start_tp).count();
 
-    GEO_LOG_INFO(
-        "GRADING",
-        "多级放坡建模汇总: stations=%zu (daylighted=%zu, converged=%d), stages=%u, perim=%.2fm, slope_area=%.2fm2, berm_area=%.2fm2, fill=%.2fm3, cut=%.2fm3, elapsed=%.4fs",
-        num_stations,
-        daylighted_count,
-        out_result.daylight_converged ? 1 : 0,
-        out_result.actual_stages_used,
-        out_result.daylight_perimeter_m,
-        out_result.slope_surface_area_m2,
-        out_result.berm_surface_area_m2,
-        out_result.earthwork.fill_volume_m3,
-        out_result.earthwork.cut_volume_m3,
-        out_result.elapsed_seconds);
+    diag_ctx.MarkSucceeded();
     return OperationResult::Ok();
 }
 
 }  // namespace geo_kernel
+

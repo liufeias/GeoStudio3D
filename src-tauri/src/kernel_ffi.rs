@@ -1,14 +1,11 @@
 //! 空间几何内核 `GeoKernelCore` 动态库 FFI 安全封装层
 //!
 //! 设计与企业级健壮性规范：
-//!   1. 所有 `#[repr(C)]` 结构体与 `include/geo_kernel/geo_kernel_c_api.h` 严格逐字节对齐；
-//!   2. 严格同级目录加载策略：仅从当前桌面主程序（`geo-studio-3d.exe`）所在同级目录加载
-//!      `GeoKernelCore.dll`（Linux 为 `libGeoKernelCore.so`，macOS 为 `libGeoKernelCore.dylib`），
-//!      绝不跨目录盲目搜寻；
-//!   3. 完整绑定任意期数动态槽位管理接口（创建期数槽位、移除期数槽位、清空全部期数、枚举活跃槽位、
-//!      获取统一工程主 RTC 原点）以及全套点云、八叉树、三角网、拓扑编辑、土方与放坡 C ABI；
-//!   4. 暴露线程安全的 `SafeGeoProject` RAII 句柄包装，析构时自动调用 `geo_project_destroy`
-//!      回收全部 C++20 原生内存。
+//!   1. 所有 `#[repr(C)]` 结构体与 `include/geo_kernel/geo_kernel_c_api.h` 逐字节严格对齐
+//!      （含新增的 `extend_last_stage_to_terrain` 与 `max_extension_height` 放坡自动延长参数）；
+//!   2. 严格同级目录加载策略：仅从当前桌面主程序同级目录装载核心动态链接库；
+//!   3. 绑定 `geo_install_crash_diagnostics` 与 `geo_set_log_callback`，将 C++20 内核的
+//!      断言拦截、SEH 崩溃堆栈及业务错误完整汇聚至宿主控制台与持久化日志。
 
 use libloading::{Library, Symbol};
 use serde::{Deserialize, Serialize};
@@ -155,6 +152,14 @@ pub struct GeoSlopeStageSpec {
     pub berm_slope_ratio: f64,
 }
 
+fn default_extend_last_stage() -> bool {
+    true
+}
+
+fn default_max_extension_height() -> f64 {
+    500.0
+}
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -164,6 +169,10 @@ pub struct GeoGradingParams {
     pub use_uniform_base_elevation: bool,
     pub base_elevation: f64,
     pub auto_daylight_to_terrain: bool,
+    #[serde(default = "default_extend_last_stage")]
+    pub extend_last_stage_to_terrain: bool,
+    #[serde(default = "default_max_extension_height")]
+    pub max_extension_height: f64,
     pub cap_inward_bottom: bool,
     pub perimeter_sample_step: f64,
     pub output_tile_size: f64,
@@ -196,11 +205,11 @@ pub type GeoLogCallback = Option<
     ),
 >;
 
-/// 动态加载的 C++20 空间几何内核完整函数指针表
 pub struct GeoKernelLib {
     _lib: Library,
     pub geo_get_last_error: unsafe extern "C" fn() -> *const c_char,
     pub geo_set_log_callback: Option<unsafe extern "C" fn(GeoLogCallback, *mut c_void)>,
+    pub geo_install_crash_diagnostics: Option<unsafe extern "C" fn()>,
     pub geo_project_create: unsafe extern "C" fn() -> GeoProjectHandle,
     pub geo_project_destroy: unsafe extern "C" fn(GeoProjectHandle),
     pub geo_project_create_period_slot:
@@ -325,7 +334,6 @@ pub struct GeoKernelLib {
 }
 
 impl GeoKernelLib {
-    /// 严格从当前主程序所在同级目录加载 `GeoKernelCore` 核心动态链接库
     pub fn load_auto<F>(mut log_fn: F) -> Result<Self, String>
     where
         F: FnMut(&str),
@@ -366,7 +374,7 @@ impl GeoKernelLib {
             )
         })?;
 
-        log_fn("核心动态库装载成功，开始绑定全部多期 C ABI 符号...");
+        log_fn("核心动态库装载成功，开始绑定全部 C ABI 符号...");
         let bound = unsafe { Self::bind_symbols(lib)? };
         log_fn("C++20 核心动态库全部 ABI 符号绑定完成");
         Ok(bound)
@@ -387,12 +395,18 @@ impl GeoKernelLib {
             .ok()
             .map(|s| *s);
 
+        let diag_sym: Option<unsafe extern "C" fn()> = lib
+            .get::<unsafe extern "C" fn()>(b"geo_install_crash_diagnostics\0")
+            .ok()
+            .map(|s| *s);
+
         Ok(Self {
             geo_get_last_error: load_sym!(
                 geo_get_last_error,
                 unsafe extern "C" fn() -> *const c_char
             ),
             geo_set_log_callback: log_cb_sym,
+            geo_install_crash_diagnostics: diag_sym,
             geo_project_create: load_sym!(
                 geo_project_create,
                 unsafe extern "C" fn() -> GeoProjectHandle
@@ -628,6 +642,14 @@ impl GeoKernelLib {
         }
     }
 
+    pub fn install_crash_diagnostics(&self) {
+        if let Some(func) = self.geo_install_crash_diagnostics {
+            unsafe {
+                func();
+            }
+        }
+    }
+
     pub fn last_error_string(&self) -> String {
         unsafe {
             let ptr = (self.geo_get_last_error)();
@@ -647,7 +669,6 @@ impl GeoKernelLib {
     }
 }
 
-/// 线程安全的工程句柄 RAII 包装器
 pub struct SafeGeoProject {
     pub lib: Arc<GeoKernelLib>,
     pub handle: GeoProjectHandle,
@@ -665,7 +686,6 @@ impl SafeGeoProject {
         Ok(Self { lib, handle })
     }
 
-    /// 申请一个新的动态测绘期数槽位号
     pub fn create_period_slot(&self) -> Result<i32, String> {
         let mut slot_id: i32 = -1;
         let st = unsafe { (self.lib.geo_project_create_period_slot)(self.handle, &mut slot_id) };
@@ -673,19 +693,16 @@ impl SafeGeoProject {
         Ok(slot_id)
     }
 
-    /// 卸载并释放指定期数槽位的全部内存资源
     pub fn remove_slot(&self, slot: i32) -> Result<(), String> {
         let st = unsafe { (self.lib.geo_project_remove_slot)(self.handle, slot) };
         self.lib.check_status(st)
     }
 
-    /// 清空全部期数与派生数据
     pub fn clear_all_periods(&self) -> Result<(), String> {
         let st = unsafe { (self.lib.geo_project_clear_all_periods)(self.handle) };
         self.lib.check_status(st)
     }
 
-    /// 枚举当前所有活跃槽位号
     pub fn list_slots(&self) -> Result<Vec<i32>, String> {
         let mut count: u32 = 0;
         let st1 = unsafe {
@@ -707,7 +724,6 @@ impl SafeGeoProject {
         Ok(ids)
     }
 
-    /// 导入指定期数的 .dat 点云文件并自动对齐至工程主 RTC 原点
     pub fn load_dat(
         &self,
         slot: i32,
@@ -733,7 +749,6 @@ impl SafeGeoProject {
         Ok(summary)
     }
 
-    /// 零拷贝两段式拉取八叉树点云节点 GPU 二进制数据包
     pub fn fetch_octree_packet(&self, slot: i32, node_id: u32) -> Result<Vec<u8>, String> {
         let mut byte_size: usize = 0;
         let st1 = unsafe {
@@ -764,7 +779,6 @@ impl SafeGeoProject {
         Ok(buf)
     }
 
-    /// 零拷贝两段式拉取三角网空间瓦片 GPU 二进制网格包
     pub fn fetch_tin_tile_packet(
         &self,
         slot: i32,
