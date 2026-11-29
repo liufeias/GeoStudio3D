@@ -1,15 +1,19 @@
 /**
  * @file point_cloud_edl.ts
- * @brief 亿级多期测绘点云高程/期数混合设色着色器与 WebGL2 眼罩光照 (EDL) 后处理管线
+ * @brief 亿级多期测绘点云着色器与 WebGL2 眼罩光照 (EDL) 深度合成管线（标准 GLSL ES 3.00）
  *
- * 关键工程修复与升级：
- *   1. 严格声明 `glslVersion: THREE.GLSL3`，完全消除 WebGL2 上下文中混用 GLSL ES 1.00 与 3.00 语法
- *      导致的着色器编译警告或部分显卡驱动渲染异常。
- *   2. 顶点属性 `aAttrPair`（由零拷贝 `Uint16Array` 硬件直接解包为 `vec2(code_id, flags)`）替代原
- *      `floatBitsToUint(aPackedAttr)`，彻底杜绝 Windows Direct3D11/ANGLE 驱动对次正规浮点数清零
- *      (FTZ) 引起的特征点高亮失效问题。
- *   3. 支持多期点云同屏叠加时的独立主题色混合（`uTintColor` + `uTintMix`）：
- *      单期浏览时展示高程分层色带，多期叠加对比时可按期数主题色清晰辨识各期点云空间关系。
+ * 本次核心修复与企业级增强：
+ *   1. 【修复 GLSL ES 3.00 编译失败根因】：
+ *      - 在 `THREE.ShaderMaterial` 启用 `glslVersion: THREE.GLSL3` 时，WebGL2 严禁使用已废弃的
+ *        `gl_FragColor`；现严格声明 `layout(location = 0) out vec4 outFragColor;` 并显式输出，
+ *        彻底解决所有显卡驱动与 Windows WebView2/ANGLE 环境下的点云与 EDL 通道失效问题。
+ *   2. 【真实硬件深度回写（True Depth Interleaving）】：
+ *      - EDL 后处理片元着色器在输出阴影合成颜色的同时，通过 GLSL ES 3.00 原生 `gl_FragDepth`
+ *        将点云离屏深度缓冲原样回写至主帧缓冲，使点云与后续绘制的三角网实体、等高线及拓扑格网线
+ *        实现严格正确的三维空间前后遮挡关系，不再互相强制覆盖。
+ *   3. 【跨平台零精度损失属性解包】：
+ *      - 接收由 `Uint16Array` 硬件解包的 `in vec2 aAttrPair`（x=code_id, y=flags），精准高亮坎顶、
+ *        坎脚、特征控制点等测绘骨架点。
  */
 
 import * as THREE from 'three';
@@ -19,12 +23,12 @@ export interface PointCloudMaterialOptions {
   maxZ: number;
   pointSize?: number;
   tintColor?: THREE.Color;
-  /** 0.0 = 纯高程色带，1.0 = 纯期数主题色，默认 0.0 */
+  /** 0.0 = 纯高程分层色带，1.0 = 纯期数主题色，默认 0.0 */
   tintMix?: number;
 }
 
 /**
- * 第一通道：多期点云实体渲染着色器（WebGL2 GLSL ES 3.00）
+ * 第一通道：多期测绘点云实体渲染着色器（WebGL2 GLSL ES 3.00）
  */
 export function createPointCloudMaterial(
   opts: PointCloudMaterialOptions
@@ -34,7 +38,7 @@ export function createPointCloudMaterial(
     uniforms: {
       uMinZ: { value: opts.minZ },
       uMaxZ: { value: opts.maxZ },
-      uPointSize: { value: opts.pointSize ?? 2.2 },
+      uPointSize: { value: opts.pointSize ?? 2.4 },
       uViewportHeight: { value: 1080.0 },
       uTintColor: { value: (opts.tintColor ?? new THREE.Color('#22c55e')).clone() },
       uTintMix: { value: opts.tintMix ?? 0.0 },
@@ -52,13 +56,13 @@ export function createPointCloudMaterial(
 
       out vec3 vColor;
 
-      // 五段式工程地形高程色带（深蓝洼地 -> 青绿平地 -> 浅黄缓坡 -> 橙棕山脊 -> 灰白峰顶）
+      // 五段式测绘地形高程分层色带（深蓝洼地 -> 青绿平地 -> 嫩黄缓坡 -> 暖橙山脊 -> 浅白高地）
       vec3 hypsometricRamp(float t) {
         t = clamp(t, 0.0, 1.0);
-        vec3 c0 = vec3(0.11, 0.36, 0.68);
-        vec3 c1 = vec3(0.18, 0.67, 0.55);
-        vec3 c2 = vec3(0.66, 0.82, 0.36);
-        vec3 c3 = vec3(0.86, 0.55, 0.22);
+        vec3 c0 = vec3(0.11, 0.40, 0.74);
+        vec3 c1 = vec3(0.18, 0.70, 0.56);
+        vec3 c2 = vec3(0.70, 0.85, 0.36);
+        vec3 c3 = vec3(0.89, 0.54, 0.22);
         vec3 c4 = vec3(0.95, 0.93, 0.90);
         if (t < 0.25) return mix(c0, c1, t * 4.0);
         if (t < 0.50) return mix(c1, c2, (t - 0.25) * 4.0);
@@ -70,23 +74,24 @@ export function createPointCloudMaterial(
         vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
         gl_Position = projectionMatrix * mvPosition;
 
-        // 结合视口高度与观察距离进行透视自适应点径缩放，避免高分屏点云过细
+        // 透视自适应点径缩放（兼容高 DPI 屏幕，远近平滑过渡）
         float dist = max(-mvPosition.z, 0.5);
-        float heightScale = clamp(uViewportHeight / 900.0, 0.75, 2.0);
-        float adaptiveSize = uPointSize * heightScale * (320.0 / dist);
-        gl_PointSize = clamp(adaptiveSize, 1.6, 6.5);
+        float heightScale = clamp(uViewportHeight / 900.0, 0.8, 2.0);
+        float adaptiveSize = uPointSize * heightScale * (340.0 / dist);
+        gl_PointSize = clamp(adaptiveSize, 1.8, 6.8);
 
+        // 基于原始真实局部高程 position.z 计算色带，不受三维高程夸张倍率影响
         float span = max(uMaxZ - uMinZ, 0.1);
         float normZ = (position.z - uMinZ) / span;
         vec3 elevCol = hypsometricRamp(normZ);
         vec3 baseCol = mix(elevCol, uTintColor, clamp(uTintMix, 0.0, 1.0));
 
-        // 精确还原特征点位标志 (bit1 = 0x0002)
+        // 精确还原特征点标志位 (bit1 = 0x0002)
         int flagsInt = int(aAttrPair.y + 0.5);
         bool isFeature = (flagsInt & 2) != 0;
         if (isFeature) {
-          vColor = mix(baseCol, vec3(1.0, 0.85, 0.18), 0.70);
-          gl_PointSize = clamp(gl_PointSize * 1.32, 2.2, 7.5);
+          vColor = mix(baseCol, vec3(1.0, 0.86, 0.20), 0.72);
+          gl_PointSize = clamp(gl_PointSize * 1.32, 2.4, 7.6);
         } else {
           vColor = baseCol;
         }
@@ -94,14 +99,15 @@ export function createPointCloudMaterial(
     `,
     fragmentShader: /* glsl */ `
       in vec3 vColor;
+      layout(location = 0) out vec4 outFragColor;
 
       void main() {
-        // 圆形点精灵裁剪，消除方形像素锯齿
+        // 圆形软裁剪，消除点云方块像素感
         vec2 coord = gl_PointCoord - vec2(0.5);
         if (dot(coord, coord) > 0.25) {
           discard;
         }
-        gl_FragColor = vec4(vColor, 1.0);
+        outFragColor = vec4(vColor, 1.0);
       }
     `,
     depthTest: true,
@@ -110,7 +116,7 @@ export function createPointCloudMaterial(
 }
 
 /**
- * 第二通道：全屏眼罩光照 (Eye-Dome Lighting, EDL) 深度梯度阴影合成着色器（WebGL2 GLSL ES 3.00）
+ * 第二通道：全屏眼罩光照 (Eye-Dome Lighting, EDL) 深度梯度合成与真实深度回写着色器
  */
 export function createEdlPostProcessMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -143,10 +149,10 @@ export function createEdlPostProcessMaterial(): THREE.ShaderMaterial {
       uniform int uEnableEdl;
 
       in vec2 vUv;
+      layout(location = 0) out vec4 outFragColor;
 
-      // 将透视深度缓冲还原为线性观察深度并取对数，适配数十米至数十公里测区跨度
-      float getLogLinearDepth(vec2 uv) {
-        float rawDepth = texture(tDepth, uv).r;
+      // 将硬件透视深度还原为对数线性深度，适配百米基坑至数十公里地形大跨度场景
+      float depthToLogLinear(float rawDepth) {
         if (rawDepth >= 0.99999) {
           return -1.0;
         }
@@ -158,17 +164,22 @@ export function createEdlPostProcessMaterial(): THREE.ShaderMaterial {
 
       void main() {
         vec4 baseColor = texture(tColor, vUv);
+        float rawDepth = texture(tDepth, vUv).r;
+
+        // 空背景像素直接丢弃，保留主帧缓冲背景色与清空后的远平面深度 1.0
+        if (rawDepth >= 0.99999) {
+          discard;
+        }
+
+        // 将离屏点云真实硬件深度写回主帧缓冲，使点云与后续三角网/等高线实现真实三维遮挡
+        gl_FragDepth = rawDepth;
+
         if (uEnableEdl == 0) {
-          gl_FragColor = baseColor;
+          outFragColor = baseColor;
           return;
         }
 
-        float centerLogDepth = getLogLinearDepth(vUv);
-        if (centerLogDepth < 0.0) {
-          gl_FragColor = baseColor;
-          return;
-        }
-
+        float centerLogDepth = depthToLogLinear(rawDepth);
         vec2 safeRes = max(uResolution, vec2(1.0));
         vec2 texel = uEdlRadius / safeRes;
 
@@ -185,18 +196,19 @@ export function createEdlPostProcessMaterial(): THREE.ShaderMaterial {
 
         float response = 0.0;
         for (int i = 0; i < 8; ++i) {
-          float nbLogDepth = getLogLinearDepth(vUv + offsets[i] * texel);
-          if (nbLogDepth > 0.0) {
+          float nbRawDepth = texture(tDepth, vUv + offsets[i] * texel).r;
+          if (nbRawDepth < 0.99999) {
+            float nbLogDepth = depthToLogLinear(nbRawDepth);
             response += max(0.0, centerLogDepth - nbLogDepth);
           }
         }
 
         float shade = exp(-response * 210.0 * uEdlStrength);
-        gl_FragColor = vec4(baseColor.rgb * shade, baseColor.a);
+        outFragColor = vec4(baseColor.rgb * shade, baseColor.a);
       }
     `,
     depthTest: false,
-    depthWrite: false,
+    depthWrite: true,
   });
 }
 

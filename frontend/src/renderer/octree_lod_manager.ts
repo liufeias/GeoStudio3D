@@ -1,21 +1,24 @@
 /**
  * @file octree_lod_manager.ts
- * @brief 亿级多期点云八叉树视锥体 SSE LOD 调度器与异步 LRU 显存缓存池
+ * @brief 亿级多期点云八叉树视锥体 SSE LOD 调度器与异步 LRU 显存瓦片缓存池
  *
- * 性能与企业级健壮性设计：
- *   1. 支持任意期数动态实例化与安全销毁 (`dispose`)：
- *      - 每个导入期数拥有独立的 `OctreeLodManager` 与专属 `ShaderMaterial` 实例，
- *        卸载某期点云时彻底释放显存 `BufferGeometry`、材质及场景组，严防内存/显存泄漏；
- *      - 内置 `disposed` 生命周期栅栏，防止异步拉取的二进制节点数据包在期数销毁后误回写场景。
- *   2. 零拷贝 InterleavedBuffer + 跨平台精确 `Uint16` 属性绑定：
- *      - 16 字节步长（4 个 float32 或 8 个 uint16）直接零拷贝映射至 WebGL2 VBO；
- *      - 通过 `Uint16Array` 交错视图绑定 `aAttrPair`（offset 6, itemSize 2），精准还原
- *        `code_id` 与 `flags`，彻底规避 Windows Direct3D11/ANGLE 浮点次正规数清零缺陷。
- *   3. 视锥体六平面严格对齐 + 防闪烁双缓冲切换：
- *      - 提取 Three.js Z-up 透视相机六平面并排序为 `[Left, Right, Bottom, Top, Near, Far]`，
- *        与 C++ 内核 `PointCloudOctree::IsBoxOutsideFrustum` 数学定义 100% 一致；
- *      - 仅当新可视节点集合完成足够比例加载后才隐藏旧节点，相机快速推拉零空洞闪烁；
- *      - 并发限流（每实例最多 8 路在途 fetch）与按帧号 LRU 淘汰保护显存稳定不爆栈。
+ * 本次关键工程增强与精度对齐说明：
+ *   1. 【高程夸张空间下的精确视锥体逆变换】：
+ *      - 当用户调节三维高程立体夸张倍率 (`zExaggeration = s`, 1.0x ~ 5.0x) 时，渲染容器
+ *        `pointWorldGroup` 的 Z 轴按比例 `s` 缩放，而 C++20 几何内核中的八叉树包围盒始终
+ *        处于 `1.0x` 真实局部大地坐标系。
+ *      - 若直接将渲染相机位置与视锥体平面传给内核，高程夸张后会导致高处或低处点云节点被误裁剪。
+ *      - 本调度器新增 `setZExaggeration(s)` 并严格按仿射变换对偶法则将 6 个视锥体平面
+ *        $(a, b, c, d)$ 精确逆映射为真实空间单位化平面 $(a/L, b/L, c\cdot s/L, d/L)$
+ *        （其中 $L = \sqrt{a^2 + b^2 + (c\cdot s)^2}$），同步逆缩放相机高程 `camZ / s`，
+ *        保证任意夸张倍率下点云视锥体裁剪与屏幕空间误差 (SSE) 调度 100% 精确无缺块。
+ *   2. 【任意容器挂载与安全生命周期销毁 (`dispose`)】：
+ *      - 构造函数接收通用 `THREE.Object3D` 父容器（可直接挂载至 `pointWorldGroup`）；
+ *      - 内置 `disposed` 异步栅栏，卸载某期点云时彻底释放全部显存 `BufferGeometry`、着色器材质
+ *        与场景图节点，杜绝异步拉取回包写入已销毁对象。
+ *   3. 【零拷贝双视图交错缓冲绑定】：
+ *      - 16 字节紧凑顶点步长同时映射 `Float32Array` (`position`) 与 `Uint16Array` (`aAttrPair`)，
+ *        零中间数组拷贝，且彻底规避 Windows WebView2/ANGLE 浮点次正规数清零 (FTZ) 缺陷。
  */
 
 import * as THREE from 'three';
@@ -38,7 +41,7 @@ interface CachedOctreeNodeGpu {
 export class OctreeLodManager {
   private readonly bridge: IGeoKernelBridge;
   private readonly slot: SlotId;
-  private readonly parentScene: THREE.Scene;
+  private readonly parentContainer: THREE.Object3D;
   private readonly group: THREE.Group;
   private readonly material: THREE.ShaderMaterial;
   private readonly cache = new Map<number, CachedOctreeNodeGpu>();
@@ -50,6 +53,7 @@ export class OctreeLodManager {
   private maxConcurrentFetches = 8;
   private pointBudget = 8_000_000;
   private sseThresholdPx = 2.5;
+  private zExaggeration = 1.0;
   private isEnabled = true;
   private isBuilt = false;
   private isQueryInFlight = false;
@@ -60,17 +64,17 @@ export class OctreeLodManager {
   constructor(
     bridge: IGeoKernelBridge,
     slot: SlotId,
-    parentScene: THREE.Scene,
+    parentContainer: THREE.Object3D,
     material: THREE.ShaderMaterial
   ) {
     this.bridge = bridge;
     this.slot = slot;
-    this.parentScene = parentScene;
+    this.parentContainer = parentContainer;
     this.material = material;
 
     this.group = new THREE.Group();
     this.group.name = `PointCloudOctree_Slot_${slot}`;
-    this.parentScene.add(this.group);
+    this.parentContainer.add(this.group);
 
     frontendLogger.debug('OCTREE', () => `初始化点云八叉树渲染管理器 (槽位 ${slot})`);
   }
@@ -109,6 +113,17 @@ export class OctreeLodManager {
     const normalized = Math.max(250_000, Math.floor(budget));
     if (this.pointBudget !== normalized) {
       this.pointBudget = normalized;
+      this.lastCameraSignature = '';
+    }
+  }
+
+  /**
+   * 同步当前视口三维高程夸张倍率，立即刷新下一帧视锥体逆变换与 LOD 查询
+   */
+  setZExaggeration(factor: number): void {
+    const safe = Math.max(0.5, Math.min(10.0, factor));
+    if (Math.abs(safe - this.zExaggeration) > 1e-4) {
+      this.zExaggeration = safe;
       this.lastCameraSignature = '';
     }
   }
@@ -170,19 +185,19 @@ export class OctreeLodManager {
   }
 
   /**
-   * 销毁本槽位八叉树管理器并彻底释放显存几何体、着色器材质与场景节点
+   * 销毁本槽位八叉树管理器并彻底释放显存几何体、着色器材质与场景图节点
    */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.clearAll();
-    this.parentScene.remove(this.group);
+    this.parentContainer.remove(this.group);
     this.material.dispose();
     frontendLogger.debug('OCTREE', () => `已彻底销毁槽位 ${this.slot} 八叉树管理器`);
   }
 
   /**
-   * 每帧渲染前调用：检测相机姿态变化并触发异步八叉树视锥体 LOD 调度与 LRU 缓存回收
+   * 每帧渲染前调用：检测相机姿态与夸张倍率变化并触发异步 LOD 调度与 LRU 显存回收
    */
   update(camera: THREE.PerspectiveCamera, viewportHeightPx: number): void {
     if (this.disposed) return;
@@ -214,31 +229,44 @@ export class OctreeLodManager {
       q.w.toFixed(4),
       viewportH.toFixed(0),
       this.pointBudget,
+      this.zExaggeration.toFixed(2),
     ].join('|');
   }
 
-  private extractFrustumPlanes(camera: THREE.PerspectiveCamera): number[][] {
+  /**
+   * 提取 Three.js 相机六裁剪平面并逆变换至 C++ 内核的未夸张真实局部空间，
+   * 严格按 [Left, Right, Bottom, Top, Near, Far] 顺序输出单位化平面方程 (a, b, c, d)。
+   */
+  private extractUnscaledFrustumPlanes(camera: THREE.PerspectiveCamera): number[][] {
     camera.updateMatrixWorld();
     const projView = new THREE.Matrix4().multiplyMatrices(
       camera.projectionMatrix,
       camera.matrixWorldInverse
     );
     const frustum = new THREE.Frustum().setFromProjectionMatrix(projView);
-    // 严格按 [Left, Right, Bottom, Top, Near, Far] 顺序与 C++ 内核对齐
+
     const orderedPlanes = [
-      frustum.planes[1],
-      frustum.planes[0],
-      frustum.planes[2],
-      frustum.planes[3],
-      frustum.planes[5],
-      frustum.planes[4],
+      frustum.planes[1], // Left
+      frustum.planes[0], // Right
+      frustum.planes[2], // Bottom
+      frustum.planes[3], // Top
+      frustum.planes[5], // Near
+      frustum.planes[4], // Far
     ];
-    return orderedPlanes.map((pl) => [
-      pl.normal.x,
-      pl.normal.y,
-      pl.normal.z,
-      pl.constant,
-    ]);
+
+    const zScale = this.zExaggeration;
+    return orderedPlanes.map((pl) => {
+      const a = pl.normal.x;
+      const b = pl.normal.y;
+      const c = pl.normal.z * zScale;
+      const d = pl.constant;
+      const len = Math.hypot(a, b, c);
+      if (len > 1e-12) {
+        const inv = 1.0 / len;
+        return [a * inv, b * inv, c * inv, d * inv];
+      }
+      return [pl.normal.x, pl.normal.y, pl.normal.z, pl.constant];
+    });
   }
 
   private async scheduleLodQuery(
@@ -247,15 +275,17 @@ export class OctreeLodManager {
   ): Promise<void> {
     this.isQueryInFlight = true;
     try {
+      const invZ = 1.0 / this.zExaggeration;
       const query: CameraQueryInput = {
-        cameraLocalPos: [camera.position.x, camera.position.y, camera.position.z],
-        frustumPlanes: this.extractFrustumPlanes(camera),
+        cameraLocalPos: [camera.position.x, camera.position.y, camera.position.z * invZ],
+        frustumPlanes: this.extractUnscaledFrustumPlanes(camera),
         viewportHeightPx,
         fovYRadians: THREE.MathUtils.degToRad(camera.fov),
         sseThresholdPx: this.sseThresholdPx,
         maxPointBudget: this.pointBudget,
         enableFrustumCulling: true,
       };
+
       const res = await this.bridge.queryVisibleOctreeNodes(this.slot, query);
       if (this.disposed || !this.isBuilt) return;
 
@@ -275,7 +305,7 @@ export class OctreeLodManager {
         }
       }
 
-      // 防闪烁策略：仅当新可视集合已有超过半数点数在显存就绪或无缺失节点时，隐藏旧节点
+      // 防闪烁双缓冲策略：仅当新可视节点集合已有至少半数点数就绪或无缺失节点时隐藏旧节点
       if (missingIds.length === 0 || readyPoints >= res.estimatedPoints * 0.5) {
         for (const [nid, entry] of this.cache.entries()) {
           if (!targetIds.has(nid)) {
@@ -315,7 +345,7 @@ export class OctreeLodManager {
 
       const geometry = new THREE.BufferGeometry();
       if (pkt.header.vertexCount > 0) {
-        // 16 字节步长（4 个 float32 或 8 个 uint16）零拷贝双视图交错缓冲绑定
+        // 16 字节紧凑交错缓冲（4 个 float32 或 8 个 uint16）零拷贝绑定
         const floatInterleaved = new THREE.InterleavedBuffer(
           pkt.floatView,
           GPU_POINT_VERTEX_STRIDE / 4
@@ -329,7 +359,7 @@ export class OctreeLodManager {
           'position',
           new THREE.InterleavedBufferAttribute(floatInterleaved, 3, 0, false)
         );
-        // 字节偏移 12 = uint16 偏移 6：2 个无符号 16 位整数分别为 code_id 与 flags
+        // 字节偏移 12 = uint16 偏移 6，2 个 UNSIGNED_SHORT 分别为 code_id 与 flags
         geometry.setAttribute(
           'aAttrPair',
           new THREE.InterleavedBufferAttribute(attrUint16Interleaved, 2, 6, false)
@@ -358,7 +388,6 @@ export class OctreeLodManager {
 
       if (pointsObj.visible) {
         this.currentVisiblePoints += pkt.header.vertexCount;
-        // 若仍有待补齐的激活节点，重置相机签名触发下一轮并发补齐
         this.lastCameraSignature = '';
       }
     } catch (err) {

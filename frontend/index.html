@@ -7,7 +7,7 @@
   <!--
     文档解析最早期注册全局捕获阶段右键菜单屏蔽器：
     1. 彻底阻止 WebView2 / WebKitGTK / WKWebView 弹出浏览器默认 HTML 右键菜单；
-    2. 仅调用 preventDefault() 而不阻断事件冒泡，确保 Three.js 右键平移与画布右键结束绘制完整可用。
+    2. 仅调用 preventDefault()，不阻断事件冒泡，确保 Three.js 右键平移与画布右键完成绘制完整可用。
   -->
   <script>
     (function () {
@@ -44,6 +44,16 @@
           清空全部期数
         </button>
         <span class="toolbar-divider"></span>
+        <!-- 3D 透视 / 2D 平面俯视快捷切换 -->
+        <div class="view-mode-switch" role="group" aria-label="视图模式切换">
+          <button id="btn-view-3d" class="view-mode-btn active" title="三维立体透视自由旋转视角">
+            3D 立体
+          </button>
+          <button id="btn-view-2d" class="view-mode-btn" title="二维正射垂直俯视视角（便于核对平面三角网与等高线）">
+            2D 平面
+          </button>
+        </div>
+        <span class="toolbar-divider"></span>
         <button id="btn-undo" class="btn btn-icon" disabled title="撤销当前编辑期三角网拓扑修改 (Ctrl+Z)">
           撤销
         </button>
@@ -57,7 +67,7 @@
       </div>
     </header>
 
-    <!-- 主工作区：左侧多期图层与拓扑编辑面板 + 中央 3D 视口 + 右侧任意两期算量与放坡面板 -->
+    <!-- 主工作区：左侧多期图层与独立渲染控制 + 中央 3D 视口 + 右侧任意两期算量与放坡面板 -->
     <main class="workspace-body">
       <!-- 左侧面板 -->
       <aside class="side-panel left-panel">
@@ -85,30 +95,98 @@
           </div>
         </section>
 
-        <!-- 三维渲染着色与三角网质量控制 -->
+        <!-- 独立可视化显示开关、设色方案与构网质量控制 -->
         <section class="panel-card">
-          <h2 class="card-title">三维渲染与构网质量控制</h2>
+          <h2 class="card-title">显示控制、等高线与三维立体设置</h2>
+
+          <!-- 各要素完全独立开关（可自由任意组合） -->
+          <div class="toggle-grid-2">
+            <label class="checkbox-row" title="控制是否渲染三维实心地形曲面">
+              <input type="checkbox" id="chk-show-3d-surface" checked />
+              <span>三维实体表面</span>
+            </label>
+            <label class="checkbox-row" title="独立控制是否显示真实无重复的 Delaunay 三角网拓扑边线">
+              <input type="checkbox" id="chk-tin-wireframe" />
+              <span>三角网格网线</span>
+            </label>
+            <label class="checkbox-row" title="独立控制是否显示实时抗锯齿等高线（关闭实体面时可纯显示三维等高线）">
+              <input type="checkbox" id="chk-show-contours" checked />
+              <span>独立等高线</span>
+            </label>
+            <label class="checkbox-row" title="控制是否开启三维地形浮雕太阳光照晕渲效果">
+              <input type="checkbox" id="chk-3d-shading" checked />
+              <span>三维立体光照</span>
+            </label>
+            <label class="checkbox-row" title="全局控制是否显示各期点云八叉树">
+              <input type="checkbox" id="chk-show-pointcloud" checked />
+              <span>显示点云数据</span>
+            </label>
+            <label class="checkbox-row" title="开启点云屏幕空间眼罩光照增强立体层次">
+              <input type="checkbox" id="chk-edl-enable" checked />
+              <span>点云 EDL 增强</span>
+            </label>
+            <label class="checkbox-row" title="显示底部三维基准坐标参考网格与 X/Y/Z 坐标轴">
+              <input type="checkbox" id="chk-show-refgrid" checked />
+              <span>三维基准网格</span>
+            </label>
+            <label class="checkbox-row" title="多期点云叠加时按各期主题色区分显示">
+              <input type="checkbox" id="chk-pc-period-tint" />
+              <span>点云期数设色</span>
+            </label>
+          </div>
+
           <div class="form-group">
-            <label for="sel-tin-shader">三角网设色方案</label>
+            <label for="sel-tin-shader">三维实体设色方案</label>
             <select id="sel-tin-shader" class="form-control">
-              <option value="0">高程分层设色 + 动态等高线</option>
+              <option value="0">高程分层设色 (蓝-绿-黄-橙-白)</option>
               <option value="1">地形坡度热力分析 (0° ~ 50°)</option>
-              <option value="2">放坡工程分区设色 (平台/坡面/马道)</option>
-              <option value="3">多期主题单色实体光照 (便于叠加对比)</option>
+              <option value="2">放坡工程分区设色 (平台/坡面/原地面)</option>
+              <option value="3">多期主题单色实体 (便于叠加对比)</option>
             </select>
           </div>
-          <label class="checkbox-row">
-            <input type="checkbox" id="chk-tin-wireframe" />
-            <span>叠加显示三角网真实拓扑格网线</span>
-          </label>
-          <label class="checkbox-row">
-            <input type="checkbox" id="chk-edl-enable" checked />
-            <span>开启点云眼罩光照 (EDL 立体增强)</span>
-          </label>
-          <label class="checkbox-row">
-            <input type="checkbox" id="chk-pc-period-tint" />
-            <span>多期点云按期数主题色着色区分</span>
-          </label>
+
+          <!-- 等高线间距与三维高程夸张倍率 -->
+          <div class="form-row-2">
+            <div class="form-group">
+              <label for="num-contour-interval">等高距 (计曲线 m)</label>
+              <input
+                type="number"
+                id="num-contour-interval"
+                class="form-control"
+                value="1.0"
+                min="0.1"
+                max="100"
+                step="0.5"
+              />
+            </div>
+            <div class="form-group">
+              <label for="num-contour-major">首曲线倍距 (条)</label>
+              <input
+                type="number"
+                id="num-contour-major"
+                class="form-control"
+                value="5"
+                min="1"
+                max="20"
+                step="1"
+              />
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="rng-z-exaggeration">
+              三维高程立体夸张: <strong id="lbl-z-exaggeration">1.0x</strong>
+            </label>
+            <input
+              type="range"
+              id="rng-z-exaggeration"
+              min="1.0"
+              max="5.0"
+              step="0.2"
+              value="1.0"
+            />
+          </div>
+
           <div class="form-group">
             <label for="rng-point-budget">
               点云单帧总预算: <strong id="lbl-point-budget">800 万点</strong>
@@ -122,6 +200,7 @@
               value="8000000"
             />
           </div>
+
           <div class="form-row-2">
             <div class="form-group">
               <label for="num-tin-decimate">抽稀步长 (m, 0=全量)</label>
@@ -136,7 +215,7 @@
               />
             </div>
             <div class="form-group">
-              <label for="num-tin-max-edge">外围长边裁剪 (m, 0=关闭)</label>
+              <label for="num-tin-max-edge">外围长边裁剪 (m, 0=关)</label>
               <input
                 type="number"
                 id="num-tin-max-edge"
@@ -148,6 +227,7 @@
               />
             </div>
           </div>
+
           <button
             id="btn-rebuild-active-tin"
             class="btn btn-secondary btn-full"

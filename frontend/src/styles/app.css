@@ -1,10 +1,10 @@
 /* ============================================================================
- * GeoStudio 3D 企业级任意多期测绘点云与土方放坡系统主样式表
- * 采用暗色工程级高对比度界面配色，突出三维地形等高线、真实拓扑格网线与多期图层层次
+ * GeoStudio 3D 企业级任意多期测绘点云、独立等高线与三维土方放坡系统主样式表
+ * 采用暗色工程级高对比度配色方案，凸显三维地形立体晕渲、等高线与真实三角网拓扑格网
  * ============================================================================ */
 
 :root {
-  --bg-app: #0d131a;
+  --bg-app: #0f1722;
   --bg-panel: #141c26;
   --bg-card: #1a2432;
   --bg-input: #0f1620;
@@ -44,7 +44,7 @@ body,
   flex-direction: column;
 }
 
-/* 自定义暗色细滚动条 */
+/* 暗色工程细滚动条 */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -108,7 +108,37 @@ body,
   width: 1px;
   height: 20px;
   background: var(--border-subtle);
-  margin: 0 4px;
+  margin: 0 2px;
+}
+
+/* 3D 立体 / 2D 平面视图切换分段按钮组 */
+.view-mode-switch {
+  display: inline-flex;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--bg-input);
+}
+
+.view-mode-btn {
+  padding: 5px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.view-mode-btn:hover {
+  color: var(--text-primary);
+}
+
+.view-mode-btn.active {
+  background: rgba(14, 165, 233, 0.24);
+  color: #38bdf8;
+  font-weight: 700;
 }
 
 /* 通用按钮与表单控件 */
@@ -194,7 +224,7 @@ body,
 }
 
 .side-panel {
-  width: 315px;
+  width: 318px;
   background: var(--bg-panel);
   padding: 10px;
   overflow-y: auto;
@@ -251,12 +281,30 @@ body,
   margin-bottom: 5px;
 }
 
-/* 多期土方数据列表卡片样式 */
+/* 两列紧凑显示开关栅格 */
+.toggle-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 7px 8px;
+  margin-bottom: 9px;
+}
+
+.toggle-grid-2 .checkbox-row {
+  margin-bottom: 0;
+  font-size: 11.5px;
+  gap: 6px;
+}
+
+/* 多期土方数据列表卡片 */
 .period-list {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  max-height: 250px;
+  max-height: 230px;
   overflow-y: auto;
   margin-bottom: 8px;
 }
@@ -504,7 +552,7 @@ input[type='range'] {
   flex: 1;
   position: relative;
   min-width: 0;
-  background: #0b1016;
+  background: #0f1722;
 }
 
 #gl-canvas {

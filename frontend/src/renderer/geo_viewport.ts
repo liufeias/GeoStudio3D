@@ -1,21 +1,25 @@
 /**
  * @file geo_viewport.ts
- * @brief Z-up 多期测绘三维交互主视口（任意期数动态点云 EDL + 真实拓扑三角网 + 射线拾取）
+ * @brief Z-up 多期测绘三维交互主视口（独立多通道可视化 + 3D/2D 视图 + 高程夸张 + 精确拾取）
  *
- * 企业级架构升级要点：
- *   1. 任意期数动态图层池：
- *      - 通过 `userOctreeManagers` 与 `tinManagers` 动态管理任意数量的用户测绘期数（第 1 期、
- *        第 2 期……第 N 期）及系统派生放坡面（槽位 2/3），支持单期独立显隐、不透明度、主题色、
- *        局部居中与彻底销毁释放显存。
- *   2. 智能多期单帧点云预算自动均衡：
- *      - 当同时开启多期点云显示时，自动将全局单帧点云预算均分至各可见八叉树调度器，
- *        确保多期亿级点云叠加浏览依然保持 60FPS 流畅不掉帧。
- *   3. 任意选定期数交互式三维射线拾取：
- *      - 支持动态切换当前“交互拾取与编辑目标期数” (`setActiveInteractionSlot`)，鼠标实时高程读数
- *        与全部 7 项三角网拓扑编辑工具均可无缝作用于任意期数三角网。
- *   4. 双通道混合深度合成与 WebGL 上下文自愈保护：
- *      - 通道 1 渲染全部可见期数点云至离屏深度缓冲并执行 EDL 眼罩光照合成；
- *      - 通道 2 叠加绘制全部可见期数三角网实体、无重复真实拓扑格网线与三维矢量标注。
+ * 本次重大升级与渲染管线修复：
+ *   1. 【全通道独立可控渲染开关】：
+ *      - 三维实体地形面 (`setAllTinSurfaceVisible`)
+ *      - 三角网真实拓扑格网线 (`setAllTinWireframe`)
+ *      - 独立抗锯齿等高线 (`setAllTinContoursVisible` + `setContourInterval`)
+ *      - 三维立体浮雕光照 (`set3DShadingEnabled`)
+ *      - 点云全局显示总开关 (`setGlobalPointCloudVisible`) + EDL 眼罩光照 (`setEdlEnabled`)
+ *      - 三维工程基准网格底板与坐标轴指示 (`setReferenceGridVisible`)
+ *   2. 【3D 自由立体透视 / 2D 正射平面俯视一键切换 (`setViewMode`)】：
+ *      - 3D 模式：斜 45° 立体俯视，支持自由 360° 轨道旋转与缩放；
+ *      - 2D 模式：严格垂直向下（北朝上 +Y），锁定水平旋转便于精确核对平面三角网、等高线及绘线。
+ *   3. 【高程立体夸张倍率 (`setZExaggeration`, 1.0x ~ 5.0x) 与 100% 精确反算射线拾取】：
+ *      - 将全部地形与点云装入专用 `scale.z = zExaggeration` 世界容器，平缓工地瞬间呈现强烈三维地形立体感；
+ *      - 鼠标射线拾取自动将屏幕射线逆变换回 `1.0x` 真实大地局部空间交由 C++ 内核精确求交，
+ *        确保编辑点高程、坐标读数、放坡与算量 100% 保持真实工程尺寸零误差。
+ *   4. 【无点云零冗余离屏开销 + 有点云真实硬件深度混合】：
+ *      - 无可见点云时跳过离屏 EDL 通道，直接向主帧缓冲输出清晰抗锯齿三维地形；
+ *      - 有可见点云时利用 EDL `gl_FragDepth` 回写实现点云与三角网的真实三维前后遮挡。
  */
 
 import * as THREE from 'three';
@@ -37,6 +41,8 @@ import {
 } from '../shaders/terrain_tin_shader';
 import { OctreeLodManager } from './octree_lod_manager';
 import { TinTileManager } from './tin_tile_manager';
+
+export type ViewportCameraMode = '3d' | '2d';
 
 export interface ViewportPickEvent {
   slot: SlotId;
@@ -60,9 +66,16 @@ export class GeoViewport3D {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly controls: OrbitControls;
 
-  // 双通道场景：点云场景（走离屏 EDL 眼罩光照）+ 三角网与矢量标注场景
+  // 双通道场景与高程夸张世界容器
   private readonly pointCloudScene: THREE.Scene;
+  private readonly pointWorldGroup: THREE.Group;
   private readonly meshOverlayScene: THREE.Scene;
+  private readonly terrainWorldGroup: THREE.Group;
+
+  // 三维工程基准参考网格与坐标轴辅助组（增强三维立体空间参照感）
+  private readonly referenceHelperGroup: THREE.Group;
+  private referenceGridObj: THREE.GridHelper | null = null;
+  private referenceAxesObj: THREE.AxesHelper | null = null;
 
   // EDL 离屏渲染目标与全屏合成 Quad
   private edlRenderTarget: THREE.WebGLRenderTarget;
@@ -70,20 +83,34 @@ export class GeoViewport3D {
   private readonly edlQuadCamera: THREE.OrthographicCamera;
   private readonly edlMaterial: THREE.ShaderMaterial;
 
-  // 任意期数动态点云八叉树管理器池 & 全量（用户期数 + 系统放坡槽位）三角网管理器池
+  // 任意期数动态点云八叉树管理器池 & 全量三角网管理器池
   private readonly octreeManagers = new Map<SlotId, OctreeLodManager>();
   private readonly tinManagers = new Map<SlotId, TinTileManager>();
 
-  // 全局渲染共享状态（新注册期数自动继承当前用户界面配置）
+  // 全局渲染与独立显示通道状态（新导入期数自动继承全部配置）
   private globalMinZ = -20.0;
   private globalMaxZ = 120.0;
+  private globalRtcZ = 0.0;
   private globalPointBudget = 8_000_000;
   private globalPointTintMix = 0.0;
-  private globalTinRenderMode: TinRenderMode = TinRenderMode.ElevationAndContours;
+  private globalShowPointClouds = true;
+  private globalTinRenderMode: TinRenderMode = TinRenderMode.ElevationHypsometric;
+  private globalShowSurface = true;
   private globalShowWireframe = false;
+  private globalShowContours = true;
+  private globalEnable3DShading = true;
+  private globalContourInterval = 1.0;
+  private globalMajorContourEvery = 5.0;
+  private globalShowRefGrid = true;
+  private zExaggeration = 1.0;
+  private viewMode: ViewportCameraMode = '3d';
   private activeInteractionSlot: SlotId | null = null;
 
-  // 交互矢量叠加组（特征线草图、放坡基准轮廓、封闭坡脚线、实时拾取光标球）
+  // 记录最近聚焦包围盒，便于 3D/2D 切换与参考网格定位
+  private lastFocusMin: [number, number, number] = [-100, -100, -10];
+  private lastFocusMax: [number, number, number] = [100, 100, 30];
+
+  // 交互矢量叠加组（放坡线、草图线置于 terrainWorldGroup 自动随高程夸张贴合；光标球单独放外层不拉伸）
   private readonly vectorOverlayGroup: THREE.Group;
   private draftLineObj: THREE.Line | null = null;
   private daylightLineObj: THREE.Line | null = null;
@@ -111,7 +138,7 @@ export class GeoViewport3D {
     this.bridge = bridge;
     frontendLogger.info('VIEWPORT', '正在初始化 WebGL2 Z-up 多期三维工程主视口...');
 
-    // 1. 初始化 WebGL2 渲染器（开启抗锯齿、高精深度缓冲与高性能显卡偏好）
+    // 1. 初始化 WebGL2 渲染器
     this.renderer = new THREE.WebGLRenderer({
       canvas: this.canvas,
       antialias: true,
@@ -119,25 +146,38 @@ export class GeoViewport3D {
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.autoClear = false;
-    this.renderer.setClearColor(0x0d131a, 1.0);
+    this.renderer.setClearColor(0x0f1722, 1.0);
 
-    // 2. 初始化测绘工程标准 Z-up 透视相机与阻尼轨道控制器
+    // 2. 初始化测绘工程标准 Z-up 透视相机与轨道控制器
     this.camera = new THREE.PerspectiveCamera(45, 16 / 9, 0.5, 50000);
     this.camera.up.set(0, 0, 1);
-    this.camera.position.set(0, -350, 320);
+    this.camera.position.set(0, -350, 280);
 
     this.controls = new OrbitControls(this.camera, this.canvas);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
-    this.controls.screenSpacePanning = false;
+    this.controls.screenSpacePanning = true;
     this.controls.maxPolarAngle = Math.PI * 0.495;
     this.controls.target.set(0, 0, 0);
 
-    // 3. 初始化双渲染场景
+    // 3. 初始化双渲染场景与可动态缩放 Z 轴的地形世界容器
     this.pointCloudScene = new THREE.Scene();
-    this.meshOverlayScene = new THREE.Scene();
+    this.pointWorldGroup = new THREE.Group();
+    this.pointWorldGroup.name = 'PointWorldGroup';
+    this.pointCloudScene.add(this.pointWorldGroup);
 
-    // 4. 初始化 EDL 离屏深度渲染目标与全屏后处理平面
+    this.meshOverlayScene = new THREE.Scene();
+    this.terrainWorldGroup = new THREE.Group();
+    this.terrainWorldGroup.name = 'TerrainWorldGroup';
+    this.meshOverlayScene.add(this.terrainWorldGroup);
+
+    // 4. 初始化三维工程基准参考网格组
+    this.referenceHelperGroup = new THREE.Group();
+    this.referenceHelperGroup.name = 'ReferenceGridAndAxes';
+    this.terrainWorldGroup.add(this.referenceHelperGroup);
+    this.rebuildReferenceGrid(this.lastFocusMin, this.lastFocusMax);
+
+    // 5. 初始化 EDL 离屏渲染目标与全屏深度合成 Quad
     const initW = Math.max(1, this.canvas.clientWidth);
     const initH = Math.max(1, this.canvas.clientHeight);
     this.edlRenderTarget = this.createEdlTarget(initW, initH);
@@ -149,21 +189,28 @@ export class GeoViewport3D {
     quadMesh.frustumCulled = false;
     this.edlQuadScene.add(quadMesh);
 
-    // 5. 初始化系统保留的 2 个多级放坡派生三角网槽位（槽位 2 = 放坡设计面，槽位 3 = 缝合后地形）
+    // 6. 初始化系统保留的 2 个多级放坡派生三角网槽位（槽位 2 = 放坡设计面，槽位 3 = 缝合地形）
     this.tinManagers.set(
       SurfaceSlot.GradingDesignOnly,
       new TinTileManager(
         this.bridge,
         SurfaceSlot.GradingDesignOnly,
-        this.meshOverlayScene,
+        this.terrainWorldGroup,
         createTerrainTinMaterial({
           minZ: this.globalMinZ,
           maxZ: this.globalMaxZ,
+          rtcZ: this.globalRtcZ,
           renderMode: TinRenderMode.GradingRegionClass,
           isGradingSurface: true,
           opacity: 0.94,
+          showSurface: this.globalShowSurface,
+          showContours: this.globalShowContours,
+          enable3DShading: this.globalEnable3DShading,
+          contourInterval: this.globalContourInterval,
+          majorContourEvery: this.globalMajorContourEvery,
+          zExaggeration: this.zExaggeration,
         }),
-        0x1f2937,
+        '#f59e0b',
         0.02
       )
     );
@@ -171,33 +218,40 @@ export class GeoViewport3D {
     const mergedMgr = new TinTileManager(
       this.bridge,
       SurfaceSlot.GradingMergedTerrain,
-      this.meshOverlayScene,
+      this.terrainWorldGroup,
       createTerrainTinMaterial({
         minZ: this.globalMinZ,
         maxZ: this.globalMaxZ,
-        renderMode: TinRenderMode.ElevationAndContours,
+        rtcZ: this.globalRtcZ,
+        renderMode: this.globalTinRenderMode,
         isGradingSurface: true,
         opacity: 1.0,
+        showSurface: this.globalShowSurface,
+        showContours: this.globalShowContours,
+        enable3DShading: this.globalEnable3DShading,
+        contourInterval: this.globalContourInterval,
+        majorContourEvery: this.globalMajorContourEvery,
+        zExaggeration: this.zExaggeration,
       }),
-      0x101c28,
+      '#22c55e',
       0.0
     );
     mergedMgr.setVisible(false);
     this.tinManagers.set(SurfaceSlot.GradingMergedTerrain, mergedMgr);
 
-    // 6. 初始化交互矢量叠加组与光标拾取球体
+    // 7. 初始化交互矢量叠加组与独立未拉伸的光标拾取球体
     this.vectorOverlayGroup = new THREE.Group();
     this.vectorOverlayGroup.name = 'InteractiveVectorOverlays';
-    this.meshOverlayScene.add(this.vectorOverlayGroup);
+    this.terrainWorldGroup.add(this.vectorOverlayGroup);
 
     const markerGeo = new THREE.SphereGeometry(0.8, 16, 12);
     const markerMat = new THREE.MeshBasicMaterial({ color: 0xffd43b, depthTest: false });
     this.cursorMarkerObj = new THREE.Mesh(markerGeo, markerMat);
     this.cursorMarkerObj.visible = false;
     this.cursorMarkerObj.renderOrder = 999;
-    this.vectorOverlayGroup.add(this.cursorMarkerObj);
+    this.meshOverlayScene.add(this.cursorMarkerObj);
 
-    // 7. 绑定视口自适应、WebGL 上下文恢复、右键防护与鼠标射线拾取
+    // 8. 绑定自适应、上下文恢复、右键拦截与射线拾取事件
     this.handleResize();
     window.addEventListener('resize', this.handleResize);
     this.canvas.addEventListener('contextmenu', this.handleCanvasContextMenu);
@@ -222,11 +276,11 @@ export class GeoViewport3D {
 
   private handleContextLost = (e: Event): void => {
     e.preventDefault();
-    frontendLogger.error('VIEWPORT', '检测到 WebGL 上下文丢失 (webglcontextlost)！渲染等待恢复');
+    frontendLogger.error('VIEWPORT', '检测到 WebGL 上下文丢失 (webglcontextlost)');
   };
 
   private handleContextRestored = (): void => {
-    frontendLogger.info('VIEWPORT', 'WebGL 上下文已自动恢复 (webglcontextrestored)');
+    frontendLogger.info('VIEWPORT', 'WebGL 上下文已自动恢复');
   };
 
   private createEdlTarget(width: number, height: number): THREE.WebGLRenderTarget {
@@ -264,13 +318,52 @@ export class GeoViewport3D {
     }
   };
 
+  /**
+   * 在测区底部自动构建 Z-up 工程基准参考网格与 X/Y/Z 坐标轴，增强三维空间透视参照
+   */
+  private rebuildReferenceGrid(
+    minPt: [number, number, number],
+    maxPt: [number, number, number]
+  ): void {
+    if (this.referenceGridObj) {
+      this.referenceHelperGroup.remove(this.referenceGridObj);
+      this.referenceGridObj.geometry.dispose();
+      this.referenceGridObj = null;
+    }
+    if (this.referenceAxesObj) {
+      this.referenceHelperGroup.remove(this.referenceAxesObj);
+      this.referenceAxesObj.geometry.dispose();
+      this.referenceAxesObj = null;
+    }
+
+    const cx = 0.5 * (minPt[0] + maxPt[0]);
+    const cy = 0.5 * (minPt[1] + maxPt[1]);
+    const spanX = Math.max(20, maxPt[0] - minPt[0]);
+    const spanY = Math.max(20, maxPt[1] - minPt[1]);
+    const gridSize = Math.ceil(Math.max(spanX, spanY) * 1.35);
+    const divisions = Math.max(10, Math.min(40, Math.round(gridSize / 25)));
+
+    // Three.js GridHelper 默认位于 XZ 平面，绕 X 轴旋转 90° 精确对齐至测绘 XY 水平面
+    const grid = new THREE.GridHelper(gridSize, divisions, 0x33506d, 0x1d2d3e);
+    grid.rotation.x = Math.PI / 2;
+    grid.position.set(cx, cy, minPt[2] - 0.5);
+    this.referenceHelperGroup.add(grid);
+    this.referenceGridObj = grid;
+
+    // 左下角原点三轴指示（红=东X，绿=北Y，蓝=高程Z）
+    const axesLen = Math.max(12, Math.min(80, gridSize * 0.14));
+    const axes = new THREE.AxesHelper(axesLen);
+    axes.position.set(minPt[0], minPt[1], minPt[2]);
+    this.referenceHelperGroup.add(axes);
+    this.referenceAxesObj = axes;
+
+    this.referenceHelperGroup.visible = this.globalShowRefGrid;
+  }
+
   // ============================================================================
-  // 1. 任意期数动态渲染图层生命周期管理
+  // 1. 任意期数动态渲染图层池管理
   // ============================================================================
 
-  /**
-   * 为指定用户期数槽位注册（或更新）独立的点云八叉树管理器与三角网瓦片管理器
-   */
   registerPeriodLayer(
     slot: SlotId,
     colorHex: string,
@@ -282,12 +375,13 @@ export class GeoViewport3D {
       const pcMat = createPointCloudMaterial({
         minZ: this.globalMinZ,
         maxZ: this.globalMaxZ,
-        pointSize: 2.2,
+        pointSize: 2.4,
         tintColor: new THREE.Color(colorHex),
         tintMix: this.globalPointTintMix,
       });
-      octree = new OctreeLodManager(this.bridge, slot, this.pointCloudScene, pcMat);
+      octree = new OctreeLodManager(this.bridge, slot, this.pointWorldGroup, pcMat);
       octree.updateViewportHeight(this.currentRtHeight);
+      octree.setZExaggeration(this.zExaggeration);
       this.octreeManagers.set(slot, octree);
     } else {
       octree.setTintColor(colorHex);
@@ -299,16 +393,23 @@ export class GeoViewport3D {
       const tinMat = createTerrainTinMaterial({
         minZ: this.globalMinZ,
         maxZ: this.globalMaxZ,
+        rtcZ: this.globalRtcZ,
         renderMode: this.globalTinRenderMode,
         tintColor: new THREE.Color(colorHex),
         opacity: tinOpacity,
+        showSurface: this.globalShowSurface,
+        showContours: this.globalShowContours,
+        enable3DShading: this.globalEnable3DShading,
+        contourInterval: this.globalContourInterval,
+        majorContourEvery: this.globalMajorContourEvery,
+        zExaggeration: this.zExaggeration,
       });
       tin = new TinTileManager(
         this.bridge,
         slot,
-        this.meshOverlayScene,
+        this.terrainWorldGroup,
         tinMat,
-        0x101c28,
+        colorHex,
         zBias
       );
       tin.setWireframeVisible(this.globalShowWireframe);
@@ -320,16 +421,9 @@ export class GeoViewport3D {
     }
 
     this.rebalancePointBudgets();
-    frontendLogger.info(
-      'VIEWPORT',
-      () => `已注册期数渲染图层: slot=${slot}, color=${colorHex}, opacity=${tinOpacity.toFixed(2)}`
-    );
     return { octree, tin };
   }
 
-  /**
-   * 卸载并彻底销毁指定用户期数槽位的全部 GPU 显存资源
-   */
   removePeriodLayer(slot: SlotId): void {
     if (isSystemDerivedSlot(slot)) {
       this.tinManagers.get(slot)?.clearAll();
@@ -354,12 +448,8 @@ export class GeoViewport3D {
     }
 
     this.rebalancePointBudgets();
-    frontendLogger.info('VIEWPORT', () => `已彻底销毁期数渲染图层: slot=${slot}`);
   }
 
-  /**
-   * 清空全部用户期数图层及放坡派生展示结果
-   */
   clearAllUserPeriodLayers(): void {
     for (const [slot, oct] of this.octreeManagers.entries()) {
       oct.dispose();
@@ -392,25 +482,22 @@ export class GeoViewport3D {
     if (slot === null) {
       this.cursorMarkerObj.visible = false;
     }
-    frontendLogger.debug('VIEWPORT', () => `当前交互拾取与编辑目标期数槽位切换为: ${String(slot)}`);
-  }
-
-  getActiveInteractionSlot(): SlotId | null {
-    return this.activeInteractionSlot;
   }
 
   // ============================================================================
-  // 2. 全局渲染参数、预算均衡与着色控制
+  // 2. 独立显示通道、设色模式、3D/2D 视图与高程夸张控制
   // ============================================================================
+
+  setGlobalPointCloudVisible(visible: boolean): void {
+    this.globalShowPointClouds = visible;
+    this.pointWorldGroup.visible = visible;
+  }
 
   setGlobalPointBudget(totalBudget: number): void {
     this.globalPointBudget = Math.max(500_000, Math.floor(totalBudget));
     this.rebalancePointBudgets();
   }
 
-  /**
-   * 在全部可见且已构建的点云八叉树图层间公平分配总点数预算，防止多期叠加超预算掉帧
-   */
   rebalancePointBudgets(): void {
     const activeOctrees: OctreeLodManager[] = [];
     for (const oct of this.octreeManagers.values()) {
@@ -432,25 +519,87 @@ export class GeoViewport3D {
     }
   }
 
-  updateGlobalElevationBounds(minZ: number, maxZ: number): void {
+  setEdlEnabled(enabled: boolean): void {
+    this.edlMaterial.uniforms.uEnableEdl.value = enabled ? 1 : 0;
+  }
+
+  updateGlobalElevationBounds(minZ: number, maxZ: number, rtcZ?: number): void {
     this.globalMinZ = minZ;
     this.globalMaxZ = maxZ;
+    if (typeof rtcZ === 'number' && Number.isFinite(rtcZ)) {
+      this.globalRtcZ = rtcZ;
+    }
     for (const oct of this.octreeManagers.values()) {
       oct.updateElevationRange(minZ, maxZ);
     }
     for (const mgr of this.tinManagers.values()) {
       mgr.updateElevationRange(minZ, maxZ);
+      mgr.setRtcOriginZ(this.globalRtcZ);
     }
-    frontendLogger.debug(
-      'VIEWPORT',
-      () => `全局高程色带范围更新: [${minZ.toFixed(3)}, ${maxZ.toFixed(3)}] m`
-    );
   }
 
-  setEdlEnabled(enabled: boolean): void {
-    this.edlMaterial.uniforms.uEnableEdl.value = enabled ? 1 : 0;
+  /**
+   * 独立开关：三维实体地形面
+   */
+  setAllTinSurfaceVisible(show: boolean): void {
+    this.globalShowSurface = show;
+    for (const mgr of this.tinManagers.values()) {
+      mgr.setSurfaceVisible(show);
+    }
   }
 
+  /**
+   * 独立开关：三角网真实拓扑格网线
+   */
+  setAllTinWireframe(show: boolean): void {
+    this.globalShowWireframe = show;
+    for (const mgr of this.tinManagers.values()) {
+      mgr.setWireframeVisible(show);
+    }
+  }
+
+  /**
+   * 独立开关：等高线（支持叠加在实体面上或关闭实体面单独显示纯三维等高线）
+   */
+  setAllTinContoursVisible(show: boolean): void {
+    this.globalShowContours = show;
+    for (const mgr of this.tinManagers.values()) {
+      mgr.setContoursVisible(show);
+    }
+  }
+
+  /**
+   * 动态设置等高线计曲线间距与首曲线倍距
+   */
+  setContourInterval(intervalM: number, majorEvery = 5.0): void {
+    this.globalContourInterval = Math.max(0.05, intervalM);
+    this.globalMajorContourEvery = Math.max(1.0, majorEvery);
+    for (const mgr of this.tinManagers.values()) {
+      mgr.setContourInterval(this.globalContourInterval, this.globalMajorContourEvery);
+    }
+  }
+
+  /**
+   * 独立开关：三维地形立体浮雕光照 (Hillshade)
+   */
+  set3DShadingEnabled(enabled: boolean): void {
+    this.globalEnable3DShading = enabled;
+    for (const mgr of this.tinManagers.values()) {
+      mgr.set3DShadingEnabled(enabled);
+    }
+  }
+
+  /**
+   * 独立开关：三维工程参考网格与坐标轴
+   */
+  setReferenceGridVisible(visible: boolean): void {
+    this.globalShowRefGrid = visible;
+    this.referenceHelperGroup.visible = visible;
+  }
+
+  /**
+   * 切换三角网设色方案（0=高程分层 / 1=坡度热力 / 2=放坡分区 / 3=多期单色）
+   */
   setAllUserTinRenderMode(mode: TinRenderMode): void {
     this.globalTinRenderMode = mode;
     for (const [slot, mgr] of this.tinManagers.entries()) {
@@ -460,44 +609,89 @@ export class GeoViewport3D {
     }
   }
 
-  setAllTinWireframe(show: boolean): void {
-    this.globalShowWireframe = show;
+  /**
+   * 实时设置三维高程垂直夸张倍率 (1.0x ~ 5.0x)，让平缓测区立体效果清晰可见
+   */
+  setZExaggeration(factor: number): void {
+    const safe = Math.max(0.5, Math.min(10.0, factor));
+    if (Math.abs(safe - this.zExaggeration) < 1e-4) return;
+
+    const ratio = safe / this.zExaggeration;
+    this.zExaggeration = safe;
+
+    this.pointWorldGroup.scale.set(1, 1, safe);
+    this.terrainWorldGroup.scale.set(1, 1, safe);
+
     for (const mgr of this.tinManagers.values()) {
-      mgr.setWireframeVisible(show);
+      mgr.setZExaggeration(safe);
     }
+    for (const oct of this.octreeManagers.values()) {
+      oct.setZExaggeration(safe);
+    }
+
+    // 保持当前相机注视中心高程同步缩放，避免地形跳出视野
+    this.controls.target.z *= ratio;
+    this.camera.position.z *= ratio;
+    this.controls.update();
   }
 
   /**
-   * 将相机平滑居中对齐到指定局部三维包围盒
+   * 一键切换 3D 自由透视视角 / 2D 正射平面俯视视角
+   */
+  setViewMode(mode: ViewportCameraMode): void {
+    this.viewMode = mode;
+    if (mode === '2d') {
+      this.controls.enableRotate = false;
+      this.controls.minPolarAngle = 0.0001;
+      this.controls.maxPolarAngle = 0.0001;
+      this.focusOnLocalBounds(this.lastFocusMin, this.lastFocusMax);
+    } else {
+      this.controls.enableRotate = true;
+      this.controls.minPolarAngle = 0.0;
+      this.controls.maxPolarAngle = Math.PI * 0.495;
+      this.focusOnLocalBounds(this.lastFocusMin, this.lastFocusMax);
+    }
+  }
+
+  getViewMode(): ViewportCameraMode {
+    return this.viewMode;
+  }
+
+  /**
+   * 将相机平滑居中对齐到指定局部三维包围盒，并更新参考网格位置
    */
   focusOnLocalBounds(
     minPt: [number, number, number],
     maxPt: [number, number, number]
   ): void {
+    this.lastFocusMin = [...minPt];
+    this.lastFocusMax = [...maxPt];
+    this.rebuildReferenceGrid(minPt, maxPt);
+
     const cx = 0.5 * (minPt[0] + maxPt[0]);
     const cy = 0.5 * (minPt[1] + maxPt[1]);
-    const cz = 0.5 * (minPt[2] + maxPt[2]);
+    const cz = 0.5 * (minPt[2] + maxPt[2]) * this.zExaggeration;
     const spanX = Math.max(10, maxPt[0] - minPt[0]);
     const spanY = Math.max(10, maxPt[1] - minPt[1]);
-    const diag = Math.hypot(spanX, spanY);
+    const spanZ = Math.max(5, (maxPt[2] - minPt[2]) * this.zExaggeration);
+    const diag = Math.hypot(spanX, spanY, spanZ);
 
     this.controls.target.set(cx, cy, cz);
-    this.camera.position.set(cx, cy - diag * 0.72, cz + diag * 0.65);
+
+    if (this.viewMode === '2d') {
+      // 严格垂直正上方俯视（微小 Y 偏移确保 Z-up 相机朝向稳定、北向 +Y 朝屏幕上方）
+      this.camera.position.set(cx, cy - diag * 0.001, cz + diag * 1.15);
+    } else {
+      // 经典 3D 工程立体透视视角（斜 42° 俯角，充分展示三维地形纵深与坡面起伏）
+      this.camera.position.set(cx - diag * 0.25, cy - diag * 0.68, cz + diag * 0.58);
+    }
+
     this.camera.near = Math.max(0.2, diag * 0.0005);
-    this.camera.far = Math.max(20000, diag * 25.0);
+    this.camera.far = Math.max(20000, diag * 28.0);
     this.camera.updateProjectionMatrix();
     this.controls.update();
-
-    frontendLogger.info(
-      'VIEWPORT',
-      () =>
-        `相机居中对齐包围盒: center=(${cx.toFixed(2)}, ${cy.toFixed(2)}, ${cz.toFixed(2)}), diag=${diag.toFixed(2)} m`
-    );
   }
 
-  /**
-   * 更新正在交互绘制的特征线/多边形三维预览线
-   */
   updateDraftPolyline(points: Array<[number, number, number]>, closeLoop: boolean): void {
     if (this.draftLineObj) {
       this.vectorOverlayGroup.remove(this.draftLineObj);
@@ -522,9 +716,6 @@ export class GeoViewport3D {
     this.vectorOverlayGroup.add(this.draftLineObj);
   }
 
-  /**
-   * 渲染多级放坡基准设计轮廓与封闭坡脚线（Daylight Line）
-   */
   updateGradingOverlayLines(
     basePoly: Array<[number, number, number]>,
     daylightPoly: Array<[number, number, number]>
@@ -567,9 +758,11 @@ export class GeoViewport3D {
   getStatsSummary(): ViewportStatsSummary {
     let totalVisPts = 0;
     let totalTiles = 0;
-    for (const oct of this.octreeManagers.values()) {
-      totalVisPts += oct.getVisiblePointCount();
-      totalTiles += oct.getCachedTileCount();
+    if (this.globalShowPointClouds) {
+      for (const oct of this.octreeManagers.values()) {
+        totalVisPts += oct.getVisiblePointCount();
+        totalTiles += oct.getCachedTileCount();
+      }
     }
 
     let totalTris = 0;
@@ -587,23 +780,32 @@ export class GeoViewport3D {
   }
 
   // ============================================================================
-  // 3. 鼠标三维射线计算与任意期数交互拾取
+  // 3. 鼠标三维射线逆变换与任意期数精确拾取
   // ============================================================================
 
-  private computeScreenRay(clientX: number, clientY: number): {
+  /**
+   * 计算屏幕光标射线，并自动执行高程夸张逆缩放 (1 / zExaggeration)，
+   * 确保无论夸张倍率为 1x 还是 5x，传入 C++ 内核的射线与返回的真实大地高程 100% 精确。
+   */
+  private computeUnscaledLocalRay(clientX: number, clientY: number): {
     origin: [number, number, number];
     dir: [number, number, number];
   } {
     const rect = this.canvas.getBoundingClientRect();
     const ndcX = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
     const ndcY = -((clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
+
     const raycaster = new THREE.Raycaster();
     raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
+
+    const invZ = 1.0 / this.zExaggeration;
     const o = raycaster.ray.origin;
     const d = raycaster.ray.direction;
+
+    const unscaledDir = new THREE.Vector3(d.x, d.y, d.z * invZ).normalize();
     return {
-      origin: [o.x, o.y, o.z],
-      dir: [d.x, d.y, d.z],
+      origin: [o.x, o.y, o.z * invZ],
+      dir: [unscaledDir.x, unscaledDir.y, unscaledDir.z],
     };
   }
 
@@ -614,7 +816,6 @@ export class GeoViewport3D {
         return this.activeInteractionSlot;
       }
     }
-    // 若当前指定编辑期尚未构网，自动回退至首个可见且已加载的期数三角网
     for (const [slot, mgr] of this.tinManagers.entries()) {
       if (!isSystemDerivedSlot(slot) && mgr.isLayerVisible() && mgr.getLoadedTileCount() > 0) {
         return slot;
@@ -639,7 +840,7 @@ export class GeoViewport3D {
       return;
     }
 
-    const ray = this.computeScreenRay(e.clientX, e.clientY);
+    const ray = this.computeUnscaledLocalRay(e.clientX, e.clientY);
     void this.bridge
       .pickTinByRay(targetSlot, ray.origin, ray.dir)
       .then((hit) => {
@@ -648,10 +849,10 @@ export class GeoViewport3D {
           this.cursorMarkerObj.position.set(
             hit.hitLocalPos[0],
             hit.hitLocalPos[1],
-            hit.hitLocalPos[2]
+            hit.hitLocalPos[2] * this.zExaggeration
           );
           const dist = this.camera.position.distanceTo(this.cursorMarkerObj.position);
-          const s = Math.max(0.25, dist * 0.006);
+          const s = Math.max(0.25, dist * 0.0055);
           this.cursorMarkerObj.scale.set(s, s, s);
           this.onCursorTerrainMove?.(hit.hitLocalPos, targetSlot);
         } else {
@@ -674,7 +875,7 @@ export class GeoViewport3D {
     );
     if (moveDist > 4.0) return;
 
-    const ray = this.computeScreenRay(e.clientX, e.clientY);
+    const ray = this.computeUnscaledLocalRay(e.clientX, e.clientY);
     const targetSlot = this.resolvePickTargetSlot();
     if (targetSlot === null) {
       this.onViewportClickPick?.({
@@ -697,11 +898,6 @@ export class GeoViewport3D {
     void this.bridge
       .pickTinByRay(targetSlot, ray.origin, ray.dir)
       .then((hit) => {
-        frontendLogger.debug(
-          'PICK',
-          () =>
-            `点击拾取(slot=${targetSlot}, button=${e.button}): hit=${hit.hit}, tri=${hit.triangleId}, vid=${hit.nearestVertexId}, edge=${hit.nearestEdgeSlot}`
-        );
         this.onViewportClickPick?.({
           slot: targetSlot,
           button: e.button,
@@ -720,7 +916,7 @@ export class GeoViewport3D {
   };
 
   // ============================================================================
-  // 4. 60FPS 双通道主渲染循环
+  // 4. 60FPS 双通道深度混合主渲染循环
   // ============================================================================
 
   private startRenderLoop(): void {
@@ -732,28 +928,33 @@ export class GeoViewport3D {
         const viewportH = Math.max(1, this.canvas.clientHeight * dpr);
 
         let totalVisiblePts = 0;
-        for (const oct of this.octreeManagers.values()) {
-          oct.update(this.camera, viewportH);
-          totalVisiblePts += oct.getVisiblePointCount();
+        if (this.globalShowPointClouds) {
+          for (const oct of this.octreeManagers.values()) {
+            oct.update(this.camera, viewportH);
+            totalVisiblePts += oct.getVisiblePointCount();
+          }
         }
 
-        // 通道 1：渲染全部可见期数点云至离屏目标，再执行全屏 EDL 眼罩光照立体合成
-        this.renderer.setRenderTarget(this.edlRenderTarget);
-        this.renderer.clear(true, true, true);
-        if (totalVisiblePts > 0) {
-          this.renderer.render(this.pointCloudScene, this.camera);
-        }
-
+        // 清空主帧缓冲颜色与深度（清晰深蓝工程背景色）
         this.renderer.setRenderTarget(null);
         this.renderer.clear(true, true, true);
-        this.edlMaterial.uniforms.tColor.value = this.edlRenderTarget.texture;
-        this.edlMaterial.uniforms.tDepth.value = this.edlRenderTarget.depthTexture;
-        this.edlMaterial.uniforms.uCameraNear.value = this.camera.near;
-        this.edlMaterial.uniforms.uCameraFar.value = this.camera.far;
-        this.renderer.render(this.edlQuadScene, this.edlQuadCamera);
 
-        // 通道 2：在主帧缓冲上叠加渲染全部可见期数三角网实体、真实拓扑格网线与交互矢量标注
-        this.renderer.clearDepth();
+        // 通道 1（仅存在可见点云时执行）：离屏点云 + EDL 眼罩光照 + 真实硬件深度回写
+        if (this.globalShowPointClouds && totalVisiblePts > 0) {
+          this.renderer.setRenderTarget(this.edlRenderTarget);
+          this.renderer.clear(true, true, true);
+          this.renderer.render(this.pointCloudScene, this.camera);
+
+          this.renderer.setRenderTarget(null);
+          this.edlMaterial.uniforms.tColor.value = this.edlRenderTarget.texture;
+          this.edlMaterial.uniforms.tDepth.value = this.edlRenderTarget.depthTexture;
+          this.edlMaterial.uniforms.uCameraNear.value = this.camera.near;
+          this.edlMaterial.uniforms.uCameraFar.value = this.camera.far;
+          this.renderer.render(this.edlQuadScene, this.edlQuadCamera);
+        }
+
+        // 通道 2：在主帧缓冲上叠加渲染三维实体地形、独立等高线、真实拓扑格网线、参考网格与矢量标注
+        // （不清空深度缓冲，确保与通道 1 点云保持真实三维前后深度遮挡关系）
         this.renderer.render(this.meshOverlayScene, this.camera);
 
         ++this.frameCountSinceLastFps;
@@ -773,7 +974,6 @@ export class GeoViewport3D {
   }
 
   dispose(): void {
-    frontendLogger.info('VIEWPORT', '正在销毁多期三维主视口并释放 WebGL 显存资源');
     cancelAnimationFrame(this.animFrameId);
     window.removeEventListener('resize', this.handleResize);
     this.canvas.removeEventListener('contextmenu', this.handleCanvasContextMenu);

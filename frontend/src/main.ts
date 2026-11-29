@@ -1,19 +1,22 @@
 /**
  * @file main.ts
- * @brief GeoStudio 3D 任意多期测绘点云、三角网拓扑编辑与土方放坡主应用控制器
+ * @brief GeoStudio 3D 任意多期测绘点云、独立多通道可视化、三角网编辑与土方放坡主应用控制器
  *
- * 完整企业级业务逻辑协调：
- *   1. 任意期数土方数据批量/增量导入与管理：
- *      - 支持一次多选或分次添加任意数量的 `.dat` / `.txt` / `.csv` 测绘点云文件，动态申请内核槽位、
- *        自动归算至工程统一全局主 RTC 坐标原点，并分配高区分度主题配色；
- *      - 每期均支持独立开关点云八叉树、独立开关三角网、调节叠加透明度、自定义重命名、
- *        按新抽稀/长边裁剪参数单独重建三角网、相机局部居中以及彻底卸载释放内存与显存。
- *   2. 任意期数交互式三角网拓扑编辑与多步增量 Undo/Redo：
- *      - 支持选择任意已导入期数作为编辑目标，完整驱动 7 大拓扑编辑工具（浏览拾取、对角线翻转、
- *        修改点高程、插入新测点、删除顶点、强制特征线嵌入、多边形裁剪）与 Ctrl+Z / Ctrl+Y 撤销重做。
- *   3. 任意两期精确土方算量与任意基准期多级放坡建模：
- *      - 可从已导入的任意多期数据中自由选择基准期与对比期执行精确三棱柱叠加算量或快速网格估算；
- *      - 可基于任意选定期数作为原地面执行向内/向外多级放坡、坡脚线求交与原地面无缝缝合。
+ * 本次完整功能集成与交互健壮性提升：
+ *   1. 【全通道独立显示与三维立体控制】：
+ *      - 分别绑定并实时同步：三维实体表面、三角网真实拓扑格网线、独立抗锯齿等高线（及计曲线/首曲线间距）、
+ *        三维立体浮雕光照 (Hillshade)、点云全局开关与 EDL 眼罩光照、三维工程基准网格、高程垂直夸张倍率
+ *        (1.0x ~ 5.0x) 以及 3D 自由透视 / 2D 平面正射俯视一键切换；
+ *      - 智能交互提示：当用户关闭三维实体表面后调整设色方案、或将表面/格网/等高线全部隐藏时，状态栏给出
+ *        清晰的中文引导提示，杜绝“操作看似无效”的困惑体验。
+ *   2. 【任意期数土方数据批量导入与统一坐标对齐】：
+ *      - 支持单选或一次批量多选任意数量的 `.dat` / `.txt` / `.csv` 文件，由 C++ 内核自动对齐至全局统一主
+ *        RTC 原点，同步更新真实大地等高线基准 `rtcZ` 与联合高程色带极值；
+ *      - 单期导入失败自动回滚内核槽位与显存图层，保证状态 100% 一致不残留僵尸期数。
+ *   3. 【任意期数交互编辑 + 任意两期精确土方算量 + 任意原地面多级放坡】：
+ *      - 完整驱动 7 大拓扑编辑工具与 Ctrl+Z / Ctrl+Y 增量撤销重做；
+ *      - 支持从已导入的任意多期中自由挑选两期进行三棱柱布尔叠加精确算量或网格微分快速估算；
+ *      - 支持基于任意选定期数作为原地面生成向内/向外多级边坡、马道、坡脚线与原地面无缝缝合地形。
  */
 
 import {
@@ -21,7 +24,11 @@ import {
   frontendLogger,
   IGeoKernelBridge,
 } from './bridge/kernel_bridge';
-import { GeoViewport3D, ViewportPickEvent } from './renderer/geo_viewport';
+import {
+  GeoViewport3D,
+  ViewportCameraMode,
+  ViewportPickEvent,
+} from './renderer/geo_viewport';
 import { TinRenderMode } from './shaders/terrain_tin_shader';
 import {
   EarthworkSummary,
@@ -44,7 +51,7 @@ type EditorToolMode =
   | 'grading-poly';
 
 /**
- * 从跨平台文件路径提取短文件名（不含扩展名可选）
+ * 提取跨平台文件路径中的短文件名
  */
 function extractShortFileName(filePath: string): string {
   const normalized = filePath.replace(/\\/g, '/');
@@ -52,6 +59,9 @@ function extractShortFileName(filePath: string): string {
   return lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
 }
 
+/**
+ * 去除文件扩展名作为默认期数名称后缀
+ */
 function stripFileExtension(fileName: string): string {
   const dot = fileName.lastIndexOf('.');
   return dot > 0 ? fileName.slice(0, dot) : fileName;
@@ -61,7 +71,7 @@ class GeoStudioApplication {
   private readonly bridge: IGeoKernelBridge;
   private readonly viewport: GeoViewport3D;
 
-  // 任意期数工程数据有序集合（按导入顺序维护）
+  // 任意期数工程数据有序列表
   private readonly periods: PeriodRecord[] = [];
   private nextPeriodDisplaySeq = 1;
   private masterRtcOrigin: [number, number, number] | null = null;
@@ -69,7 +79,7 @@ class GeoStudioApplication {
   private globalMaxZ = 120;
   private isImportBusy = false;
 
-  // 当前交互编辑、土方对比与放坡基准选中的期数槽位
+  // 当前选中的交互编辑目标期数、两期算量期数与放坡基准期数
   private activeEditSlot: SlotId | null = null;
   private selectedEwBaseSlot: SlotId | null = null;
   private selectedEwTargetSlot: SlotId | null = null;
@@ -79,7 +89,7 @@ class GeoStudioApplication {
   private draftVertices: Array<[number, number, number]> = [];
   private customGradingPolygon: Array<[number, number, number]> = [];
 
-  // 默认三级放坡配置（开箱即用，可动态增删任意级数）
+  // 默认三级放坡参数配置
   private gradingStages: SlopeStageSpec[] = [
     { stageHeight: 6.0, slopeRatio: 1.5, bermWidth: 2.0, bermSlopeRatio: -0.02 },
     { stageHeight: 6.0, slopeRatio: 1.75, bermWidth: 2.0, bermSlopeRatio: -0.02 },
@@ -96,20 +106,21 @@ class GeoStudioApplication {
     this.viewport = new GeoViewport3D(canvas, this.bridge);
     this.bindViewportEvents();
     this.bindUiEvents();
+    this.syncInitialDisplayControlsToViewport();
     this.renderPeriodLayersList();
     this.syncAllPeriodSelectors();
     this.renderGradingStagesList();
     this.startHudMonitor();
 
-    this.setStatus(`内核连接就绪 (${this.bridge.backendName}) — 支持导入任意多期土方数据`);
+    this.setStatus(`内核连接就绪 (${this.bridge.backendName}) — 支持任意多期土方数据与独立图层显示`);
     frontendLogger.info(
       'APP',
-      () => `GeoStudio 3D 多期主应用初始化完毕 | 后端: ${this.bridge.backendName}`
+      () => `GeoStudio 3D 主应用初始化完毕 | 后端: ${this.bridge.backendName}`
     );
   }
 
   /**
-   * 安装全局右键防护与未处理异常诊断钩子
+   * 安装全局右键防护与未捕获异常诊断钩子
    */
   private installGlobalProtectionAndErrorHooks(): void {
     const blockContextMenu = (event: MouseEvent): void => {
@@ -131,6 +142,41 @@ class GeoStudioApplication {
     });
   }
 
+  /**
+   * 启动时将 HTML 控件初始状态一次性严格同步到三维视口，确保 UI 与渲染管线 100% 一致
+   */
+  private syncInitialDisplayControlsToViewport(): void {
+    const isChecked = (id: string, fallback: boolean): boolean => {
+      const el = document.getElementById(id) as HTMLInputElement | null;
+      return el ? el.checked : fallback;
+    };
+
+    this.viewport.setAllTinSurfaceVisible(isChecked('chk-show-3d-surface', true));
+    this.viewport.setAllTinWireframe(isChecked('chk-tin-wireframe', false));
+    this.viewport.setAllTinContoursVisible(isChecked('chk-show-contours', true));
+    this.viewport.set3DShadingEnabled(isChecked('chk-3d-shading', true));
+    this.viewport.setGlobalPointCloudVisible(isChecked('chk-show-pointcloud', true));
+    this.viewport.setEdlEnabled(isChecked('chk-edl-enable', true));
+    this.viewport.setReferenceGridVisible(isChecked('chk-show-refgrid', true));
+    this.viewport.setPointCloudTintMix(isChecked('chk-pc-period-tint', false) ? 0.85 : 0.0);
+
+    const shaderSel = document.getElementById('sel-tin-shader') as HTMLSelectElement | null;
+    if (shaderSel) {
+      const mode = Number.parseInt(shaderSel.value, 10) as TinRenderMode;
+      this.viewport.setAllUserTinRenderMode(mode);
+    }
+
+    this.applyContourIntervalFromUi();
+
+    const zExagEl = document.getElementById('rng-z-exaggeration') as HTMLInputElement | null;
+    if (zExagEl) {
+      const factor = Number.parseFloat(zExagEl.value);
+      if (Number.isFinite(factor)) {
+        this.viewport.setZExaggeration(factor);
+      }
+    }
+  }
+
   private setStatus(msg: string): void {
     const el = document.getElementById('hud-status-msg');
     if (el) el.textContent = msg;
@@ -142,16 +188,17 @@ class GeoStudioApplication {
   }
 
   /**
-   * 汇总所有已导入期数的联合局部包围盒与高程极值
+   * 汇总全部已导入期数的联合局部包围盒、高程极值与统一主 RTC 参考高程 Z
    */
   private recomputeGlobalBounds(): {
     min: [number, number, number];
     max: [number, number, number];
   } | null {
+    const rtcZ = this.masterRtcOrigin ? this.masterRtcOrigin[2] : 0.0;
     if (this.periods.length === 0) {
       this.globalMinZ = -20;
       this.globalMaxZ = 120;
-      this.viewport.updateGlobalElevationBounds(this.globalMinZ, this.globalMaxZ);
+      this.viewport.updateGlobalElevationBounds(this.globalMinZ, this.globalMaxZ, rtcZ);
       return null;
     }
 
@@ -173,7 +220,7 @@ class GeoStudioApplication {
 
     this.globalMinZ = minZ;
     this.globalMaxZ = maxZ;
-    this.viewport.updateGlobalElevationBounds(minZ, maxZ);
+    this.viewport.updateGlobalElevationBounds(minZ, maxZ, rtcZ);
 
     return {
       min: [minX, minY, minZ],
@@ -203,10 +250,6 @@ class GeoStudioApplication {
 
     this.viewport.onViewportClickPick = (ev: ViewportPickEvent) => {
       if (ev.button === 2 && this.draftVertices.length > 0) {
-        frontendLogger.debug(
-          'TOOL',
-          () => `右键结束折线/多边形绘制 (${this.draftVertices.length} 个顶点)`
-        );
         void this.commitActivePolylineTool();
         return;
       }
@@ -283,7 +326,7 @@ class GeoStudioApplication {
           await this.bridge.deleteVertex(slot, hit.nearestVertexId);
           await this.viewport.getTinManager(slot)?.syncDirtyTiles();
           await this.refreshUndoRedoButtons();
-          this.setStatus(`[${periodLabel}] 已删除顶点 #${hit.nearestVertexId} 并完成空腔局部重剖分`);
+          this.setStatus(`[${periodLabel}] 已删除顶点 #${hit.nearestVertexId} 并完成局部空腔重剖分`);
           break;
         }
         case 'breakline':
@@ -356,8 +399,46 @@ class GeoStudioApplication {
   }
 
   // ============================================================================
-  // 2. 界面事件绑定
+  // 2. 顶部工具栏、独立显示控制与三栏业务事件绑定
   // ============================================================================
+
+  private applyContourIntervalFromUi(): void {
+    const intEl = document.getElementById('num-contour-interval') as HTMLInputElement | null;
+    const majEl = document.getElementById('num-contour-major') as HTMLInputElement | null;
+    const interval = intEl ? Number.parseFloat(intEl.value) : 1.0;
+    const major = majEl ? Number.parseFloat(majEl.value) : 5.0;
+    this.viewport.setContourInterval(
+      Number.isFinite(interval) && interval >= 0.05 ? interval : 1.0,
+      Number.isFinite(major) && major >= 1 ? major : 5.0
+    );
+  }
+
+  private switchViewModeUi(mode: ViewportCameraMode): void {
+    this.viewport.setViewMode(mode);
+    document.getElementById('btn-view-3d')?.classList.toggle('active', mode === '3d');
+    document.getElementById('btn-view-2d')?.classList.toggle('active', mode === '2d');
+    this.setStatus(
+      mode === '3d'
+        ? '已切换至 3D 立体透视模式（左键自由旋转、右键平移、滚轮缩放）'
+        : '已切换至 2D 平面正射俯视模式（北朝上，便于精准核对平面三角网与等高线）'
+    );
+  }
+
+  private checkTinChannelsNotice(): void {
+    const surf = (document.getElementById('chk-show-3d-surface') as HTMLInputElement | null)
+      ?.checked;
+    const wire = (document.getElementById('chk-tin-wireframe') as HTMLInputElement | null)
+      ?.checked;
+    const cont = (document.getElementById('chk-show-contours') as HTMLInputElement | null)
+      ?.checked;
+    if (!surf && !wire && !cont) {
+      this.setStatus('提示：三维实体表面、三角网格网线与独立等高线均已关闭，请勾选任一显示项');
+    } else if (!surf && cont && !wire) {
+      this.setStatus('当前已进入纯三维等高线透空显示模式（计曲线亮青、首曲线亮金）');
+    } else if (!surf && wire && !cont) {
+      this.setStatus('当前已进入纯三角网高亮拓扑格网模式');
+    }
+  }
 
   private bindUiEvents(): void {
     // 批量/单次导入任意期数点云文件
@@ -373,7 +454,15 @@ class GeoStudioApplication {
       void this.handleClearAllPeriods();
     });
 
-    // 撤销 / 重做按钮与快捷键
+    // 3D 立体 / 2D 平面俯视快捷切换
+    document.getElementById('btn-view-3d')?.addEventListener('click', () => {
+      this.switchViewModeUi('3d');
+    });
+    document.getElementById('btn-view-2d')?.addEventListener('click', () => {
+      this.switchViewModeUi('2d');
+    });
+
+    // 撤销 / 重做按钮与键盘快捷键
     document.getElementById('btn-undo')?.addEventListener('click', () => void this.handleUndo());
     document.getElementById('btn-redo')?.addEventListener('click', () => void this.handleRedo());
     window.addEventListener('keydown', (e) => {
@@ -407,21 +496,77 @@ class GeoStudioApplication {
         ?.setVisible((e.target as HTMLInputElement).checked);
     });
 
-    // 着色模式、真实拓扑格网线、EDL、多期点云主题色与总点数预算
-    document.getElementById('sel-tin-shader')?.addEventListener('change', (e) => {
-      const mode = Number.parseInt((e.target as HTMLSelectElement).value, 10) as TinRenderMode;
-      this.viewport.setAllUserTinRenderMode(mode);
+    // 8 项完全解耦的独立显示开关
+    document.getElementById('chk-show-3d-surface')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      this.viewport.setAllTinSurfaceVisible(checked);
+      this.checkTinChannelsNotice();
     });
     document.getElementById('chk-tin-wireframe')?.addEventListener('change', (e) => {
-      this.viewport.setAllTinWireframe((e.target as HTMLInputElement).checked);
+      const checked = (e.target as HTMLInputElement).checked;
+      this.viewport.setAllTinWireframe(checked);
+      this.checkTinChannelsNotice();
+    });
+    document.getElementById('chk-show-contours')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      this.viewport.setAllTinContoursVisible(checked);
+      this.checkTinChannelsNotice();
+    });
+    document.getElementById('chk-3d-shading')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      this.viewport.set3DShadingEnabled(checked);
+      this.setStatus(checked ? '已开启三维地形立体浮雕太阳光照' : '已切换为无影平面设色模式');
+    });
+    document.getElementById('chk-show-pointcloud')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      this.viewport.setGlobalPointCloudVisible(checked);
+      this.viewport.rebalancePointBudgets();
     });
     document.getElementById('chk-edl-enable')?.addEventListener('change', (e) => {
       this.viewport.setEdlEnabled((e.target as HTMLInputElement).checked);
+    });
+    document.getElementById('chk-show-refgrid')?.addEventListener('change', (e) => {
+      this.viewport.setReferenceGridVisible((e.target as HTMLInputElement).checked);
     });
     document.getElementById('chk-pc-period-tint')?.addEventListener('change', (e) => {
       const useTint = (e.target as HTMLInputElement).checked;
       this.viewport.setPointCloudTintMix(useTint ? 0.85 : 0.0);
     });
+
+    // 三维实体设色方案实时切换
+    document.getElementById('sel-tin-shader')?.addEventListener('change', (e) => {
+      const sel = e.target as HTMLSelectElement;
+      const mode = Number.parseInt(sel.value, 10) as TinRenderMode;
+      this.viewport.setAllUserTinRenderMode(mode);
+      const label = sel.options[sel.selectedIndex]?.text ?? '';
+      const surfOn = (document.getElementById('chk-show-3d-surface') as HTMLInputElement | null)
+        ?.checked;
+      if (surfOn) {
+        this.setStatus(`三维实体设色方案已切换为: ${label}`);
+      } else {
+        this.setStatus(`已切换设色方案为 [${label}]（请勾选“三维实体表面”以显示着色曲面）`);
+      }
+    });
+
+    // 等高线间距与首曲线倍距实时调节
+    document.getElementById('num-contour-interval')?.addEventListener('change', () => {
+      this.applyContourIntervalFromUi();
+    });
+    document.getElementById('num-contour-major')?.addEventListener('change', () => {
+      this.applyContourIntervalFromUi();
+    });
+
+    // 三维高程立体夸张倍率实时调节
+    document.getElementById('rng-z-exaggeration')?.addEventListener('input', (e) => {
+      const val = Number.parseFloat((e.target as HTMLInputElement).value);
+      if (Number.isFinite(val)) {
+        this.viewport.setZExaggeration(val);
+        const lbl = document.getElementById('lbl-z-exaggeration');
+        if (lbl) lbl.textContent = `${val.toFixed(1)}x`;
+      }
+    });
+
+    // 点云单帧总预算实时调节
     document.getElementById('rng-point-budget')?.addEventListener('input', (e) => {
       const budget = Number.parseInt((e.target as HTMLInputElement).value, 10);
       this.viewport.setGlobalPointBudget(budget);
@@ -429,7 +574,7 @@ class GeoStudioApplication {
       if (lbl) lbl.textContent = `${Math.round(budget / 10000)} 万点`;
     });
 
-    // 按新抽稀步长/外围长边裁剪参数重建当前编辑期三角网
+    // 按当前抽稀步长/外围长边裁剪参数重建当前编辑期三角网
     document.getElementById('btn-rebuild-active-tin')?.addEventListener('click', () => {
       if (this.activeEditSlot !== null) {
         void this.handleRebuildPeriodTin(this.activeEditSlot);
@@ -597,7 +742,7 @@ class GeoStudioApplication {
 
           const datSummary = await this.bridge.loadDatFile(allocatedSlot, filePath, 0);
 
-          // 同步全局统一主 RTC 坐标原点（由首个导入期数锁定，后续期数由内核自动精确归算对齐）
+          // 首次导入锁定全局主 RTC 原点，后续期数由内核自动精确归算对齐
           if (!this.masterRtcOrigin) {
             this.masterRtcOrigin = [...datSummary.rtcOrigin];
             const rtcEl = document.getElementById('hud-rtc-origin');
@@ -614,9 +759,8 @@ class GeoStudioApplication {
             }
           }
 
-          // 多期叠加默认不透明度与微 Z 偏置：第 1 期实心 1.0，后续新增期默认 0.82 便于透视比对
           const isFirst = this.periods.length === 0;
-          const initialOpacity = isFirst ? 1.0 : 0.82;
+          const initialOpacity = isFirst ? 1.0 : 0.85;
           const zBias = Math.min(0.018, this.periods.length * 0.003);
 
           const { octree, tin } = this.viewport.registerPeriodLayer(
@@ -626,18 +770,18 @@ class GeoStudioApplication {
             zBias
           );
 
-          // 构建多级 LOD 八叉树
+          // 构建八叉树 LOD
           this.setStatus(
             `${progressTag}${defaultName} 解析完毕 (${datSummary.validPoints.toLocaleString()} 点)，正在构建八叉树...`
           );
           const octreeSummary = await this.bridge.buildOctree(allocatedSlot);
           octree.clearAll();
           octree.setBuilt(true);
-          // 超过 1 期时默认仅显示新增期的三角网，点云可按需在左侧一键勾选，保持画面整洁与高帧率
+          // 默认仅对首期勾选点云以便直观浏览，后续期数默认突出清晰的三维三角网曲面（可随时勾选开启点云）
           const initialShowPc = isFirst;
           octree.setVisible(initialShowPc);
 
-          // 构建空间分块 Delaunay 三角网并拉取 GPU 瓦片
+          // 构建空间分块 Delaunay 三角网并上传 GPU 瓦片
           this.setStatus(`${progressTag}正在构建 ${defaultName} 分块 Delaunay 三角网...`);
           const tinSummary = await this.bridge.buildTin(
             allocatedSlot,
@@ -668,7 +812,6 @@ class GeoStudioApplication {
           this.periods.push(record);
           ++successCount;
 
-          // 智能初始化编辑目标、土方两期选择器与放坡原地面选择器
           if (this.activeEditSlot === null) {
             this.activeEditSlot = allocatedSlot;
             this.viewport.setActiveInteractionSlot(allocatedSlot);
@@ -696,7 +839,6 @@ class GeoStudioApplication {
               `期数 ${defaultName} (slot=${allocatedSlot}) 导入完成: ${datSummary.validPoints} 点, ${tinSummary.tinTriangles} 三角形`
           );
         } catch (err) {
-          // 单文件导入失败时自动回滚已申请的后端槽位与显存图层，避免残留空期数
           if (allocatedSlot !== null) {
             this.viewport.removePeriodLayer(allocatedSlot);
             await this.bridge.removePeriodSlot(allocatedSlot).catch(() => undefined);
@@ -714,8 +856,9 @@ class GeoStudioApplication {
           this.viewport.focusOnLocalBounds(unionBounds.min, unionBounds.max);
         }
         await this.refreshUndoRedoButtons();
+        const elevSpan = Math.max(0, this.globalMaxZ - this.globalMinZ).toFixed(1);
         this.setStatus(
-          `成功导入 ${successCount} 期土方数据（当前工程共 ${this.periods.length} 期，已自动统一坐标系）`
+          `成功导入 ${successCount} 期数据（共 ${this.periods.length} 期，高程落差 ${elevSpan}m，可按需调节高程夸张或等高距）`
         );
       }
     } finally {
@@ -841,7 +984,7 @@ class GeoStudioApplication {
   }
 
   // ============================================================================
-  // 4. 多期图层卡片与全界面下拉选择器渲染同步
+  // 4. 多期图层卡片与下拉选择器同步渲染
   // ============================================================================
 
   private renderPeriodLayersList(): void {
@@ -905,7 +1048,6 @@ class GeoStudioApplication {
       meta.textContent = `点云 ${period.datSummary.validPoints.toLocaleString()} | 三角网 ${triCount.toLocaleString()} 面`;
       card.appendChild(meta);
 
-      // 点云开关 + 三角网开关 + 透明度滑块
       const toggleRow = document.createElement('div');
       toggleRow.className = 'period-toggles-row';
 
@@ -962,7 +1104,6 @@ class GeoStudioApplication {
       toggleRow.appendChild(opacityWrap);
       card.appendChild(toggleRow);
 
-      // 快捷操作行：设为编辑 / 居中定位 / 重建网 / 删除
       const actionsRow = document.createElement('div');
       actionsRow.className = 'period-actions-row';
 
