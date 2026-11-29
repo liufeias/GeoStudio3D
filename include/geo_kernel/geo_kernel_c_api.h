@@ -5,17 +5,7 @@
  * @file geo_kernel_c_api.h
  * @brief 空间几何内核跨语言扁平 C ABI 接口契约 (Flat C ABI)
  *
- * 版本：2.4.0（多期动态土方 + 进程级崩溃/断言调用栈诊断 + 最后一级边坡自动延长至原地面相交）
- *
- * 核心能力覆盖：
- *   1. 任意期数工程数据动态生命周期管理与全局统一主 RTC 坐标原点自动对齐；
- *   2. 亿级 .dat 点云内存映射并发解析与异常容错过滤；
- *   3. 并行莫顿码多级 LOD 点云八叉树构建、视锥体/SSE 调度与 GPU 二进制打包；
- *   4. 空间分块邻接 Delaunay 三角网构建、高程精确内插、脏瓦片追踪与 GPU 网格导出；
- *   5. 三角网交互式动态拓扑编辑与多步增量撤销/重做（支持任意期数）；
- *   6. 任意两期三角网高精度三棱柱布尔叠加土方算量与实时网格微分估算；
- *   7. 向内/向外多级放坡建模（支持最后一级边坡自动延长至与原地面相交）、原地面无缝缝合与算量；
- *   8. 跨语言结构化诊断日志回调与进程级崩溃/断言堆栈诊断安装接口。
+ * 版本：2.5.0（新增 .sjw 三角网双向无损导入导出 + AutoCAD 风格三角形视锥体窗选/窗交与批量删除）
  */
 
 #include <stdbool.h>
@@ -143,6 +133,34 @@ typedef struct GeoTinSummary {
     double elapsed_seconds;
 } GeoTinSummary;
 
+/**
+ * @brief `.sjw` 三角网导入结果摘要（同步包含主 RTC 原点、全局/局部包围盒与构网统计）
+ */
+typedef struct GeoSjwImportSummary {
+    uint64_t file_bytes;
+    uint64_t raw_triangles_read;
+    uint64_t valid_triangles;
+    uint64_t skipped_degenerate_triangles;
+    uint64_t unique_vertices;
+    uint32_t total_tiles;
+    double elapsed_seconds;
+    double rtc_origin[3];
+    double global_min[3];
+    double global_max[3];
+    double local_min[3];
+    double local_max[3];
+} GeoSjwImportSummary;
+
+/**
+ * @brief `.sjw` 三角网无损导出结果摘要
+ */
+typedef struct GeoSjwExportSummary {
+    uint64_t exported_triangles;
+    uint64_t exported_vertices;
+    uint64_t bytes_written;
+    double elapsed_seconds;
+} GeoSjwExportSummary;
+
 typedef struct GeoCameraQuery {
     double camera_local_pos[3];
     double frustum_planes[6][4];
@@ -183,20 +201,17 @@ typedef struct GeoSlopeStageSpec {
     double berm_slope_ratio;
 } GeoSlopeStageSpec;
 
-/**
- * @brief 多级放坡整体设计参数结构体（与 Rust FFI 逐字节对齐）
- */
 typedef struct GeoGradingParams {
-    int32_t direction;                      /**< 0 = 向外放坡 (Outward), 1 = 向内放坡 (Inward) */
-    int32_t vertical_mode;                  /**< 0 = 自动挖填, -1 = 强制向下放坡, 1 = 强制向上放坡 */
-    bool use_uniform_base_elevation;        /**< 是否统一设计基准平台高程 */
-    double base_elevation;                  /**< 统一基准高程（局部 Z，米） */
-    bool auto_daylight_to_terrain;          /**< 是否自动与原地面求交生成坡脚线/开挖边线 */
-    bool extend_last_stage_to_terrain;      /**< 是否允许最后一级边坡按其坡比自动延长直至与原地面相交 */
-    double max_extension_height;            /**< 最后一级自动延长的最大安全垂直高差上限（米，默认 500.0） */
-    bool cap_inward_bottom;                 /**< 向内放坡时是否自动封底 */
-    double perimeter_sample_step;           /**< 基准轮廓加密采样步长（米，默认 1.5m） */
-    double output_tile_size;                /**< 输出放坡三角网瓦片尺寸（米，默认 128.0m） */
+    int32_t direction;
+    int32_t vertical_mode;
+    bool use_uniform_base_elevation;
+    double base_elevation;
+    bool auto_daylight_to_terrain;
+    bool extend_last_stage_to_terrain;
+    double max_extension_height;
+    bool cap_inward_bottom;
+    double perimeter_sample_step;
+    double output_tile_size;
 } GeoGradingParams;
 
 typedef struct GeoGradingSummary {
@@ -245,7 +260,7 @@ GEO_C_API GeoStatus geo_project_get_master_rtc(
     bool* out_initialized);
 
 // ==============================================================================
-// 2. 亿级 .dat 点云导入与多级 LOD 八叉树接口
+// 2. 亿级 .dat 点云导入、.sjw 三角网双向无损导入导出与多级 LOD 八叉树接口
 // ==============================================================================
 
 GEO_C_API GeoDatLoadParams geo_default_dat_load_params(void);
@@ -258,6 +273,25 @@ GEO_C_API GeoStatus geo_project_load_dat(
     GeoProgressCallback progress_cb,
     void* user_data,
     GeoDatSummary* out_summary);
+
+/**
+ * @brief 无损导入标准 `.sjw` 三角网文件到指定期数槽位（自动统一主 RTC 原点并建立完整空间瓦片）
+ */
+GEO_C_API GeoStatus geo_project_load_sjw(
+    GeoProjectHandle handle,
+    int32_t surface_slot,
+    const char* utf8_file_path,
+    double tile_size,
+    GeoSjwImportSummary* out_summary);
+
+/**
+ * @brief 将指定期数或放坡派生槽位的当前三角网无损导出为标准 `.sjw` 文本文件
+ */
+GEO_C_API GeoStatus geo_project_export_sjw(
+    GeoProjectHandle handle,
+    int32_t surface_slot,
+    const char* utf8_file_path,
+    GeoSjwExportSummary* out_summary);
 
 GEO_C_API GeoOctreeParams geo_default_octree_params(void);
 
@@ -285,7 +319,7 @@ GEO_C_API GeoStatus geo_project_fetch_octree_node_gpu_packet(
     size_t* out_byte_size);
 
 // ==============================================================================
-// 3. 空间分块三角网 (TIN) 构建、高程查询与 GPU 网格包接口
+// 3. 空间分块三角网 (TIN) 构建、高程查询、选框查询与 GPU 网格包接口
 // ==============================================================================
 
 GEO_C_API GeoTinParams geo_default_tin_params(void);
@@ -322,8 +356,33 @@ GEO_C_API GeoStatus geo_project_fetch_tin_tile_gpu_packet(
     size_t buffer_capacity,
     size_t* out_byte_size);
 
+/**
+ * @brief AutoCAD 窗选 (Window) / 窗交 (Crossing) 视锥体三角形快速查询（两段式缓冲区大小探测）
+ */
+GEO_C_API GeoStatus geo_project_select_tin_triangles_frustum(
+    GeoProjectHandle handle,
+    int32_t surface_slot,
+    const double frustum_4_planes[4][4],
+    bool crossing_mode,
+    uint32_t max_results,
+    uint32_t* out_triangle_ids,
+    uint32_t capacity,
+    uint32_t* out_count);
+
+/**
+ * @brief 提取指定三角形编号列表的局部三维顶点坐标（每三角形 9 个 double，供前端精准高亮选中三角形）
+ */
+GEO_C_API GeoStatus geo_project_get_tin_triangles_xyz(
+    GeoProjectHandle handle,
+    int32_t surface_slot,
+    const uint32_t* triangle_ids,
+    uint32_t triangle_count,
+    double* out_xyz_flat,
+    uint32_t xyz_double_capacity,
+    uint32_t* out_valid_triangle_count);
+
 // ==============================================================================
-// 4. 三角网交互式动态拓扑编辑与 Undo/Redo 接口
+// 4. 三角网交互式动态拓扑编辑、批量删除三角形、清空三角网与统一 Undo/Redo 接口
 // ==============================================================================
 
 GEO_C_API GeoStatus geo_project_pick_tin_ray(
@@ -366,6 +425,23 @@ GEO_C_API GeoStatus geo_project_tin_delete_vertex(
     GeoProjectHandle handle,
     int32_t surface_slot,
     uint32_t vertex_id);
+
+/**
+ * @brief 批量删除选中的三角网三角形（支持 Ctrl+Z 撤销与 Ctrl+Y 重做）
+ */
+GEO_C_API GeoStatus geo_project_tin_delete_triangles(
+    GeoProjectHandle handle,
+    int32_t surface_slot,
+    const uint32_t* triangle_ids,
+    uint32_t triangle_count,
+    uint32_t* out_deleted_count);
+
+/**
+ * @brief 删除/清空指定槽位的整幅三角网（支持 Ctrl+Z 撤销恢复，不破坏该期原始点云数据）
+ */
+GEO_C_API GeoStatus geo_project_tin_clear(
+    GeoProjectHandle handle,
+    int32_t surface_slot);
 
 GEO_C_API GeoStatus geo_project_tin_clip_polygon(
     GeoProjectHandle handle,

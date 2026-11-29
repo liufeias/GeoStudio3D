@@ -1,17 +1,13 @@
 /**
  * @file kernel_bridge.ts
- * @brief 多平台解耦几何内核通信抽象层与前端高精度调试日志器
+ * @brief 多平台解耦几何内核通信抽象层与前端高精度调试日志器 (v2.5.0)
  *
- * 企业级架构特性：
- *   1. 全功能任意期数动态管理：
- *      - 支持动态创建新期数槽位 (`createPeriodSlot`)、安全卸载单期 (`removePeriodSlot`)、
- *        清空工程全部期数 (`clearAllPeriods`) 及批量多选 `.dat` 点云文件导入 (`pickDatFilesDialog`)。
- *   2. 跨平台零拷贝二进制瓦片流网关：
- *      - 自动适配 Windows WebView2 (`http://geotile.localhost/...`) 与 macOS/Linux (`geotile://localhost/...`)；
- *      - 强制 `cache: 'no-store'` 并携带递增版本号参数，杜绝编辑或重载后读取 WebView 陈旧瓦片缓存。
- *   3. Debug 专属带毫秒时间戳日志器（Release 零开销短路）：
- *      - Debug 模式下同步输出至 DevTools 与原生后端持久化日志文件；
- *      - Release 模式下惰性日志回调直接短路，零字符串拼接与零 IPC 开销。
+ * 新增能力：
+ *   1. 原生文件选择与另存为对话框：`pickSjwFilesDialog`、`pickSaveSjwFileDialog`，
+ *      同时支持在常规导入框中直接多选 `.dat` / `.txt` / `.csv` / `.sjw` 文件；
+ *   2. `.sjw` 测绘三角网双向无损读写：`loadSjwFile`、`exportSjwFile`；
+ *   3. AutoCAD 风格视锥体三角形选区与批量删除：
+ *      `selectTinTrianglesInFrustum`、`getTinTrianglesXyz`、`deleteTinTriangles`、`clearTinSurface`。
  */
 
 import {
@@ -25,6 +21,8 @@ import {
   GradingSummary,
   OctreeSummary,
   RayHitResult,
+  SjwExportSummary,
+  SjwImportSummary,
   SlopeStageSpec,
   SlotId,
   TinSummary,
@@ -43,9 +41,6 @@ interface PendingBootLog {
   timestamp: string;
 }
 
-/**
- * 格式化本地高精度时间戳 `YYYY-MM-DD HH:MM:SS.mmm`
- */
 export function formatLocalTimestamp(date = new Date()): string {
   const yyyy = date.getFullYear();
   const mm = String(date.getMonth() + 1).padStart(2, '0');
@@ -57,9 +52,6 @@ export function formatLocalTimestamp(date = new Date()): string {
   return `${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}.${ms}`;
 }
 
-/**
- * 提取任意异常对象的完整中文诊断文本（含错误堆栈与嵌套 cause）
- */
 export function formatErrorDetails(err: unknown): string {
   if (err instanceof Error) {
     const parts: string[] = [`${err.name}: ${err.message}`];
@@ -82,9 +74,6 @@ export function formatErrorDetails(err: unknown): string {
   }
 }
 
-/**
- * 前端全局统一日志控制器（仅 Debug 构建生效，Release 构建零开销静默）
- */
 export class FrontendDebugLogger {
   private bridge: IGeoKernelBridge | null = null;
   private initialized = false;
@@ -130,8 +119,7 @@ export class FrontendDebugLogger {
 
     this.info(
       'LOGGER',
-      () =>
-        `前端高精度调试日志器初始化完成 | 通信后端: ${bridge.backendName} | 调试模式: 已开启`
+      () => `前端高精度调试日志器初始化完成 | 通信后端: ${bridge.backendName} | 调试模式: 已开启`
     );
   }
 
@@ -220,7 +208,7 @@ export class FrontendDebugLogger {
     try {
       await this.bridge.writeDebugLog(level, module, message);
     } catch {
-      // 防止日志通道异常触发递归错误
+      // 防止日志通道异常触发递归
     } finally {
       this.isForwarding = false;
     }
@@ -238,10 +226,11 @@ export interface IGeoKernelBridge {
   isDebugMode(): Promise<boolean>;
   writeDebugLog(level: LogLevel, module: string, message: string): Promise<void>;
 
-  /** 打开原生文件选择对话框，支持单选或批量多选 .dat/.txt/.csv 测绘点云文件 */
+  /** 原生文件打开与另存为对话框 */
   pickDatFilesDialog(title: string, allowMultiple?: boolean): Promise<string[]>;
-  /** 便捷单文件选择接口 */
   pickDatFileDialog(title: string): Promise<string | null>;
+  pickSjwFilesDialog(title: string, allowMultiple?: boolean): Promise<string[]>;
+  pickSaveSjwFileDialog(title: string, defaultFileName?: string): Promise<string | null>;
 
   /** 动态期数槽位生命周期管理 */
   createPeriodSlot(): Promise<SlotId>;
@@ -249,8 +238,10 @@ export interface IGeoKernelBridge {
   clearAllPeriods(): Promise<void>;
   listPeriodSlots(): Promise<SlotId[]>;
 
-  /** 点云导入、八叉树与分块三角网构建 */
+  /** 点云与 SJW 三角网无损导入导出、八叉树与三角网构建 */
   loadDatFile(slot: SlotId, filePath: string, coordOrder: 0 | 1): Promise<DatSummary>;
+  loadSjwFile(slot: SlotId, filePath: string, tileSize?: number): Promise<SjwImportSummary>;
+  exportSjwFile(slot: SlotId, filePath: string): Promise<SjwExportSummary>;
   buildOctree(slot: SlotId): Promise<OctreeSummary>;
   buildTin(
     slot: SlotId,
@@ -272,7 +263,7 @@ export interface IGeoKernelBridge {
     clearDirtyFlag: boolean
   ): Promise<DecodedTinMeshPacket>;
 
-  /** 高程内插查询与三维射线拾取 */
+  /** 高程内插查询、三维射线拾取与 AutoCAD 窗选/窗交三角形查询 */
   queryElevationAt(
     slot: SlotId,
     localX: number,
@@ -283,8 +274,15 @@ export interface IGeoKernelBridge {
     rayOrigin: [number, number, number],
     rayDir: [number, number, number]
   ): Promise<RayHitResult>;
+  selectTinTrianglesInFrustum(
+    slot: SlotId,
+    frustumPlanes: number[][],
+    crossingMode: boolean,
+    maxResults?: number
+  ): Promise<number[]>;
+  getTinTrianglesXyz(slot: SlotId, triangleIds: number[]): Promise<number[]>;
 
-  /** 交互式三角网拓扑编辑与多步增量 Undo/Redo */
+  /** 交互式三角网拓扑编辑、批量删除三角形、清空整幅三角网与 Undo/Redo */
   flipTinEdge(
     slot: SlotId,
     triangleId: number,
@@ -308,6 +306,8 @@ export interface IGeoKernelBridge {
     interpolateZFromTin: boolean
   ): Promise<void>;
   deleteVertex(slot: SlotId, vertexId: number): Promise<void>;
+  deleteTinTriangles(slot: SlotId, triangleIds: number[]): Promise<number>;
+  clearTinSurface(slot: SlotId): Promise<void>;
   clipByPolygon(
     slot: SlotId,
     polygon: Array<[number, number, number]>,
@@ -339,17 +339,12 @@ export interface IGeoKernelBridge {
 }
 
 // ==============================================================================
-// 实现 1：Tauri v2 原生桌面桥接器（Rust FFI + geotile:// 零拷贝二进制瓦片网关）
+// 实现 1：Tauri v2 原生桌面桥接器
 // ==============================================================================
 export class TauriNativeKernelBridge implements IGeoKernelBridge {
-  readonly backendName = 'Tauri v2 Native C++20 Multi-Period Kernel';
+  readonly backendName = 'Tauri v2 Native C++20 Multi-Period + SJW Kernel';
   private fetchSeq = 0;
 
-  /**
-   * 构造跨平台兼容且防缓存污染的 geotile 自定义协议 URL
-   * - Windows (WebView2): `http://geotile.localhost/...`
-   * - macOS / Linux (WKWebView / WebKitGTK): `geotile://localhost/...`
-   */
   private buildGeoTileUrl(path: string, queryParams?: Record<string, string | number>): string {
     const isWindows = /windows/i.test(navigator.userAgent);
     const origin = isWindows ? 'http://geotile.localhost' : 'geotile://localhost';
@@ -407,30 +402,30 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
   }
 
   async pickDatFilesDialog(title: string, allowMultiple = true): Promise<string[]> {
-    frontendLogger.debug('DIALOG', () => `打开原生文件选择框: "${title}", 多选=${allowMultiple}`);
     try {
       const { open } = await import('@tauri-apps/plugin-dialog');
       const selected = await open({
         title,
         multiple: allowMultiple,
         filters: [
-          { name: '测绘点云数据 (*.dat, *.txt, *.csv)', extensions: ['dat', 'txt', 'csv'] },
+          {
+            name: '测绘点云与三角网 (*.dat, *.sjw, *.txt, *.csv)',
+            extensions: ['dat', 'sjw', 'SJW', 'txt', 'csv'],
+          },
+          { name: '点云数据 (*.dat, *.txt, *.csv)', extensions: ['dat', 'txt', 'csv'] },
+          { name: '三角网文件 (*.sjw)', extensions: ['sjw', 'SJW'] },
           { name: '所有文件', extensions: ['*'] },
         ],
       });
       if (Array.isArray(selected)) {
-        const list = selected.filter((p): p is string => typeof p === 'string' && p.length > 0);
-        frontendLogger.info('DIALOG', () => `用户批量选中 ${list.length} 个点云文件`);
-        return list;
+        return selected.filter((p): p is string => typeof p === 'string' && p.length > 0);
       }
       if (typeof selected === 'string' && selected.length > 0) {
-        frontendLogger.info('DIALOG', () => `用户选中单个点云文件: ${selected}`);
         return [selected];
       }
-      frontendLogger.debug('DIALOG', '用户取消了文件选择');
       return [];
     } catch (err) {
-      frontendLogger.error('DIALOG', () => `文件选择对话框调用异常 (${title})`, err);
+      frontendLogger.error('DIALOG', () => `文件打开对话框调用异常 (${title})`, err);
       throw err;
     }
   }
@@ -438,6 +433,51 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
   async pickDatFileDialog(title: string): Promise<string | null> {
     const files = await this.pickDatFilesDialog(title, false);
     return files.length > 0 ? files[0] : null;
+  }
+
+  async pickSjwFilesDialog(title: string, allowMultiple = true): Promise<string[]> {
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog');
+      const selected = await open({
+        title,
+        multiple: allowMultiple,
+        filters: [
+          { name: '测绘三角网文件 (*.sjw)', extensions: ['sjw', 'SJW'] },
+          { name: '所有文件', extensions: ['*'] },
+        ],
+      });
+      if (Array.isArray(selected)) {
+        return selected.filter((p): p is string => typeof p === 'string' && p.length > 0);
+      }
+      if (typeof selected === 'string' && selected.length > 0) {
+        return [selected];
+      }
+      return [];
+    } catch (err) {
+      frontendLogger.error('DIALOG', () => `SJW 打开对话框调用异常 (${title})`, err);
+      throw err;
+    }
+  }
+
+  async pickSaveSjwFileDialog(
+    title: string,
+    defaultFileName = '导出三角网.sjw'
+  ): Promise<string | null> {
+    try {
+      const { save } = await import('@tauri-apps/plugin-dialog');
+      const selected = await save({
+        title,
+        defaultPath: defaultFileName,
+        filters: [{ name: '测绘三角网文件 (*.sjw)', extensions: ['sjw', 'SJW'] }],
+      });
+      if (typeof selected === 'string' && selected.trim().length > 0) {
+        return selected.trim();
+      }
+      return null;
+    } catch (err) {
+      frontendLogger.error('DIALOG', () => `SJW 导出保存对话框调用异常 (${title})`, err);
+      throw err;
+    }
   }
 
   async createPeriodSlot(): Promise<SlotId> {
@@ -457,11 +497,19 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
   }
 
   async loadDatFile(slot: SlotId, filePath: string, coordOrder: 0 | 1): Promise<DatSummary> {
-    return this.invokeCmd<DatSummary>('cmd_load_dat', {
-      slot,
-      filePath,
-      coordOrder,
-    });
+    return this.invokeCmd<DatSummary>('cmd_load_dat', { slot, filePath, coordOrder });
+  }
+
+  async loadSjwFile(
+    slot: SlotId,
+    filePath: string,
+    tileSize = 128.0
+  ): Promise<SjwImportSummary> {
+    return this.invokeCmd<SjwImportSummary>('cmd_load_sjw', { slot, filePath, tileSize });
+  }
+
+  async exportSjwFile(slot: SlotId, filePath: string): Promise<SjwExportSummary> {
+    return this.invokeCmd<SjwExportSummary>('cmd_export_sjw', { slot, filePath });
   }
 
   async buildOctree(slot: SlotId): Promise<OctreeSummary> {
@@ -498,26 +546,14 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
     nodeId: number
   ): Promise<DecodedPointCloudPacket> {
     const url = this.buildGeoTileUrl(`/octree/${slot}/${nodeId}`);
-    const logOn = frontendLogger.isEnabled();
-    const startMs = logOn ? performance.now() : 0;
     const response = await fetch(url, { cache: 'no-store' });
     if (!response.ok) {
       const errText = await response.text();
-      const msg = `拉取八叉树节点 #${nodeId} (槽位 ${slot}) 失败 (HTTP ${response.status}): ${errText}`;
-      frontendLogger.error('GEOTILE', msg);
-      throw new Error(msg);
-    }
-    const buffer = await response.arrayBuffer();
-    const pkt = decodePointCloudPacket(buffer);
-    if (logOn) {
-      const costMs = (performance.now() - startMs).toFixed(2);
-      frontendLogger.debug(
-        'GEOTILE',
-        () =>
-          `拉取八叉树节点 #${nodeId} (槽位 ${slot}) 成功: ${pkt.header.vertexCount} 点, ${buffer.byteLength} 字节, 耗时 ${costMs} ms`
+      throw new Error(
+        `拉取八叉树节点 #${nodeId} (槽位 ${slot}) 失败 (HTTP ${response.status}): ${errText}`
       );
     }
-    return pkt;
+    return decodePointCloudPacket(await response.arrayBuffer());
   }
 
   async getDirtyTinTiles(slot: SlotId): Promise<number[]> {
@@ -532,26 +568,14 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
     const url = this.buildGeoTileUrl(`/tin/${slot}/${tileIndex}`, {
       clear: clearDirtyFlag ? 1 : 0,
     });
-    const logOn = frontendLogger.isEnabled();
-    const startMs = logOn ? performance.now() : 0;
     const response = await fetch(url, { cache: 'no-store' });
     if (!response.ok) {
       const errText = await response.text();
-      const msg = `拉取三角网瓦片 #${tileIndex} (槽位 ${slot}) 失败 (HTTP ${response.status}): ${errText}`;
-      frontendLogger.error('GEOTILE', msg);
-      throw new Error(msg);
-    }
-    const buffer = await response.arrayBuffer();
-    const pkt = decodeTinMeshPacket(buffer);
-    if (logOn) {
-      const costMs = (performance.now() - startMs).toFixed(2);
-      frontendLogger.debug(
-        'GEOTILE',
-        () =>
-          `拉取三角网瓦片 #${tileIndex} (槽位 ${slot}, rev=${pkt.header.revision}) 成功: ${pkt.header.vertexCount} 顶点, ${Math.floor(pkt.header.indexCount / 3)} 三角形, ${buffer.byteLength} 字节, 耗时 ${costMs} ms`
+      throw new Error(
+        `拉取三角网瓦片 #${tileIndex} (槽位 ${slot}) 失败 (HTTP ${response.status}): ${errText}`
       );
     }
-    return pkt;
+    return decodeTinMeshPacket(await response.arrayBuffer());
   }
 
   async queryElevationAt(
@@ -571,16 +595,33 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
     rayOrigin: [number, number, number],
     rayDir: [number, number, number]
   ): Promise<RayHitResult> {
-    try {
-      return await this.invokeCmd<RayHitResult>(
-        'cmd_pick_tin_ray',
-        { slot, rayOrigin, rayDir },
-        true
-      );
-    } catch (err) {
-      frontendLogger.error('PICK', () => `射线拾取命令执行失败 (槽位 ${slot})`, err);
-      throw err;
-    }
+    return this.invokeCmd<RayHitResult>(
+      'cmd_pick_tin_ray',
+      { slot, rayOrigin, rayDir },
+      true
+    );
+  }
+
+  async selectTinTrianglesInFrustum(
+    slot: SlotId,
+    frustumPlanes: number[][],
+    crossingMode: boolean,
+    maxResults = 100000
+  ): Promise<number[]> {
+    return this.invokeCmd<number[]>('cmd_select_tin_triangles_frustum', {
+      slot,
+      frustumPlanes,
+      crossingMode,
+      maxResults,
+    });
+  }
+
+  async getTinTrianglesXyz(slot: SlotId, triangleIds: number[]): Promise<number[]> {
+    return this.invokeCmd<number[]>(
+      'cmd_get_tin_triangles_xyz',
+      { slot, triangleIds },
+      true
+    );
   }
 
   async flipTinEdge(
@@ -637,6 +678,14 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
 
   async deleteVertex(slot: SlotId, vertexId: number): Promise<void> {
     await this.invokeCmd<void>('cmd_tin_delete_vertex', { slot, vertexId });
+  }
+
+  async deleteTinTriangles(slot: SlotId, triangleIds: number[]): Promise<number> {
+    return this.invokeCmd<number>('cmd_tin_delete_triangles', { slot, triangleIds });
+  }
+
+  async clearTinSurface(slot: SlotId): Promise<void> {
+    await this.invokeCmd<void>('cmd_tin_clear', { slot });
   }
 
   async clipByPolygon(
@@ -710,7 +759,7 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
 }
 
 // ==============================================================================
-// 实现 2：Web HTTP/Binary 远程计算服务器桥接器（便于无缝迁移至云端 SaaS 模式）
+// 实现 2：Web HTTP/Binary 远程计算服务器桥接器
 // ==============================================================================
 export class HttpBinaryKernelBridge implements IGeoKernelBridge {
   readonly backendName = 'Web Remote C++20 Multi-Period Compute Server';
@@ -725,38 +774,24 @@ export class HttpBinaryKernelBridge implements IGeoKernelBridge {
     return importMeta.env?.DEV === true;
   }
 
-  async writeDebugLog(_level: LogLevel, _module: string, _message: string): Promise<void> {
-    // 浏览器模式下已输出至开发者控制台，此处无需额外远程请求
-  }
+  async writeDebugLog(_level: LogLevel, _module: string, _message: string): Promise<void> {}
 
   private async postJson<T>(endpoint: string, body: unknown): Promise<T> {
-    const logOn = frontendLogger.isEnabled();
-    const startMs = logOn ? performance.now() : 0;
     const resp = await fetch(`${this.baseUrl}${endpoint}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
     if (!resp.ok) {
-      const errText = await resp.text();
-      frontendLogger.error(
-        'HTTP',
-        () => `POST ${endpoint} 返回异常状态 ${resp.status}: ${errText}`
-      );
-      throw new Error(errText);
+      throw new Error(await resp.text());
     }
-    const data = (await resp.json()) as T;
-    if (logOn) {
-      const costMs = (performance.now() - startMs).toFixed(2);
-      frontendLogger.debug('HTTP', () => `POST ${endpoint} 完成 (耗时 ${costMs} ms)`);
-    }
-    return data;
+    return (await resp.json()) as T;
   }
 
   async pickDatFilesDialog(title: string, allowMultiple = true): Promise<string[]> {
     const hint = allowMultiple
-      ? `${title} — 请输入服务器侧 .dat 文件路径（多个路径用分号 ; 分隔）:`
-      : `${title} — 请输入服务器侧 .dat 文件路径:`;
+      ? `${title} — 请输入服务器侧文件路径（多个路径用分号 ; 分隔）:`
+      : `${title} — 请输入服务器侧文件路径:`;
     const raw = window.prompt(hint);
     if (!raw) return [];
     return raw
@@ -768,6 +803,18 @@ export class HttpBinaryKernelBridge implements IGeoKernelBridge {
   async pickDatFileDialog(title: string): Promise<string | null> {
     const list = await this.pickDatFilesDialog(title, false);
     return list.length > 0 ? list[0] : null;
+  }
+
+  async pickSjwFilesDialog(title: string, allowMultiple = true): Promise<string[]> {
+    return this.pickDatFilesDialog(title, allowMultiple);
+  }
+
+  async pickSaveSjwFileDialog(
+    title: string,
+    defaultFileName = '导出三角网.sjw'
+  ): Promise<string | null> {
+    const raw = window.prompt(`${title} — 请输入服务器侧导出 .sjw 路径:`, defaultFileName);
+    return raw && raw.trim().length > 0 ? raw.trim() : null;
   }
 
   async createPeriodSlot(): Promise<SlotId> {
@@ -788,6 +835,18 @@ export class HttpBinaryKernelBridge implements IGeoKernelBridge {
 
   async loadDatFile(slot: SlotId, filePath: string, coordOrder: 0 | 1): Promise<DatSummary> {
     return this.postJson<DatSummary>('/load_dat', { slot, filePath, coordOrder });
+  }
+
+  async loadSjwFile(
+    slot: SlotId,
+    filePath: string,
+    tileSize = 128.0
+  ): Promise<SjwImportSummary> {
+    return this.postJson<SjwImportSummary>('/load_sjw', { slot, filePath, tileSize });
+  }
+
+  async exportSjwFile(slot: SlotId, filePath: string): Promise<SjwExportSummary> {
+    return this.postJson<SjwExportSummary>('/export_sjw', { slot, filePath });
   }
 
   async buildOctree(slot: SlotId): Promise<OctreeSummary> {
@@ -822,11 +881,7 @@ export class HttpBinaryKernelBridge implements IGeoKernelBridge {
     const resp = await fetch(`${this.baseUrl}/octree/packet/${slot}/${nodeId}`, {
       cache: 'no-store',
     });
-    if (!resp.ok) {
-      const errText = await resp.text();
-      frontendLogger.error('HTTP', () => `拉取八叉树节点 #${nodeId} 失败: ${errText}`);
-      throw new Error(errText);
-    }
+    if (!resp.ok) throw new Error(await resp.text());
     return decodePointCloudPacket(await resp.arrayBuffer());
   }
 
@@ -843,11 +898,7 @@ export class HttpBinaryKernelBridge implements IGeoKernelBridge {
       `${this.baseUrl}/tin/packet/${slot}/${tileIndex}?clear=${clearDirtyFlag ? 1 : 0}`,
       { cache: 'no-store' }
     );
-    if (!resp.ok) {
-      const errText = await resp.text();
-      frontendLogger.error('HTTP', () => `拉取三角网瓦片 #${tileIndex} 失败: ${errText}`);
-      throw new Error(errText);
-    }
+    if (!resp.ok) throw new Error(await resp.text());
     return decodeTinMeshPacket(await resp.arrayBuffer());
   }
 
@@ -869,6 +920,24 @@ export class HttpBinaryKernelBridge implements IGeoKernelBridge {
     rayDir: [number, number, number]
   ): Promise<RayHitResult> {
     return this.postJson<RayHitResult>('/tin/pick', { slot, rayOrigin, rayDir });
+  }
+
+  async selectTinTrianglesInFrustum(
+    slot: SlotId,
+    frustumPlanes: number[][],
+    crossingMode: boolean,
+    maxResults = 100000
+  ): Promise<number[]> {
+    return this.postJson<number[]>('/tin/select_frustum', {
+      slot,
+      frustumPlanes,
+      crossingMode,
+      maxResults,
+    });
+  }
+
+  async getTinTrianglesXyz(slot: SlotId, triangleIds: number[]): Promise<number[]> {
+    return this.postJson<number[]>('/tin/triangles_xyz', { slot, triangleIds });
   }
 
   async flipTinEdge(
@@ -917,6 +986,14 @@ export class HttpBinaryKernelBridge implements IGeoKernelBridge {
 
   async deleteVertex(slot: SlotId, vertexId: number): Promise<void> {
     await this.postJson<void>('/tin/delete_vertex', { slot, vertexId });
+  }
+
+  async deleteTinTriangles(slot: SlotId, triangleIds: number[]): Promise<number> {
+    return this.postJson<number>('/tin/delete_triangles', { slot, triangleIds });
+  }
+
+  async clearTinSurface(slot: SlotId): Promise<void> {
+    await this.postJson<void>('/tin/clear', { slot });
   }
 
   async clipByPolygon(
@@ -982,9 +1059,6 @@ export class HttpBinaryKernelBridge implements IGeoKernelBridge {
   }
 }
 
-/**
- * 自动探测运行环境并实例化最优内核通信桥接器
- */
 export function createAutoKernelBridge(): IGeoKernelBridge {
   const win = window as unknown as Record<string, unknown>;
   if (

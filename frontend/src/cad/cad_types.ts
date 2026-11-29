@@ -1,79 +1,71 @@
 /**
  * @file cad_types.ts
- * @brief 企业级 AutoCAD 兼容 PLINE / 3DPOLY 矢量数据模型、精确几何算法与坐标语法解析器
+ * @brief 企业级 AutoCAD 兼容 POINT / PLINE / 3DPOLY 矢量模型、选择集契约与精确几何算法
  *
- * 核心工程与数学规范：
- *   1. AutoCAD DXF 标准凸度（Bulge）圆弧表达：
- *      - 对二维多段线（PLINE）的任意相邻顶点 $P_i \to P_{i+1}$，凸度定义为
- *        $\text{bulge} = \tan(\theta / 4)$，其中 $\theta \in (-2\pi, 2\pi)$ 为有向圆心角
- *        （正值表示逆时针 CCW 圆弧，负值表示顺时针 CW 圆弧，0 表示直线段）。
- *      - 本模块提供严格的解析几何算法实现：
- *          * `computeBulgeFromTangentAndEnd`：按 AutoCAD 圆弧模式规则，由起点切向量与端点精确反求凸度；
- *          * `computeArcExitTangent`：精确推导圆弧终点切向量，用于连续绘制多段光滑相切圆弧；
- *          * `tessellateBulgeArc`：按弦长/角度自适应步长将任意凸度圆弧离散为高精度点列，
- *            直接支撑三维渲染、PLINE 转 3DPOLY、土方 ROI 裁剪与多级放坡轮廓计算。
- *   2. AutoCAD 全兼容坐标输入解析器 (`parseAutoCadCoordInput`)：
- *      - 绝对大地坐标：`E,N` 或 `E,N,H`（自动结合工程主 RTC 原点转换为内部毫米级局部坐标）；
- *      - 相对直角坐标：`@dE,dN` 或 `@dE,dN,dH`；
- *      - 相对极坐标：`@距离<角度`（角度采用标准数学/AutoCAD 逆时针东向为 0° 规范）；
- *      - 直接距离输入（Direct Distance Entry）：输入单个正数（如 `25.5`），自动沿当前光标射线方向
- *        （含正交 F8 锁定方向）精确延伸指定距离，完全复刻 AutoCAD 制图手感。
- *   3. 工程高程采集与地形加密：
- *      - 支持统一高程 (`uniform`)、三角网采集贴合 (`tin`)、逐节点手动/三角网混合输入 (`manual_step`)；
- *      - 提供 `densifyPointsForTerrain`，在按三角网采集高程时自动对超长边按步长加密节点，
- *        确保生成的 `3DPOLY` 三维多段线紧密贴合起伏地形，不悬空、不穿地。
+ * 本次扩展能力：
+ *   1. 【高程点实体 (`POINT`) 完整建模】：
+ *      - 与 `PLINE` / `3DPOLY` 统一采用 `CadPolylineEntity` 数据模型管理（`POINT` 实体拥有 1 个三维顶点
+ *        及 `elevationLabel` 高程标识），可统一参与 AutoCAD 对象捕捉、SELECT 选择与 ERASE 删除；
+ *   2. 【AutoCAD 标准选择集数据模型 (`CadSelectionSet`)】：
+ *      - 同时容纳四类工程对象：高程点 (`POINT`)、二维多段线 (`PLINE`)、三维多段线 (`3DPOLY`)、
+ *        任意期数三角网的单个/批量三角形 (`tinTrianglesBySlot`) 以及整幅三角网 (`wholeTinSlots`)；
+ *   3. 【屏幕空间精确单点命中测试 + Liang-Barsky 窗选 (Window) / 窗交 (Crossing) 判定】：
+ *      - 严格复刻 AutoCAD 选框规则：
+ *          * 蓝框 Window (`window`)：实体的全部顶点均落入屏幕选框内才选中；
+ *          * 绿框 Crossing (`crossing`)：实体任意顶点落入框内、或任意边段与屏幕选框存在交点即选中；
+ *      - 线段与矩形的精确相交判定采用 O(1) Liang-Barsky 参数裁剪算法，无死角、零浮点退化。
  */
 
 import { SlotId } from '../types/geo_protocol';
 
 /**
- * CAD 多段线实体类型
- * - `PLINE`：二维多段线（整条线共享统一平面高程 `constantLocalZ`，支持直线段与凸度圆弧段）
- * - `3DPOLY`：三维多段线（每个顶点独立拥有三维高程 `z`，由三维空间折线段构成）
+ * CAD 矢量实体类型：
+ * - `POINT`  ：三维测绘高程点（单点独立三维坐标，支持自动/手动/三角网采高程）
+ * - `PLINE`  ：二维多段线（整条线共享统一平面高程，支持直线与 AutoCAD 凸度圆弧）
+ * - `3DPOLY` ：三维多段线（每个节点拥有独立三维高程的空间折线）
  */
-export type CadEntityKind = 'PLINE' | '3DPOLY';
+export type CadEntityKind = 'POINT' | 'PLINE' | '3DPOLY';
 
 /**
- * 高程采集方式枚举（同时适用于 3DPOLY 绘制与 PLINE 转 3DPOLY）
- * - `tin`：自动从指定期数三角网数据采样当前节点高程
- * - `uniform`：为所有节点赋予指定的统一大地高程 H
- * - `manual_step`：逐节点手动输入高程（每个节点均支持手输数值或一键从三角网采集当前节点高程）
+ * 高程采集方式枚举
  */
 export type CadElevationMode = 'tin' | 'uniform' | 'manual_step';
 
 /**
- * 矢量线在土方工程业务中的角色标签
+ * 矢量实体在工程业务中的用途角色
  */
 export type CadEntityRole = 'general' | 'roi' | 'breakline' | 'clip' | 'grading';
 
 /**
  * AutoCAD 对象捕捉类型 (OSNAP)
  */
-export type CadOsnapType = 'endpoint' | 'midpoint' | 'vertex';
+export type CadOsnapType = 'endpoint' | 'midpoint' | 'vertex' | 'node';
 
 /**
- * CAD 多段线控制顶点（内部统一存储相对主 RTC 原点的局部双精度坐标）
+ * AutoCAD 拉框选择模式：
+ * - `window`   ：窗选（从左向右，蓝色实线框，完全包含对象）
+ * - `crossing` ：窗交（从右向左，绿色虚线框，包含或相交即选中）
+ */
+export type CadSelectionBoxMode = 'window' | 'crossing';
+
+/**
+ * CAD 控制顶点（局部双精度坐标 + 可选 AutoCAD 凸度值）
  */
 export interface CadVertex {
   x: number;
   y: number;
   z: number;
-  /**
-   * 仅 PLINE 有效：从当前顶点指向下一顶点的 AutoCAD 凸度值 tan(圆心角 / 4)。
-   * 0 或 undefined 表示直线段；>0 表示逆时针圆弧；<0 表示顺时针圆弧。
-   */
   bulge?: number;
 }
 
 /**
- * 持久化存储的 CAD 多段线实体模型
+ * 持久化 CAD 矢量实体（统一表示高程点 POINT、二维多段线 PLINE 与三维多段线 3DPOLY）
  */
 export interface CadPolylineEntity {
   id: string;
   name: string;
   kind: CadEntityKind;
   closed: boolean;
-  /** PLINE 专用：二维多段线的统一局部高程 Z（3DPOLY 可忽略此字段） */
   constantLocalZ: number;
   vertices: CadVertex[];
   colorHex: string;
@@ -83,7 +75,49 @@ export interface CadPolylineEntity {
 }
 
 /**
- * 对象捕捉 (OSNAP) 命中结果
+ * AutoCAD 跨对象类型统一选择集（同时支持高程点、PLINE、3DPOLY、三角网单个三角形及整幅三角网）
+ */
+export interface CadSelectionSet {
+  /** 已选中的 CAD 矢量实体 ID（含 POINT / PLINE / 3DPOLY） */
+  entityIds: Set<string>;
+  /** 按期数槽位分组的已选中三角形全局编号集合 */
+  tinTrianglesBySlot: Map<SlotId, Set<number>>;
+  /** 已选中的整幅三角网期数槽位集合（用于一键 ERASE 删除整幅三角网） */
+  wholeTinSlots: Set<SlotId>;
+}
+
+/**
+ * 选择集统计摘要（用于命令行反馈与界面胶囊显示）
+ */
+export interface CadSelectionSummary {
+  pointCount: number;
+  plineCount: number;
+  poly3dCount: number;
+  triangleCount: number;
+  wholeTinCount: number;
+  totalCount: number;
+}
+
+/**
+ * 屏幕空间选框矩形（相对三维画布左上角的 CSS 像素坐标）
+ */
+export interface CadScreenRect {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  mode: CadSelectionBoxMode;
+}
+
+/**
+ * 三维局部点到画布 CSS 像素坐标的投影回调（用于精确屏幕单点命中与窗选/窗交测试）
+ */
+export type CadScreenProjector = (
+  localPos: [number, number, number]
+) => { x: number; y: number; visible: boolean };
+
+/**
+ * 对象捕捉命中结果
  */
 export interface CadSnapResult {
   snapped: boolean;
@@ -94,14 +128,11 @@ export interface CadSnapResult {
 }
 
 /**
- * AutoCAD 命令行快捷关键字选项（既支持键盘敲字母，也支持鼠标点击快捷胶囊）
+ * 命令行快捷关键字选项
  */
 export interface CadCommandKeyword {
-  /** 快捷键字母（如 'A', 'L', 'C', 'U', 'E', 'ENTER', 'ESC'） */
   key: string;
-  /** 中文+快捷键显示标签（如 '圆弧(A)'） */
   label: string;
-  /** 鼠标悬停提示说明 */
   hint: string;
 }
 
@@ -111,41 +142,27 @@ export interface CadCommandKeyword {
 export interface CadRubberBandPreview {
   active: boolean;
   kind: CadEntityKind;
-  /** 已确认的多段线折点序列（圆弧已离散为平滑点列） */
   committedPoints: Array<[number, number, number]>;
-  /** 从最后一个顶点到当前光标的动态橡皮筋线段或圆弧点列 */
   previewSegmentPoints: Array<[number, number, number]>;
-  /** 若当前已满足闭合条件，显示指向起点的微弱闭合参考虚线 */
   closeHintSegment: Array<[number, number, number]>;
-  /** 控制顶点标记位置列表 */
   vertexMarkers: Array<[number, number, number]>;
-  /** 实时浮动提示文本（显示距离、方位角、高差、捕捉状态） */
   cursorHudText: string;
 }
 
 /**
- * 逐节点高程交互采集请求上下文（驱动前端浮动采集条，支持手动输入或一键采三角网高程）
+ * 逐节点高程交互采集请求上下文
  */
 export interface CadStepElevationRequest {
-  /** 来源场景：绘制 3DPOLY 时逐点采高程，或 PLINE 转 3DPOLY 时逐节点采高程 */
-  source: 'draw_3dpoly' | 'convert_pline';
-  /** 当前正在处理的节点编号（从 0 开始） */
+  source: 'draw_3dpoly' | 'draw_point' | 'convert_pline';
   vertexIndex: number;
-  /** 总节点数（转换模式下为确定值；实时绘制 3DPOLY 时为 null） */
   totalVertices: number | null;
-  /** 当前节点局部 X/Y 坐标 */
   localX: number;
   localY: number;
-  /** 当前节点对应的大地坐标 E / N（用于清晰展示给测量人员） */
   geodeticE: number;
   geodeticN: number;
-  /** 自动从当前选定三角网采样到的参考大地高程（若点在三角网外则为 null） */
   sampledTinGlobalZ: number | null;
-  /** 当前执行采样的三角网期数槽位 */
   sampledSlot: SlotId | null;
-  /** 推荐默认大地高程（优先取三角网高程，其次取上一节点或统一默认高程） */
   suggestedGlobalZ: number;
-  /** 目标实体名称或命令标题 */
   title: string;
 }
 
@@ -153,22 +170,16 @@ export interface CadStepElevationRequest {
  * PLINE 转换为 3DPOLY 的完整参数配置
  */
 export interface CadConvertTo3DOptions {
-  /** 高程采集方式：统一高程 / 三角网自动采集 / 逐节点手动与三角网混合采集 */
   elevationMode: CadElevationMode;
-  /** 统一高程模式下的大地高程 H（米） */
   uniformGlobalZ: number;
-  /** 从三角网采集高程时使用的期数槽位 */
   tinSlot: SlotId | null;
-  /** 圆弧段离散步长（米，默认 1.0m，越小圆弧越光滑） */
   arcTessellateStepM: number;
-  /** 按三角网采集时是否对直线长边进行地形贴合加密（米，0 表示仅保留原节点不加密） */
   terrainDensifyStepM: number;
-  /** 转换后是否保留原 PLINE 二维多段线（false 则直接替换为 3DPOLY） */
   keepOriginal: boolean;
 }
 
 /**
- * CAD 实体实时几何统计指标
+ * CAD 实体几何统计指标
  */
 export interface CadEntityMetrics {
   vertexCount: number;
@@ -180,9 +191,6 @@ export interface CadEntityMetrics {
   maxLocalZ: number;
 }
 
-/**
- * AutoCAD 坐标输入字符串解析结果
- */
 export type ParsedCadCoordResult =
   | {
       kind: 'point';
@@ -200,33 +208,83 @@ export type ParsedCadCoordResult =
       reason: string;
     };
 
-/**
- * CAD 矢量线高对比度工程配色色板（适配暗色三维地形视口）
- */
 export const CAD_ENTITY_COLOR_PALETTE: readonly string[] = [
-  '#38bdf8', // 工程天蓝
-  '#facc15', // 醒目亮黄
-  '#fb7185', // 珊瑚红
-  '#34d399', // 翡翠绿
-  '#c084fc', // 亮紫
-  '#fb923c', // 工程橙
-  '#22d3ee', // 亮青
-  '#f472b6', // 玫红
+  '#38bdf8',
+  '#facc15',
+  '#fb7185',
+  '#34d399',
+  '#c084fc',
+  '#fb923c',
+  '#22d3ee',
+  '#f472b6',
 ] as const;
 
 // ==============================================================================
-// 一、AutoCAD 凸度 (Bulge) 圆弧精确解析几何工具集
+// 一、选择集操作与统计工具函数
 // ==============================================================================
 
-/**
- * 将 AutoCAD 凸度圆弧段 (p1 -> p2, bulge) 按最大弧长步长精确离散为三维点列（含 p1 与 p2）
- *
- * 数学推导：
- *   - 弦向量 $\vec{D} = P_2 - P_1 = (dx, dy)$，弦长 $c = \|\vec{D}\|$，中点 $M = (P_1 + P_2)/2$；
- *   - 圆心角 $\theta = 4 \arctan(b)$，由三角恒等式 $\cot(\theta/2) = \frac{1 - b^2}{2b}$；
- *   - 圆心坐标 $C = (M_x - \frac{dy}{2}\cot(\theta/2),\; M_y + \frac{dx}{2}\cot(\theta/2))$；
- *   - 半径 $R = \|P_1 - C\|$，沿起点角向终点角均匀插值 $\theta$ 即可获得严格无漂移圆弧点列。
- */
+export function createEmptySelectionSet(): CadSelectionSet {
+  return {
+    entityIds: new Set<string>(),
+    tinTrianglesBySlot: new Map<SlotId, Set<number>>(),
+    wholeTinSlots: new Set<SlotId>(),
+  };
+}
+
+export function cloneSelectionSet(src: CadSelectionSet): CadSelectionSet {
+  const tinMap = new Map<SlotId, Set<number>>();
+  for (const [slot, triSet] of src.tinTrianglesBySlot.entries()) {
+    if (triSet.size > 0) {
+      tinMap.set(slot, new Set<number>(triSet));
+    }
+  }
+  return {
+    entityIds: new Set<string>(src.entityIds),
+    tinTrianglesBySlot: tinMap,
+    wholeTinSlots: new Set<SlotId>(src.wholeTinSlots),
+  };
+}
+
+export function summarizeSelectionSet(
+  sel: CadSelectionSet,
+  entities: readonly CadPolylineEntity[]
+): CadSelectionSummary {
+  const byId = new Map<string, CadPolylineEntity>();
+  for (const e of entities) {
+    byId.set(e.id, e);
+  }
+
+  let pointCount = 0;
+  let plineCount = 0;
+  let poly3dCount = 0;
+  for (const id of sel.entityIds) {
+    const ent = byId.get(id);
+    if (!ent) continue;
+    if (ent.kind === 'POINT') ++pointCount;
+    else if (ent.kind === 'PLINE') ++plineCount;
+    else ++poly3dCount;
+  }
+
+  let triangleCount = 0;
+  for (const triSet of sel.tinTrianglesBySlot.values()) {
+    triangleCount += triSet.size;
+  }
+  const wholeTinCount = sel.wholeTinSlots.size;
+
+  return {
+    pointCount,
+    plineCount,
+    poly3dCount,
+    triangleCount,
+    wholeTinCount,
+    totalCount: pointCount + plineCount + poly3dCount + triangleCount + wholeTinCount,
+  };
+}
+
+// ==============================================================================
+// 二、AutoCAD 凸度 (Bulge) 圆弧精确解析几何工具集
+// ==============================================================================
+
 export function tessellateBulgeArc(
   p1: CadVertex,
   p2: CadVertex,
@@ -265,7 +323,7 @@ export function tessellateBulgeArc(
   const arcLen = Math.abs(includedAngle) * radius;
   const stepM = Math.max(0.1, maxArcStepM);
   const segByLen = Math.ceil(arcLen / stepM);
-  const segByAngle = Math.ceil(Math.abs(includedAngle) / (Math.PI / 24)); // 至少每 7.5° 一个插值点
+  const segByAngle = Math.ceil(Math.abs(includedAngle) / (Math.PI / 24));
   const segments = Math.max(4, Math.min(256, Math.max(segByLen, segByAngle)));
 
   const result: Array<[number, number, number]> = [];
@@ -273,18 +331,16 @@ export function tessellateBulgeArc(
   for (let i = 1; i < segments; ++i) {
     const t = i / segments;
     const ang = startAngle + includedAngle * t;
-    const x = cx + radius * Math.cos(ang);
-    const y = cy + radius * Math.sin(ang);
-    const z = p1.z + (p2.z - p1.z) * t;
-    result.push([x, y, z]);
+    result.push([
+      cx + radius * Math.cos(ang),
+      cy + radius * Math.sin(ang),
+      p1.z + (p2.z - p1.z) * t,
+    ]);
   }
   result.push([p2.x, p2.y, p2.z]);
   return result;
 }
 
-/**
- * 根据 AutoCAD 圆弧模式规则：由起点切方向 `tangentDir` 与圆弧终点 `end` 精确反求凸度 `bulge`
- */
 export function computeBulgeFromTangentAndEnd(
   start: [number, number],
   tangentDir: [number, number],
@@ -293,30 +349,21 @@ export function computeBulgeFromTangentAndEnd(
   const dx = end[0] - start[0];
   const dy = end[1] - start[1];
   const chordLen = Math.hypot(dx, dy);
-  if (chordLen < 1e-7) {
-    return 0.0;
-  }
+  if (chordLen < 1e-7) return 0.0;
 
   const tLen = Math.hypot(tangentDir[0], tangentDir[1]);
   const tx = tLen > 1e-9 ? tangentDir[0] / tLen : 1.0;
   const ty = tLen > 1e-9 ? tangentDir[1] / tLen : 0.0;
 
-  // 起点切向量 T 到弦向量 D 的有向夹角 alpha ∈ [-pi, pi]
   const cross = tx * dy - ty * dx;
   const dot = tx * dx + ty * dy;
   let alpha = Math.atan2(cross, dot);
-
-  // 防止光标正对切线反方向 (|alpha| ≈ pi) 导致 tan(alpha/2) 趋于无穷大
   const maxAlpha = Math.PI * 0.96;
   if (alpha > maxAlpha) alpha = maxAlpha;
   if (alpha < -maxAlpha) alpha = -maxAlpha;
-
   return Math.tan(alpha * 0.5);
 }
 
-/**
- * 计算线段或凸度圆弧在终点 `p2` 处的单位切向量（供下一段相切圆弧或长度命令延续使用）
- */
 export function computeArcExitTangent(
   p1: { x: number; y: number },
   p2: { x: number; y: number },
@@ -325,31 +372,24 @@ export function computeArcExitTangent(
   const dx = p2.x - p1.x;
   const dy = p2.y - p1.y;
   const chordLen = Math.hypot(dx, dy);
-  if (chordLen < 1e-9) {
-    return [1.0, 0.0];
-  }
+  if (chordLen < 1e-9) return [1.0, 0.0];
   const chordAngle = Math.atan2(dy, dx);
   const halfTheta = 2.0 * Math.atan(bulge);
   const exitAngle = chordAngle + halfTheta;
   return [Math.cos(exitAngle), Math.sin(exitAngle)];
 }
 
-/**
- * 将任意 CAD 多段线实体（PLINE 或 3DPOLY，含圆弧段与闭合边）离散为连续三维局部点列
- *
- * @param entity 目标 CAD 实体
- * @param arcStepM 圆弧最大离散步长（米，默认 1.0m）
- * @param includeClosingRepeat 若为 true 且实体闭合，则在数组末尾追加首点以供 THREE.Line 闭环绘制；
- *                             若为 false（如传给多边形裁剪/土方 ROI/放坡轮廓），不重复尾点。
- */
 export function tessellateEntityToPoints(
   entity: CadPolylineEntity,
   arcStepM = 1.0,
   includeClosingRepeat = false
 ): Array<[number, number, number]> {
   const verts = entity.vertices;
-  if (verts.length === 0) {
-    return [];
+  if (verts.length === 0) return [];
+
+  if (entity.kind === 'POINT') {
+    const v0 = verts[0];
+    return [[v0.x, v0.y, v0.z]];
   }
 
   const getVert = (idx: number): CadVertex => {
@@ -400,9 +440,6 @@ export function tessellateEntityToPoints(
   return out;
 }
 
-/**
- * 地形贴合加密算法：对长度超过 `maxStepM` 的直线段均匀插入中间节点（供 PLINE 转 3DPOLY 采三角网使用）
- */
 export function densifyPointsForTerrain(
   points: Array<[number, number, number]>,
   closed: boolean,
@@ -421,9 +458,7 @@ export function densifyPointsForTerrain(
     const dist2d = Math.hypot(b[0] - a[0], b[1] - a[1]);
     const steps = Math.max(1, Math.min(500, Math.ceil(dist2d / maxStepM)));
 
-    if (i === 0) {
-      out.push([a[0], a[1], a[2]]);
-    }
+    if (i === 0) out.push([a[0], a[1], a[2]]);
     for (let s = 1; s < steps; ++s) {
       const t = s / steps;
       out.push([
@@ -440,9 +475,6 @@ export function densifyPointsForTerrain(
   return out;
 }
 
-/**
- * 计算 CAD 多段线实体的完整平面/空间长度、闭合投影面积与高程极值
- */
 export function computeEntityMetrics(
   entity: CadPolylineEntity,
   arcStepM = 1.0
@@ -479,8 +511,7 @@ export function computeEntityMetrics(
   }
 
   let area2D = 0;
-  if (entity.closed && pts.length >= 4) {
-    // 鞋带公式 (Shoelace Formula) 精确计算闭合投影多边形面积
+  if (entity.kind !== 'POINT' && entity.closed && pts.length >= 4) {
     let sum = 0;
     const n = pts.length - 1;
     for (let i = 0; i < n; ++i) {
@@ -489,9 +520,12 @@ export function computeEntityMetrics(
     area2D = Math.abs(sum) * 0.5;
   }
 
-  const segmentCount = entity.closed
-    ? entity.vertices.length
-    : Math.max(0, entity.vertices.length - 1);
+  const segmentCount =
+    entity.kind === 'POINT'
+      ? 0
+      : entity.closed
+        ? entity.vertices.length
+        : Math.max(0, entity.vertices.length - 1);
 
   return {
     vertexCount: entity.vertices.length,
@@ -505,12 +539,188 @@ export function computeEntityMetrics(
 }
 
 // ==============================================================================
-// 二、AutoCAD 正交锁定 (F8)、对象捕捉 (F3) 与坐标语法解析器
+// 三、屏幕空间精确点选命中测试 & Liang-Barsky 窗选/窗交算法
 // ==============================================================================
 
+function pointToSegmentDistSq2D(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-9) {
+    return (px - ax) * (px - ax) + (py - ay) * (py - ay);
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  const projX = ax + t * dx;
+  const projY = ay + t * dy;
+  return (px - projX) * (px - projX) + (py - projY) * (py - projY);
+}
+
 /**
- * AutoCAD 正交模式 (F8)：将目标点约束至相对基准点的正东/正西/正北/正南轴向
+ * Liang-Barsky 算法精确判定二维线段 AB 与轴对齐矩形 [minX, maxX] x [minY, maxY] 是否相交或包含
  */
+function segmentIntersectsRect2D(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number
+): boolean {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  let t0 = 0.0;
+  let t1 = 1.0;
+
+  const clipTest = (p: number, q: number): boolean => {
+    if (Math.abs(p) < 1e-12) {
+      return q >= 0;
+    }
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+    return true;
+  };
+
+  return (
+    clipTest(-dx, x0 - minX) &&
+    clipTest(dx, maxX - x0) &&
+    clipTest(-dy, y0 - minY) &&
+    clipTest(dy, maxY - y0) &&
+    t0 <= t1
+  );
+}
+
+/**
+ * 在屏幕像素空间中测试点击位置 (screenX, screenY) 是否命中某个可见 CAD 实体（高程点优先于多段线）
+ */
+export function hitTestCadEntitiesOnScreen(
+  screenX: number,
+  screenY: number,
+  entities: readonly CadPolylineEntity[],
+  project: CadScreenProjector,
+  hitTolerancePx = 10.0
+): CadPolylineEntity | null {
+  const tolSq = hitTolerancePx * hitTolerancePx;
+  let bestEntity: CadPolylineEntity | null = null;
+  let bestScoreSq = tolSq;
+
+  for (const ent of entities) {
+    if (!ent.visible || ent.vertices.length === 0) continue;
+
+    if (ent.kind === 'POINT') {
+      const v = ent.vertices[0];
+      const sp = project([v.x, v.y, v.z]);
+      if (!sp.visible) continue;
+      const d2 = (screenX - sp.x) * (screenX - sp.x) + (screenY - sp.y) * (screenY - sp.y);
+      // 高程点赋予微小优先权重，便于精准拾取压在多段线上的高程点
+      const score = d2 * 0.75;
+      if (d2 <= tolSq && score < bestScoreSq) {
+        bestScoreSq = score;
+        bestEntity = ent;
+      }
+      continue;
+    }
+
+    const pts = tessellateEntityToPoints(ent, 1.0, ent.closed);
+    if (pts.length < 2) continue;
+
+    let minEntityDistSq = Number.POSITIVE_INFINITY;
+    let prev = project(pts[0]);
+    for (let i = 1; i < pts.length; ++i) {
+      const curr = project(pts[i]);
+      if (prev.visible && curr.visible) {
+        const d2 = pointToSegmentDistSq2D(screenX, screenY, prev.x, prev.y, curr.x, curr.y);
+        if (d2 < minEntityDistSq) {
+          minEntityDistSq = d2;
+        }
+      }
+      prev = curr;
+    }
+
+    if (minEntityDistSq <= tolSq && minEntityDistSq < bestScoreSq) {
+      bestScoreSq = minEntityDistSq;
+      bestEntity = ent;
+    }
+  }
+
+  return bestEntity;
+}
+
+/**
+ * AutoCAD 屏幕选框判定：测试单个 CAD 实体是否符合蓝框 Window（全包含）或绿框 Crossing（相交即中）
+ */
+export function testCadEntityInScreenRect(
+  entity: CadPolylineEntity,
+  rect: CadScreenRect,
+  project: CadScreenProjector
+): boolean {
+  if (!entity.visible || entity.vertices.length === 0) return false;
+
+  const minX = Math.min(rect.x1, rect.x2);
+  const maxX = Math.max(rect.x1, rect.x2);
+  const minY = Math.min(rect.y1, rect.y2);
+  const maxY = Math.max(rect.y1, rect.y2);
+
+  const isInsideRect = (x: number, y: number): boolean =>
+    x >= minX && x <= maxX && y >= minY && y <= maxY;
+
+  if (entity.kind === 'POINT') {
+    const v = entity.vertices[0];
+    const sp = project([v.x, v.y, v.z]);
+    return sp.visible && isInsideRect(sp.x, sp.y);
+  }
+
+  const pts = tessellateEntityToPoints(entity, 1.0, entity.closed);
+  if (pts.length === 0) return false;
+
+  const projected = pts.map((p) => project(p));
+
+  if (rect.mode === 'window') {
+    // 蓝框 Window：全部离散顶点均可见且落入选框内才选中
+    for (const sp of projected) {
+      if (!sp.visible || !isInsideRect(sp.x, sp.y)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // 绿框 Crossing：任意顶点落入框内或任意边段穿过选框即命中
+  for (const sp of projected) {
+    if (sp.visible && isInsideRect(sp.x, sp.y)) {
+      return true;
+    }
+  }
+  for (let i = 1; i < projected.length; ++i) {
+    const a = projected[i - 1];
+    const b = projected[i];
+    if (a.visible && b.visible) {
+      if (segmentIntersectsRect2D(a.x, a.y, b.x, b.y, minX, minY, maxX, maxY)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// ==============================================================================
+// 四、正交锁定 (F8)、对象捕捉 (F3) 与 AutoCAD 坐标语法解析器
+// ==============================================================================
+
 export function applyOrthoConstraint2D(
   basePt: [number, number, number],
   targetPt: [number, number, number]
@@ -523,9 +733,6 @@ export function applyOrthoConstraint2D(
   return [basePt[0], targetPt[1], targetPt[2]];
 }
 
-/**
- * AutoCAD 对象捕捉 (OSNAP, F3)：在可见矢量实体中搜索最近的端点、顶点与线段中点
- */
 export function findOsnapTarget(
   cursorLocal: [number, number, number],
   entities: readonly CadPolylineEntity[],
@@ -547,7 +754,6 @@ export function findOsnapTarget(
     const dx = x - cursorLocal[0];
     const dy = y - cursorLocal[1];
     const d2 = dx * dx + dy * dy;
-    // 端点优先于中点（微小权重倾斜，与 AutoCAD 捕捉优先级保持一致）
     const weighted = type === 'midpoint' ? d2 * 1.15 : d2;
     if (weighted < bestDistSq) {
       bestDistSq = weighted;
@@ -561,7 +767,6 @@ export function findOsnapTarget(
     }
   };
 
-  // 1. 支持捕捉正在绘制中的当前多段线起点/历史节点（方便精准闭合回起点）
   if (extraDraftVertices && extraDraftVertices.length > 0) {
     for (let i = 0; i < extraDraftVertices.length; ++i) {
       const v = extraDraftVertices[i];
@@ -576,10 +781,16 @@ export function findOsnapTarget(
     }
   }
 
-  // 2. 搜索全部可见的持久化 CAD 矢量实体
   for (const ent of entities) {
     if (!ent.visible || ent.vertices.length === 0) continue;
     const verts = ent.vertices;
+
+    if (ent.kind === 'POINT') {
+      const v = verts[0];
+      tryCandidate(v.x, v.y, v.z, 'node', `高程点 (${ent.name})`, ent.id);
+      continue;
+    }
+
     const getZ = (v: CadVertex): number => (ent.kind === 'PLINE' ? ent.constantLocalZ : v.z);
 
     for (let i = 0; i < verts.length; ++i) {
@@ -594,7 +805,6 @@ export function findOsnapTarget(
         ent.id
       );
 
-      // 计算直线段中点捕捉
       const nextIdx = i + 1;
       if (nextIdx < verts.length || (ent.closed && verts.length >= 2)) {
         const v2 = verts[nextIdx % verts.length];
@@ -615,13 +825,6 @@ export function findOsnapTarget(
   return bestSnap;
 }
 
-/**
- * 解析 AutoCAD 标准坐标与距离输入语法：
- *   - `@dE,dN` / `@dE,dN,dH` ：相对直角坐标
- *   - `@距离<角度`           ：相对极坐标（角度单位：度，正东 0°，逆时针为正）
- *   - `E,N` / `E,N,H`       ：绝对大地坐标（自动减去主 RTC 原点归算至局部坐标）
- *   - `25.5`                ：单一正实数，解释为直接距离输入 (Direct Distance Entry)
- */
 export function parseAutoCadCoordInput(
   rawText: string,
   lastLocalPt: [number, number, number] | null,
@@ -633,7 +836,6 @@ export function parseAutoCadCoordInput(
     return { kind: 'invalid', reason: '输入为空' };
   }
 
-  // 1. 相对极坐标：@距离<角度
   if (trimmed.startsWith('@') && trimmed.includes('<')) {
     if (!lastLocalPt) {
       return { kind: 'invalid', reason: '请先指定起点，再使用相对极坐标 (@距离<角度)' };
@@ -649,17 +851,18 @@ export function parseAutoCadCoordInput(
       return { kind: 'invalid', reason: '极坐标距离或角度数值无效' };
     }
     const rad = (deg * Math.PI) / 180.0;
-    const nx = lastLocalPt[0] + dist * Math.cos(rad);
-    const ny = lastLocalPt[1] + dist * Math.sin(rad);
     return {
       kind: 'point',
-      localPos: [nx, ny, lastLocalPt[2]],
+      localPos: [
+        lastLocalPt[0] + dist * Math.cos(rad),
+        lastLocalPt[1] + dist * Math.sin(rad),
+        lastLocalPt[2],
+      ],
       hasExplicitZ: false,
       description: `相对极坐标 @${dist.toFixed(3)}<${deg.toFixed(2)}°`,
     };
   }
 
-  // 2. 相对直角坐标：@dx,dy 或 @dx,dy,dz
   if (trimmed.startsWith('@')) {
     if (!lastLocalPt) {
       return { kind: 'invalid', reason: '请先指定起点，再使用相对坐标 (@dE,dN)' };
@@ -688,7 +891,6 @@ export function parseAutoCadCoordInput(
     };
   }
 
-  // 3. 绝对大地坐标：E,N 或 E,N,H（兼容英文/中文逗号）
   if (trimmed.includes(',') || trimmed.includes('，')) {
     const parts = trimmed
       .split(/[,，]+/)
@@ -714,7 +916,6 @@ export function parseAutoCadCoordInput(
     };
   }
 
-  // 4. 直接距离输入（单个有效正数，例如输入 30 按回车，沿当前光标方向前进 30 米）
   if (/^[+-]?\d+(\.\d+)?$/.test(trimmed)) {
     const dist = Number.parseFloat(trimmed);
     if (Number.isFinite(dist) && dist > 1e-6) {

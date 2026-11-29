@@ -1,21 +1,61 @@
 /**
  * @file main.ts
- * @brief GeoStudio 3D 精简装配与生命周期协调入口
+ * @brief GeoStudio 3D 精简装配、启动期容错守护与生命周期协调入口 (v2.5.1)
  *
- * 模块化架构说明：
- *   本文件严格遵循单一职责原则，仅负责装配四大高内聚业务控制器与三维视口事件总线：
- *     - `AppSharedContext` (`controllers/app_state.ts`)：全局多期状态、统一诊断报错与下拉联动；
- *     - `PeriodController` (`controllers/period_controller.ts`)：多期点云导入、渲染通道与拓扑编辑；
- *     - `CadController` (`controllers/cad_controller.ts`)：AutoCAD PLINE / 3DPOLY 命令与高程采集；
- *     - `EarthworkGradingController` (`controllers/earthwork_grading_controller.ts`)：两期算量与多级放坡。
+ * 企业级启动健壮性保障：
+ *   1. 【最早期全局异常与日志守护】：在创建 WebGL 视口与任何控制器之前即安装同步/异步错误拦截，
+ *      确保启动期间即便遇到驱动或初始化异常，也能立即向控制台、Tauri 原生日志及界面状态栏输出清晰诊断；
+ *   2. 【兼容 `document.readyState` 防漏启动】：若 ES 模块异步加载完成时 DOM 已处于 `interactive`
+ *      或 `complete` 状态，立即执行引导而不死等已错过的 `DOMContentLoaded` 事件；
+ *   3. 【严格无循环依赖的两阶段装配顺序】：
+ *      阶段 A：创建全部控制器实例（构造函数零外部回调副作用）；
+ *      阶段 B：统一绑定视口与全部 DOM 按钮事件监听；
+ *      阶段 C：调用 `cadCtrl.initialize()` 与首次渲染参数同步，保证界面交互 100% 稳定响应。
  */
 
-import { createAutoKernelBridge, frontendLogger } from './bridge/kernel_bridge';
+import {
+  createAutoKernelBridge,
+  formatErrorDetails,
+  frontendLogger,
+} from './bridge/kernel_bridge';
 import { AppSharedContext } from './controllers/app_state';
 import { CadController } from './controllers/cad_controller';
 import { EarthworkGradingController } from './controllers/earthwork_grading_controller';
 import { PeriodController } from './controllers/period_controller';
 import { GeoViewport3D } from './renderer/geo_viewport';
+
+/**
+ * 在应用主体尚未就绪的极端启动异常阶段，直接向控制台、界面状态栏与 Tauri 原生日志上报致命错误
+ */
+function reportBootstrapFatalError(stage: string, err: unknown): void {
+  const details = formatErrorDetails(err);
+  const shortMsg = err instanceof Error ? err.message : String(err);
+  const fullText = `[GeoStudio 3D 启动阶段异常][${stage}] ${details}`;
+
+  console.error(fullText);
+
+  const statusEl = document.getElementById('hud-status-msg');
+  if (statusEl) {
+    statusEl.textContent = `系统启动异常 (${stage}): ${shortMsg}`;
+    statusEl.style.color = '#f87171';
+  }
+
+  const win = window as unknown as Record<string, unknown>;
+  if (
+    typeof win.__TAURI_INTERNALS__ !== 'undefined' ||
+    typeof win.__TAURI__ !== 'undefined'
+  ) {
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) =>
+        invoke('cmd_write_frontend_log', {
+          level: 'ERROR',
+          module: 'BOOT',
+          message: fullText,
+        })
+      )
+      .catch(() => undefined);
+  }
+}
 
 class GeoStudioApplication {
   private readonly ctx: AppSharedContext;
@@ -26,22 +66,26 @@ class GeoStudioApplication {
   constructor() {
     this.installGlobalContextMenuShield();
 
-    const canvas = document.getElementById('gl-canvas') as HTMLCanvasElement;
+    const canvas = document.getElementById('gl-canvas') as HTMLCanvasElement | null;
+    if (!canvas) {
+      throw new Error('页面缺少主三维画布元素 #gl-canvas，无法启动渲染视口');
+    }
+
     const bridge = createAutoKernelBridge();
     void frontendLogger.initWithBridge(bridge);
 
     const viewport = new GeoViewport3D(canvas, bridge);
     this.ctx = new AppSharedContext(bridge, viewport);
 
-    // 1. 装配 AutoCAD PLINE / 3DPOLY 矢量控制器
+    // 阶段 A：创建全部业务控制器实例（所有构造函数严格零回调重入）
     this.cadCtrl = new CadController(this.ctx, {
       onResetToolToOrbit: () => this.periodCtrl.switchTool('orbit'),
       onUndoTin: () => this.periodCtrl.handleUndo(),
       onRedoTin: () => this.periodCtrl.handleRedo(),
       onRefreshHistoryButtons: () => this.periodCtrl.refreshUndoRedoButtons(),
+      onTinMutatedFullRebuild: (slot) => this.periodCtrl.refreshSlotTinAfterFullRebuild(slot),
     });
 
-    // 2. 装配多期点云、显示通道与三角网拓扑编辑控制器
     this.periodCtrl = new PeriodController(this.ctx, {
       onMasterRtcInitialized: (midGlobalZ) => {
         this.cadCtrl.setUniformGlobalElevation(midGlobalZ);
@@ -50,49 +94,48 @@ class GeoStudioApplication {
         this.cadCtrl.setTinSampleSlot(slot);
       },
       onCancelCadDrawing: () => {
-        this.cadCtrl.cancelDrawingIfActive(true);
+        this.cadCtrl.cancelDrawingOrSelectIfActive(true);
       },
       onBusinessBindingsChanged: () => {
         this.cadCtrl.updateBusinessBindingBadges();
       },
+      onClearTinSelectionAfterMutation: () => {
+        this.cadCtrl.clearTinSelectionAfterMutation();
+      },
     });
 
-    // 3. 装配任意两期土方算量与多级放坡建模控制器
     this.ewGradingCtrl = new EarthworkGradingController(this.ctx, {
       getActiveRoiPolygon: () => this.cadCtrl.getActiveRoiPolygon(),
       getActiveGradingPolygon: () => this.cadCtrl.getActiveGradingPolygon(),
       onStartManualGradingDraw: () => {
-        this.cadCtrl.cancelDrawingIfActive(true);
+        this.cadCtrl.cancelDrawingOrSelectIfActive(true);
         this.periodCtrl.switchTool('grading-poly');
       },
     });
 
-    // 4. 安装全局未捕获错误上报并绑定全部事件总线
+    // 阶段 B：绑定全局异常追踪、三维视口事件总线与全部 UI 按钮/表单事件
     this.installGlobalErrorHooks();
     this.bindViewportBridgeEvents();
     this.periodCtrl.bindEvents();
     this.cadCtrl.bindEvents();
     this.ewGradingCtrl.bindEvents();
 
-    // 5. 执行首次界面与视口状态同步
+    // 阶段 C：在所有实例与事件绑定完毕后，执行首帧状态广播与界面同步
     this.periodCtrl.syncInitialDisplayControlsToViewport();
     this.periodCtrl.renderPeriodLayersList();
     this.ctx.syncAllPeriodSelectors();
-    this.cadCtrl.renderCadEntitiesList();
+    this.cadCtrl.initialize();
     this.startHudMonitor();
 
     this.ctx.setStatus(
-      `内核就绪 (${bridge.backendName}) — 可导入多期 .dat 或键入 PLINE / 3DPOLY 绘线`
+      `内核就绪 (${bridge.backendName}) — 支持 .dat/.sjw 无损读写与 AutoCAD SELECT / ERASE / PLINE / 3DPOLY`
     );
     frontendLogger.info(
       'APP',
-      () => `GeoStudio 3D 模块化主应用启动完毕 | 后端: ${bridge.backendName}`
+      () => `GeoStudio 3D v2.5.1 启动完毕 | 后端: ${bridge.backendName}`
     );
   }
 
-  /**
-   * 全局拦截浏览器原生右键弹出菜单（保留 Three.js 右键平移与 AutoCAD 右键完成绘线）
-   */
   private installGlobalContextMenuShield(): void {
     const blockContextMenu = (event: MouseEvent): void => {
       event.preventDefault();
@@ -101,9 +144,6 @@ class GeoStudioApplication {
     document.addEventListener('contextmenu', blockContextMenu, { capture: true });
   }
 
-  /**
-   * 捕获全局未处理同步错误与未处理 Promise 异常并输出详尽控制台诊断报告
-   */
   private installGlobalErrorHooks(): void {
     window.addEventListener('error', (ev: ErrorEvent) => {
       this.ctx.reportError(
@@ -118,9 +158,6 @@ class GeoStudioApplication {
     });
   }
 
-  /**
-   * 将三维视口交互事件路由至对应业务控制器
-   */
   private bindViewportBridgeEvents(): void {
     this.ctx.viewport.onCursorTerrainMove = (localPos, slot) => {
       const coordEl = document.getElementById('hud-cursor-coord');
@@ -146,6 +183,32 @@ class GeoStudioApplication {
       this.cadCtrl.handleViewportCadClick(localPos, hitTin, button);
     };
 
+    this.ctx.viewport.onCadSelectionPointClick = (
+      screenX,
+      screenY,
+      projector,
+      shiftPressed,
+      isIdlePickfirst
+    ) =>
+      this.cadCtrl.handleViewportSelectionPointClick(
+        screenX,
+        screenY,
+        projector,
+        shiftPressed,
+        isIdlePickfirst
+      );
+
+    this.ctx.viewport.onCadSelectionBoxComplete = (rect, projector, shiftPressed) =>
+      this.cadCtrl.handleViewportSelectionBoxComplete(rect, projector, shiftPressed);
+
+    this.ctx.viewport.onCadSelectionRightClick = () => {
+      this.cadCtrl.handleViewportSelectionRightClick();
+    };
+
+    this.ctx.viewport.onSelectionBoxOverlayChanged = (rect) => {
+      this.cadCtrl.updateSelectionBoxOverlay(rect);
+    };
+
     this.ctx.viewport.onViewportClickPick = (ev) => {
       void this.periodCtrl.handleTerrainPickAction(ev);
     };
@@ -168,7 +231,24 @@ class GeoStudioApplication {
   }
 }
 
-window.addEventListener('DOMContentLoaded', () => {
-  new GeoStudioApplication();
-});
+let appBootstrapped = false;
+
+/**
+ * 幂等启动引导函数：兼顾 DOMContentLoaded 尚未触发与已触发两种场景，并全量捕获启动异常
+ */
+function bootstrapGeoStudioApp(): void {
+  if (appBootstrapped) return;
+  appBootstrapped = true;
+  try {
+    new GeoStudioApplication();
+  } catch (err) {
+    reportBootstrapFatalError('GeoStudioApplication 构造初始化', err);
+  }
+}
+
+if (document.readyState === 'loading') {
+  window.addEventListener('DOMContentLoaded', bootstrapGeoStudioApp, { once: true });
+} else {
+  bootstrapGeoStudioApp();
+}
 

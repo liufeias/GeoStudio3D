@@ -3,11 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GeoStudio 3D — 多期测绘点云、CAD 矢量绘线与三维土方放坡系统</title>
+  <title>GeoStudio 3D — 多期点云、SJW 三角网无损读写与 AutoCAD 绘测土方系统</title>
   <!--
     文档解析最早期注册全局捕获阶段右键菜单屏蔽器：
     1. 彻底阻止 WebView2 / WebKitGTK / WKWebView 弹出浏览器默认 HTML 右键菜单；
-    2. 仅调用 preventDefault() 而不阻断事件传播，确保 Three.js 右键平移与 AutoCAD 右键完成绘线正常触发。
+    2. 仅调用 preventDefault() 而不阻断事件传播，确保 Three.js 右键平移、AutoCAD 绘图右键完成
+       以及 SELECT / ERASE 右键确认选集全部正常触发。
   -->
   <script>
     (function () {
@@ -25,68 +26,103 @@
     <!-- 顶部工程主工具栏 -->
     <header class="top-toolbar">
       <div class="brand-area">
-        <span class="brand-badge">GEO KERNEL v2.4</span>
-        <h1 class="brand-title">多期测绘点云、CAD 多段线绘测与三维土方放坡系统</h1>
+        <span class="brand-badge">GEO v2.5</span>
+        <h1 class="brand-title">多期测绘点云、SJW 三角网与 AutoCAD 土方放坡系统</h1>
       </div>
       <div class="toolbar-actions">
+        <!-- 数据导入与 SJW 双向无损读写快捷区 -->
         <button
           id="btn-import-periods"
           class="btn btn-primary"
-          title="支持单选或批量多选 .dat/.txt/.csv 文件，自动创建第 1 期、第 2 期……第 N 期数据并统一对齐坐标原点"
+          title="支持单选或批量多选 .dat/.txt/.csv 点云或 .sjw 三角网文件，自动统一对齐全局主坐标原点"
         >
-          + 导入期数数据 (.dat)
+          + 导入(.dat/.sjw)
+        </button>
+        <button
+          id="btn-import-sjw"
+          class="btn btn-secondary"
+          title="无损导入标准测绘 .sjw 三角网文件（完整保留原始三角网拓扑结构，不重剖分）"
+        >
+          导入 SJW
+        </button>
+        <button
+          id="btn-export-sjw"
+          class="btn btn-secondary"
+          title="将当前编辑期三角网（含拓扑编辑与删面后最新状态）无损导出为标准 .sjw 文件"
+        >
+          导出 SJW
         </button>
         <button
           id="btn-clear-periods"
           class="btn btn-danger-ghost"
           title="清空当前工程全部已导入期数并重置全局坐标原点"
         >
-          清空期数
+          清空
         </button>
         <span class="toolbar-divider"></span>
-        <!-- AutoCAD 风格绘图命令快捷入口 -->
+        <!-- AutoCAD 风格核心命令快捷入口 -->
+        <button
+          id="btn-cmd-select"
+          class="btn btn-cad"
+          title="启动 AutoCAD 选择命令 (SELECT / S)：支持单点选、左→右蓝框窗选(W)、右→左绿框窗交(C)及 TIN 选整网"
+        >
+          SELECT 选择
+        </button>
+        <button
+          id="btn-cmd-erase"
+          class="btn btn-danger-ghost"
+          title="启动 AutoCAD 删除命令 (ERASE / E / Delete)：删除选中的高程点、PLINE、3DPOLY、三角形或整幅三角网"
+        >
+          ERASE 删除
+        </button>
+        <button
+          id="btn-cmd-point"
+          class="btn btn-cad"
+          title="启动 AutoCAD 高程点绘制命令 (POINT / PO)：支持三角网采高程、统一高程与逐点输入"
+        >
+          POINT 点
+        </button>
         <button
           id="btn-cmd-pline"
           class="btn btn-cad"
           title="启动 AutoCAD 二维多段线命令 (PLINE / PL)：支持直线/圆弧(A)/长度(L)/闭合(C)/放弃(U)/标高(E)"
         >
-          PLINE 二维线
+          PLINE
         </button>
         <button
           id="btn-cmd-3dpoly"
           class="btn btn-cad"
-          title="启动 AutoCAD 三维多段线命令 (3DPOLY / 3P)：支持三角网自动采高程、统一高程及逐节点手动/采网输入"
+          title="启动 AutoCAD 三维多段线命令 (3DPOLY / 3P)：支持三角网自动采高程、统一高程及逐节点输入"
         >
-          3DPOLY 三维线
+          3DPOLY
         </button>
         <span class="toolbar-divider"></span>
         <!-- 3D 透视 / 2D 平面俯视快捷切换 -->
         <div class="view-mode-switch" role="group" aria-label="视图模式切换">
           <button id="btn-view-3d" class="view-mode-btn active" title="三维立体透视自由旋转视角">
-            3D 立体
+            3D
           </button>
-          <button id="btn-view-2d" class="view-mode-btn" title="二维正射垂直俯视视角（便于核对平面三角网、等高线与绘线）">
-            2D 平面
+          <button id="btn-view-2d" class="view-mode-btn" title="二维正射垂直俯视视角（最适合 AutoCAD 绘线与框选）">
+            2D
           </button>
         </div>
-        <span class="toolbar-divider"></span>
-        <button id="btn-undo" class="btn btn-icon" disabled title="撤销当前编辑期三角网拓扑修改 (Ctrl+Z)">
+        <button id="btn-undo" class="btn btn-icon" disabled title="撤销当前编辑期三角网修改与删面 (Ctrl+Z)">
           撤销
         </button>
-        <button id="btn-redo" class="btn btn-icon" disabled title="重做当前编辑期三角网拓扑修改 (Ctrl+Y)">
+        <button id="btn-redo" class="btn btn-icon" disabled title="重做当前编辑期三角网修改 (Ctrl+Y)">
           重做
         </button>
         <button id="btn-reset-camera" class="btn btn-secondary" title="将所有已加载期数整体居中显示">
-          全图居中
+          居中
         </button>
       </div>
     </header>
 
-    <!-- 主工作区：左侧多期图层与独立渲染控制 + 中央 3D 视口与 AutoCAD 命令行 + 右侧矢量线、算量与放坡面板 -->
+    <!-- 主工作区：左侧多期图层与独立渲染控制 + 中央 3D 视口与 AutoCAD 命令行 + 右侧 CAD 实体、算量与放坡面板 -->
     <main class="workspace-body">
       <!-- 左侧面板 -->
       <aside class="side-panel left-panel">
-        <!-- 任意期数土方数据图层管理 -->
+        <!-- 任意期数土方数据图层管理（支持 .dat 与 .sjw 混合管理及单期导出 .sjw） -->
         <section class="panel-card">
           <div class="card-header-row">
             <h2 class="card-title">多期土方数据图层 (<span id="lbl-period-count">0</span> 期)</h2>
@@ -94,19 +130,37 @@
           </div>
           <div id="period-layers-list" class="period-list">
             <div class="empty-period-hint">
-              尚未导入土方数据。点击上方“导入期数数据”可一次导入单期或批量导入任意多期 .dat 点云文件。
+              尚未导入土方数据。支持导入 .dat 点云或 .sjw 三角网文件（可一次多选）。
             </div>
           </div>
           <div class="derived-layers-box">
-            <div class="sub-section-title">派生放坡设计图层</div>
-            <label class="checkbox-row">
-              <input type="checkbox" id="chk-layer-grading" checked />
-              <span>多级放坡设计面网格</span>
-            </label>
-            <label class="checkbox-row">
-              <input type="checkbox" id="chk-layer-merged" />
-              <span>缝合后完整设计地形</span>
-            </label>
+            <div class="sub-section-title">派生放坡设计图层（支持无损导出 .sjw）</div>
+            <div class="derived-layer-row">
+              <label class="checkbox-row">
+                <input type="checkbox" id="chk-layer-grading" checked />
+                <span>多级放坡设计面网格</span>
+              </label>
+              <button
+                id="btn-export-grading-sjw"
+                class="btn btn-xs btn-cad"
+                title="将当前生成的多级放坡纯设计面无损导出为 .sjw 文件"
+              >
+                导SJW
+              </button>
+            </div>
+            <div class="derived-layer-row">
+              <label class="checkbox-row">
+                <input type="checkbox" id="chk-layer-merged" />
+                <span>缝合后完整设计地形</span>
+              </label>
+              <button
+                id="btn-export-merged-sjw"
+                class="btn btn-xs btn-cad"
+                title="将当前生成的放坡与原地面无缝缝合完整地形无损导出为 .sjw 文件"
+              >
+                导SJW
+              </button>
+            </div>
           </div>
         </section>
 
@@ -254,7 +308,7 @@
         <section class="panel-card">
           <h2 class="card-title">三角网交互式拓扑编辑</h2>
           <div class="form-group">
-            <label for="sel-edit-period">当前拾取与编辑目标期数</label>
+            <label for="sel-edit-period">当前拾取、框选与编辑目标期数</label>
             <select id="sel-edit-period" class="form-control"></select>
           </div>
           <div class="tool-grid">
@@ -267,7 +321,7 @@
             <button class="tool-btn tool-btn-wide" data-tool="clip-poly">直接画多边形裁剪</button>
           </div>
           <p id="lbl-tool-hint" class="hint-text">
-            当前模式：自由旋转/平移/缩放视口，左键点击查询当前目标期三角网精确坐标与高程。
+            当前模式：自由旋转/平移/缩放视口，左键点击查询坐标与高程（也可直接键入 SELECT/ERASE）。
           </p>
           <div class="inline-actions" id="poly-edit-actions" style="display: none;">
             <button id="btn-commit-poly" class="btn btn-primary btn-sm">完成并嵌入</button>
@@ -280,6 +334,9 @@
       <section class="center-stage">
         <div class="viewport-container">
           <canvas id="gl-canvas"></canvas>
+
+          <!-- AutoCAD 实时窗选 (蓝实线) / 窗交 (绿虚线) 选框浮层 -->
+          <div id="cad-selection-box" class="cad-selection-box" style="display: none;"></div>
 
           <!-- 左上角实时渲染性能 HUD -->
           <div class="hud-overlay hud-top-left">
@@ -294,10 +351,13 @@
             <div>统一 RTC 原点: <span id="hud-rtc-origin">未加载</span></div>
           </div>
 
+          <!-- 右上角 AutoCAD 实时选择集计数胶囊 -->
+          <div id="hud-selection-badge" class="hud-selection-badge" style="display: none;"></div>
+
           <!-- AutoCAD 绘图动态光标提示浮标 -->
           <div id="cad-cursor-hud" class="cad-cursor-hud" style="display: none;"></div>
 
-          <!-- 逐节点高程交互采集浮窗（3DPOLY 逐点模式 & PLINE 转 3DPOLY 逐点模式共用） -->
+          <!-- 逐节点高程交互采集浮窗（POINT / 3DPOLY / PLINE 转 3DPOLY 共用） -->
           <div id="cad-step-elev-panel" class="cad-step-elev-panel" style="display: none;">
             <div class="step-elev-header">
               <strong id="step-elev-title">逐节点高程采集</strong>
@@ -349,7 +409,7 @@
           <!-- 视口底部大地坐标与状态读数栏 -->
           <div class="hud-overlay hud-bottom-bar">
             <span id="hud-cursor-coord">大地坐标: E = ---, N = ---, H = ---</span>
-            <span id="hud-status-msg">内核就绪，可导入多期 .dat 点云或直接键入 PLINE / 3DPOLY 绘图</span>
+            <span id="hud-status-msg">内核就绪，支持 .dat/.sjw 双向无损读写与 AutoCAD SELECT / ERASE / PLINE / 3DPOLY</span>
           </div>
         </div>
 
@@ -359,7 +419,7 @@
           <div class="cad-cmd-prompt-row">
             <span id="cad-cmd-active-badge" class="cad-active-badge">就绪</span>
             <span id="cad-cmd-prompt-text" class="cad-prompt-text">
-              命令: 键入 PLINE (PL) 或 3DPOLY (3P) 开始绘图
+              命令: 键入 SELECT(S) / ERASE(E) / POINT(PO) / PLINE(PL) / 3DPOLY(3P) / OOPS
             </span>
             <div id="cad-cmd-keywords" class="cad-keywords-bar"></div>
           </div>
@@ -371,7 +431,7 @@
               class="cad-cmd-input"
               autocomplete="off"
               spellcheck="false"
-              placeholder="输入 PLINE / 3DPOLY / 关键字 (A,L,C,U,E) / 坐标 (E,N,H | @dE,dN | @距离<角度 | 直接距离)，回车或空格确认..."
+              placeholder="输入 SELECT / ERASE / OOPS / POINT / PLINE / 3DPOLY / 关键字 (W,C,ALL,TIN,A,L,U) / 坐标，回车或空格确认..."
             />
             <button id="btn-cad-ortho" class="cad-status-pill" title="正交模式开关 (F8)">
               F8 正交: 关
@@ -383,25 +443,28 @@
         </section>
       </section>
 
-      <!-- 右侧面板：CAD 多段线与高程采集管理 + 任意两期算量 + 多级放坡 -->
+      <!-- 右侧面板：CAD 矢量实体与高程采集管理 + 任意两期算量 + 多级放坡 -->
       <aside class="side-panel right-panel">
-        <!-- AutoCAD 矢量多段线管理与工程应用 -->
+        <!-- AutoCAD 矢量对象与选择/删除面板 -->
         <section class="panel-card">
           <div class="card-header-row">
-            <h2 class="card-title">CAD 多段线与范围/特征线 (<span id="lbl-cad-count">0</span>)</h2>
-            <button id="btn-clear-cad" class="btn btn-xs btn-danger-ghost" title="清空所有已绘制矢量线">
+            <h2 class="card-title">CAD 对象与高程点/多段线 (<span id="lbl-cad-count">0</span>)</h2>
+            <button id="btn-clear-cad" class="btn btn-xs btn-danger-ghost" title="清空所有已绘制高程点与矢量线">
               清空
             </button>
           </div>
 
-          <div class="inline-actions" style="margin-bottom: 8px;">
-            <button id="btn-panel-pline" class="btn btn-cad btn-sm">绘制 PLINE (PL)</button>
-            <button id="btn-panel-3dpoly" class="btn btn-cad btn-sm">绘制 3DPOLY (3P)</button>
+          <div class="cad-tool-grid">
+            <button id="btn-panel-select" class="btn btn-cad btn-xs">SELECT 选择</button>
+            <button id="btn-panel-erase" class="btn btn-danger-ghost btn-xs">ERASE 删除</button>
+            <button id="btn-panel-point" class="btn btn-cad btn-xs">POINT 高程点</button>
+            <button id="btn-panel-pline" class="btn btn-cad btn-xs">PLINE 二维线</button>
+            <button id="btn-panel-3dpoly" class="btn btn-cad btn-xs cad-tool-wide">3DPOLY 三维线</button>
           </div>
 
           <div class="cad-elev-config-box">
             <div class="form-group" style="margin-bottom: 6px;">
-              <label for="sel-cad-elev-mode">绘制高程采集方式</label>
+              <label for="sel-cad-elev-mode">绘制高程采集方式 (POINT / 3DPOLY)</label>
               <select id="sel-cad-elev-mode" class="form-control">
                 <option value="tin">从三角网数据自动采集高程</option>
                 <option value="uniform">指定统一高程 (大地 H)</option>
@@ -428,7 +491,7 @@
 
           <div id="cad-entities-list" class="cad-entity-list">
             <div class="empty-period-hint">
-              尚未绘制矢量线。可使用 PLINE / 3DPOLY 绘制边界或特征线，支持 PLINE 转 3DPOLY 并一键用于算量范围、特征线嵌入、裁剪或放坡。
+              尚未绘制高程点或矢量多段线。支持 POINT / PLINE / 3DPOLY 绘测、SELECT 选择、ERASE 删除及 PLINE 转 3DPOLY。
             </div>
           </div>
         </section>

@@ -1,5 +1,5 @@
 /* ============================================================================
- * GeoStudio 3D 企业级多期点云、AutoCAD PLINE/3DPOLY 绘测与三维土方放坡系统主样式表
+ * GeoStudio 3D 企业级多期点云、SJW 三角网与 AutoCAD SELECT/ERASE/PLINE/3DPOLY 主样式表
  * ============================================================================ */
 
 :root {
@@ -72,7 +72,7 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 12px;
+  padding: 0 10px;
   flex-shrink: 0;
   gap: 8px;
 }
@@ -90,14 +90,14 @@ body,
   font-family: var(--font-mono);
   font-weight: 700;
   font-size: 11px;
-  padding: 3px 8px;
+  padding: 3px 7px;
   border-radius: 4px;
   letter-spacing: 0.4px;
   flex-shrink: 0;
 }
 
 .brand-title {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
@@ -108,7 +108,7 @@ body,
 .toolbar-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
@@ -116,7 +116,7 @@ body,
   width: 1px;
   height: 20px;
   background: var(--border-subtle);
-  margin: 0 2px;
+  margin: 0 1px;
 }
 
 /* 3D 立体 / 2D 平面视图切换分段按钮组 */
@@ -129,11 +129,11 @@ body,
 }
 
 .view-mode-btn {
-  padding: 5px 9px;
+  padding: 4px 8px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
   transition: all 0.15s ease;
@@ -149,14 +149,14 @@ body,
   font-weight: 700;
 }
 
-/* 通用按钮与表单控件 */
+/* 通用按钮 */
 .btn {
-  padding: 5px 10px;
+  padding: 5px 8px;
   border-radius: 4px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-card);
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
   transition: all 0.15s ease;
@@ -204,13 +204,14 @@ body,
 }
 
 .btn-danger-ghost {
-  background: rgba(239, 68, 68, 0.1);
-  border-color: rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.38);
   color: #fca5a5;
 }
 
-.btn-danger-ghost:hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.22);
+.btn-danger-ghost:hover:not(:disabled),
+.btn-danger-ghost.active {
+  background: rgba(239, 68, 68, 0.28);
   border-color: var(--accent-danger);
   color: #ffffff;
 }
@@ -221,7 +222,7 @@ body,
 }
 
 .btn-xs {
-  padding: 2px 6px;
+  padding: 2px 5px;
   font-size: 10px;
 }
 
@@ -252,7 +253,7 @@ body,
 }
 
 .side-panel {
-  width: 312px;
+  width: 314px;
   background: var(--bg-panel);
   padding: 10px;
   overflow-y: auto;
@@ -374,17 +375,36 @@ body,
 .period-title-wrap {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   flex: 1;
 }
 
 .period-swatch {
-  width: 11px;
-  height: 11px;
+  width: 10px;
+  height: 10px;
   border-radius: 2px;
   flex-shrink: 0;
   border: 1px solid rgba(255, 255, 255, 0.35);
+}
+
+.period-fmt-badge {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.period-fmt-badge.dat {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+}
+
+.period-fmt-badge.sjw {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
 }
 
 .period-name {
@@ -445,14 +465,14 @@ body,
 }
 
 .period-opacity-wrap input[type='range'] {
-  width: 54px;
+  width: 52px;
   height: 4px;
 }
 
 .period-actions-row {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
 }
 
 .period-actions-row .btn {
@@ -465,7 +485,35 @@ body,
   padding-top: 8px;
 }
 
-/* CAD 矢量实体列表与高程配置盒 */
+.derived-layer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+
+.derived-layer-row .checkbox-row {
+  margin-bottom: 0;
+}
+
+/* CAD 快捷命令网格与实体卡片列表 */
+.cad-tool-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.cad-tool-grid .btn {
+  text-align: center;
+  padding: 4px 6px;
+}
+
+.cad-tool-wide {
+  grid-column: span 2;
+}
+
 .cad-elev-config-box {
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
@@ -478,7 +526,7 @@ body,
   display: flex;
   flex-direction: column;
   gap: 7px;
-  max-height: 245px;
+  max-height: 240px;
   overflow-y: auto;
 }
 
@@ -499,6 +547,12 @@ body,
   box-shadow: inset 2px 0 0 #facc15;
 }
 
+.cad-entity-card.in-selection {
+  border-color: #00f5ff;
+  box-shadow: inset 3px 0 0 #00f5ff;
+  background: rgba(14, 165, 233, 0.09);
+}
+
 .cad-entity-header {
   display: flex;
   align-items: center;
@@ -508,11 +562,16 @@ body,
 
 .cad-kind-badge {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
   padding: 1px 5px;
   border-radius: 3px;
   flex-shrink: 0;
+}
+
+.cad-kind-badge.point {
+  background: rgba(250, 204, 21, 0.22);
+  color: #fde047;
 }
 
 .cad-kind-badge.pline {
@@ -532,6 +591,11 @@ body,
   background: rgba(34, 197, 94, 0.2);
   color: #86efac;
   flex-shrink: 0;
+}
+
+.cad-role-badge.sel {
+  background: rgba(0, 245, 255, 0.22);
+  color: #67e8f9;
 }
 
 .cad-entity-actions {
@@ -558,7 +622,7 @@ body,
   color: #7dd3fc;
 }
 
-/* 通用表单 */
+/* 通用表单控件 */
 .checkbox-row {
   display: flex;
   align-items: center;
@@ -691,6 +755,7 @@ input[type='range'] {
   min-height: 0;
   min-width: 0;
   background: #0f1722;
+  overflow: hidden;
 }
 
 #gl-canvas {
@@ -698,6 +763,23 @@ input[type='range'] {
   height: 100%;
   display: block;
   cursor: crosshair;
+}
+
+/* AutoCAD 窗选 (Window 蓝实线) 与窗交 (Crossing 绿虚线) 选框浮层 */
+.cad-selection-box {
+  position: absolute;
+  pointer-events: none;
+  z-index: 25;
+}
+
+.cad-selection-box.window {
+  border: 1.5px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.18);
+}
+
+.cad-selection-box.crossing {
+  border: 1.5px dashed #4ade80;
+  background: rgba(74, 222, 128, 0.18);
 }
 
 .hud-overlay {
@@ -719,6 +801,24 @@ input[type='range'] {
   display: flex;
   flex-direction: column;
   gap: 3px;
+}
+
+/* 右上角实时选择集提示胶囊 */
+.hud-selection-badge {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 28;
+  pointer-events: none;
+  background: rgba(8, 28, 42, 0.92);
+  border: 1px solid #00f5ff;
+  border-radius: 5px;
+  padding: 5px 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: #67e8f9;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
 }
 
 .hud-bottom-bar {

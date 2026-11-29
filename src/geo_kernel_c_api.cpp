@@ -1,12 +1,28 @@
 /**
  * @file geo_kernel_c_api.cpp
- * @brief 空间几何内核跨语言扁平 C ABI 生产级完整实现（含深度错误诊断与多期放坡自动延长支持）
+ * @brief 空间几何内核跨语言扁平 C ABI 生产级完整实现 (v2.5.0)
  *
- * 企业级健壮性升级要点：
- *   1. 自动安装全局崩溃/断言/调用栈诊断引擎（`InstallGlobalCrashDiagnostics`）；
- *   2. 全部 C ABI 边界异常与失败状态均同步上报至控制台与宿主日志文件（包含调用栈与输入参数摘要），
- *      彻底杜绝“静默失败”或难以定位的底层异常；
- *   3. 完整支持任意多期动态槽位、多期全局统一主 RTC 原点自动对齐及最后一级边坡自动延长至原地面相交。
+ * 核心企业级能力与架构规范：
+ *   1. 【多期动态槽位与工程统一主 RTC 原点对齐】：
+ *      - 支持任意数量的用户测绘期数槽位 (0, 1, 10, 11, ...) 与系统放坡派生槽位 (2, 3)；
+ *      - 无论通过 `.dat` 点云还是 `.sjw` 三角网导入，均自动归算至工程级全局统一主 RTC 坐标原点，
+ *        彻底消除多期叠加偏移与大坐标 GPU 渲染抖动。
+ *   2. 【`.sjw` 测绘三角网双向无损导入导出】：
+ *      - 导入 (`geo_project_load_sjw`)：零拷贝内存映射解析每 9 行一三角形 + `nil` 结尾标准格式，
+ *        自动焊接共享顶点、构建完整邻接表与空间瓦片，并同步更新工程包围盒与八叉树前置点集；
+ *      - 导出 (`geo_project_export_sjw`)：同时支持导出任意用户期数与放坡设计面/缝合地形槽位，
+ *        以 0.1 mm 测绘精度无损还原大地坐标并输出标准 `.sjw` 文件。
+ *   3. 【AutoCAD 风格视锥体选择、高亮提取与批量删除】：
+ *      - 视锥体窗选 (Window) / 窗交 (Crossing) 三角形快速查询 (`geo_project_select_tin_triangles_frustum`)；
+ *      - 选中三角形精确局部三维坐标提取 (`geo_project_get_tin_triangles_xyz`)；
+ *      - 批量删除三角形 (`geo_project_tin_delete_triangles`) 与清空整幅三角网 (`geo_project_tin_clear`)。
+ *   4. 【混合型统一撤销/重做事务栈（Hybrid Undo/Redo Timeline）】：
+ *      - 同时兼容 `TinTopologyEditor` 的轻量级局部增量差分事务（边翻转、改高程、插点、特征线、裁剪）
+ *        与批量删面/清网的网格快照事务（受内存上限保护，最多保留 16 步网格快照），
+ *        任何操作均可通过 `Ctrl+Z` / `Ctrl+Y` 安全、无损、零拓扑错乱地回滚与重做。
+ *   5. 【全链路零异常泄漏与深度控制台崩溃诊断】：
+ *      - 自动安装进程级崩溃/断言调用栈拦截引擎；所有 C ABI 边界均有 `try / catch` 兜底并将
+ *        详细中文错误信息输出至线程局部缓存、控制台与宿主日志文件。
  */
 
 #include "geo_kernel/geo_kernel_c_api.h"
@@ -33,28 +49,39 @@
 #include "geo_kernel/earthwork_calculator.hpp"
 #include "geo_kernel/exact_predicates.hpp"
 #include "geo_kernel/point_octree.hpp"
+#include "geo_kernel/sjw_io.hpp"
 #include "geo_kernel/slope_grading.hpp"
 #include "geo_kernel/tiled_tin.hpp"
 #include "geo_kernel/tin_editor.hpp"
+#include "geo_kernel/tin_selection_ops.hpp"
 
 namespace {
 
 using namespace geo_kernel;
 
-constexpr const char* kGeoKernelVersionString = "GeoKernelCore 2.4.0 (C++20 Multi-Period + Diag)";
+constexpr const char* kGeoKernelVersionString =
+    "GeoKernelCore 2.5.0 (C++20 Multi-Period + SJW + CAD Select/Erase)";
 
+// 单个槽位允许保存的最大全网快照 Undo 层数（防止超大三角网反复整网删面耗尽内存）
+constexpr size_t kMaxMeshSnapshotUndoLevels = 16;
+
+// 线程局部最近一次错误诊断文本，确保多线程并发调用时各线程错误信息严格隔离
 thread_local std::string g_tls_last_error = "操作成功";
 
+// 跨语言日志回调全局注册表
 std::mutex g_log_callback_mutex;
 GeoLogCallback g_log_callback = nullptr;
 void* g_log_user_data = nullptr;
 
+/**
+ * @brief 将内部 StatusCode 映射为 C ABI 状态码枚举
+ */
 inline GeoStatus ToCStatus(StatusCode code) noexcept {
     return static_cast<GeoStatus>(static_cast<int32_t>(code));
 }
 
 /**
- * @brief 记录线程局部错误消息；对于非常规空查询错误，同步向控制台输出详尽诊断线索
+ * @brief 记录当前线程错误文本；对需要排查的错误同步输出至内核错误日志与控制台
  */
 GeoStatus SetLastError(
     GeoStatus status,
@@ -84,6 +111,9 @@ GeoStatus SetLastErrorFromResult(
     return SetLastError(ToCStatus(res.code), res.message, true, api_name);
 }
 
+/**
+ * @brief 将 UTF-8 C 字符串无损转换为跨平台 std::filesystem::path（严格兼容 C++20）
+ */
 std::filesystem::path Utf8ToFilesystemPath(const char* utf8_str) {
     if (utf8_str == nullptr) {
         return {};
@@ -92,6 +122,9 @@ std::filesystem::path Utf8ToFilesystemPath(const char* utf8_str) {
     return std::filesystem::path(std::u8string_view(u8_ptr));
 }
 
+/**
+ * @brief 提取源码路径中的纯文件名
+ */
 std::string_view ExtractBaseFileName(const char* file_path) noexcept {
     if (file_path == nullptr) {
         return "unknown";
@@ -101,11 +134,17 @@ std::string_view ExtractBaseFileName(const char* file_path) noexcept {
     return (pos == std::string_view::npos) ? sv : sv.substr(pos + 1);
 }
 
+/**
+ * @brief 判断槽位编号是否为系统保留的放坡派生槽位（槽位 2=放坡设计面，槽位 3=缝合完整地形）
+ */
 inline bool IsSystemDerivedSlot(int32_t slot_id) noexcept {
     return slot_id == GEO_SURFACE_GRADING_DESIGN_ONLY ||
            slot_id == GEO_SURFACE_GRADING_MERGED_TERRAIN;
 }
 
+/**
+ * @brief 将 C ABI 扁平三维坐标数组 [x0,y0,z0,x1,y1,z1,...] 转换为 Vec3d 序列
+ */
 std::vector<Vec3d> UnpackVec3Array(const double* xyz_array, uint32_t point_count) {
     std::vector<Vec3d> out;
     if (xyz_array == nullptr || point_count == 0) {
@@ -119,6 +158,9 @@ std::vector<Vec3d> UnpackVec3Array(const double* xyz_array, uint32_t point_count
     return out;
 }
 
+/**
+ * @brief 将内部土方算量报告填充至 C ABI 摘要结构体
+ */
 void FillEarthworkSummary(const EarthworkReport& src, GeoEarthworkSummary& dst) noexcept {
     dst.cut_volume_m3 = src.cut_volume_m3;
     dst.fill_volume_m3 = src.fill_volume_m3;
@@ -133,6 +175,9 @@ void FillEarthworkSummary(const EarthworkReport& src, GeoEarthworkSummary& dst) 
     dst.elapsed_seconds = src.elapsed_seconds;
 }
 
+/**
+ * @brief 多线程并行平移点云数组至统一工程主 RTC 坐标原点
+ */
 void ShiftPointsToMasterRtc(std::vector<SurveyPoint>& points, const Vec3d& delta) {
     if (points.empty()) {
         return;
@@ -173,6 +218,64 @@ void ShiftPointsToMasterRtc(std::vector<SurveyPoint>& points, const Vec3d& delta
     }
 }
 
+/**
+ * @brief 将三角网表面全体顶点与活跃三角形提取为无依赖轻量级快照（避免隐式拷贝警告）
+ */
+struct TinMeshSnapshotData {
+    bool valid = false;
+    double tile_size = 128.0;
+    std::vector<TinVertex> vertices;
+    std::vector<TinTriangle> active_triangles;
+};
+
+TinMeshSnapshotData CaptureTinMeshSnapshot(const TiledTinSurface& tin) {
+    TinMeshSnapshotData snap;
+    snap.valid = tin.IsValid();
+    snap.tile_size = tin.TileSize();
+    if (!snap.valid) {
+        return snap;
+    }
+    snap.vertices = tin.Vertices();
+    const auto& src_tris = tin.Triangles();
+    snap.active_triangles.reserve(static_cast<size_t>(tin.ActiveTriangleCount()));
+    for (const TinTriangle& t : src_tris) {
+        if (t.is_active) {
+            snap.active_triangles.push_back(t);
+        }
+    }
+    return snap;
+}
+
+OperationResult RestoreTinMeshSnapshot(const TinMeshSnapshotData& snap, TiledTinSurface& tin) {
+    if (!snap.valid || snap.active_triangles.empty()) {
+        tin.Clear();
+        return OperationResult::Ok();
+    }
+    std::vector<TinVertex> verts_copy = snap.vertices;
+    std::vector<TinTriangle> tris_copy = snap.active_triangles;
+    return tin.BuildFromCustomMesh(std::move(verts_copy), std::move(tris_copy), snap.tile_size);
+}
+
+/**
+ * @brief 混合撤销/重做时间线单条记录
+ *   - kEditorDelta  : 委托给 TinTopologyEditor 执行细粒度拓扑微编辑撤销/重做
+ *   - kMeshSnapshot : 用于批量删除三角形或清空整幅三角网的全网状态双向恢复
+ */
+enum class HistoryEntryKind : uint8_t {
+    kEditorDelta = 0,
+    kMeshSnapshot = 1
+};
+
+struct HybridHistoryEntry {
+    HistoryEntryKind kind = HistoryEntryKind::kEditorDelta;
+    std::string description;
+    TinMeshSnapshotData before_mesh;
+    TinMeshSnapshotData after_mesh;
+};
+
+/**
+ * @brief 单个测绘期数或系统派生地形槽位的完整运行态上下文
+ */
 struct SurfaceSlotData {
     std::vector<SurveyPoint> points;
     std::vector<std::string> code_dict;
@@ -182,21 +285,135 @@ struct SurfaceSlotData {
     TiledTinSurface tin;
     std::unique_ptr<TinTopologyEditor> editor;
 
+    // 统一混合历史时间线（兼容拓扑增量编辑 + 批量删除三角形 + 清空三角网）
+    std::vector<HybridHistoryEntry> undo_timeline;
+    std::vector<HybridHistoryEntry> redo_timeline;
+
     SurfaceSlotData() {
         editor = std::make_unique<TinTopologyEditor>(tin, 64);
     }
 
-    void ResetDerivedGeometry() {
-        octree.Clear();
-        tin.Clear();
+    /**
+     * @brief 清空全部编辑历史栈（重新导入点云/SJW 或重新全量构网时调用）
+     */
+    void ClearAllHistory() noexcept {
         if (editor) {
             editor->ClearHistory();
         }
+        undo_timeline.clear();
+        redo_timeline.clear();
+    }
+
+    /**
+     * @brief 记录一次由 TinTopologyEditor 执行成功的细粒度拓扑编辑
+     */
+    void RecordEditorDeltaOp(const char* desc) {
+        redo_timeline.clear();
+        HybridHistoryEntry entry;
+        entry.kind = HistoryEntryKind::kEditorDelta;
+        entry.description = (desc != nullptr) ? desc : "拓扑编辑";
+        undo_timeline.push_back(std::move(entry));
+
+        // 严格保持时间线中 kEditorDelta 条目数不超过 editor->UndoCount()
+        if (editor) {
+            size_t delta_count = 0;
+            for (const auto& e : undo_timeline) {
+                if (e.kind == HistoryEntryKind::kEditorDelta) {
+                    ++delta_count;
+                }
+            }
+            while (delta_count > editor->UndoCount()) {
+                auto it = std::find_if(
+                    undo_timeline.begin(),
+                    undo_timeline.end(),
+                    [](const HybridHistoryEntry& e) {
+                        return e.kind == HistoryEntryKind::kEditorDelta;
+                    });
+                if (it != undo_timeline.end()) {
+                    undo_timeline.erase(it);
+                    --delta_count;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief 记录一次网格级批量修改（如批量删除三角形或清空整幅三角网）
+     *        由于底层网格已全量重建，需清理旧的局部 editor 差分记录，但保留历史网格快照链
+     */
+    void RecordMeshSnapshotOp(
+        std::string desc,
+        TinMeshSnapshotData&& before_snap,
+        TinMeshSnapshotData&& after_snap) {
+        if (editor) {
+            editor->ClearHistory();
+        }
+        // 移除早于本次全网重建的细粒度 editor 差分记录，彻底防止跨重建回滚引发索引错位
+        undo_timeline.erase(
+            std::remove_if(
+                undo_timeline.begin(),
+                undo_timeline.end(),
+                [](const HybridHistoryEntry& e) {
+                    return e.kind == HistoryEntryKind::kEditorDelta;
+                }),
+            undo_timeline.end());
+        redo_timeline.clear();
+
+        HybridHistoryEntry entry;
+        entry.kind = HistoryEntryKind::kMeshSnapshot;
+        entry.description = std::move(desc);
+        entry.before_mesh = std::move(before_snap);
+        entry.after_mesh = std::move(after_snap);
+        undo_timeline.push_back(std::move(entry));
+
+        // 限制最大全网快照深度，保护超大工程内存安全
+        size_t snap_count = 0;
+        for (const auto& e : undo_timeline) {
+            if (e.kind == HistoryEntryKind::kMeshSnapshot) {
+                ++snap_count;
+            }
+        }
+        while (snap_count > kMaxMeshSnapshotUndoLevels) {
+            auto it = std::find_if(
+                undo_timeline.begin(),
+                undo_timeline.end(),
+                [](const HybridHistoryEntry& e) {
+                    return e.kind == HistoryEntryKind::kMeshSnapshot;
+                });
+            if (it != undo_timeline.end()) {
+                undo_timeline.erase(it);
+                --snap_count;
+            } else {
+                break;
+            }
+        }
+    }
+
+    [[nodiscard]] bool CanUndo() const noexcept {
+        return !undo_timeline.empty();
+    }
+
+    [[nodiscard]] bool CanRedo() const noexcept {
+        return !redo_timeline.empty();
+    }
+
+    /**
+     * @brief 重置八叉树、三角网及全部历史栈（重新导入该期数据时调用）
+     */
+    void ResetDerivedGeometry() {
+        octree.Clear();
+        tin.Clear();
+        ClearAllHistory();
     }
 };
 
 }  // namespace
 
+// ==============================================================================
+// 0. 工程上下文不透明结构体完整定义
+// ==============================================================================
 struct GeoProjectOpaque {
     mutable std::shared_mutex rw_mutex;
     geo_kernel::RtcTransform master_rtc;
@@ -235,6 +452,9 @@ struct GeoProjectOpaque {
     }
 };
 
+// ==============================================================================
+// 1. 内核跨模块统一结构化日志实现
+// ==============================================================================
 namespace geo_kernel::detail {
 
 void WriteKernelLog(
@@ -270,7 +490,6 @@ void WriteKernelLog(
             return;
         }
 
-        // 无宿主回调时：将 WARN/ERROR 级别日志安全直写至操作系统控制台标准错误流
         if (level >= GEO_LOG_LEVEL_WARN) {
             const char* lv_tag = (level >= GEO_LOG_LEVEL_ERROR) ? "ERROR" : "WARN";
             std::string line = std::string("[") + lv_tag + "] [" + loc + "] " + msg_str + "\n";
@@ -282,6 +501,9 @@ void WriteKernelLog(
 
 }  // namespace geo_kernel::detail
 
+// ==============================================================================
+// 2. 扁平 C ABI 全量接口实现
+// ==============================================================================
 extern "C" {
 
 GEO_C_API const char* geo_get_version(void) {
@@ -308,7 +530,7 @@ GEO_C_API GeoProjectHandle geo_project_create(void) {
         ExactPredicates::Initialize();
         auto* project = new GeoProjectOpaque();
         SetLastError(GEO_STATUS_OK, "工程上下文创建成功");
-        GEO_LOG_INFO("已创建新的 GeoProjectOpaque 多期工程会话上下文");
+        GEO_LOG_INFO("已创建 GeoProjectOpaque 多期工程会话上下文 (v2.5.0)");
         return project;
     } catch (const std::bad_alloc&) {
         GEO_REPORT_DETAILED_ERROR("C_API", "创建工程会话失败：内存不足");
@@ -613,6 +835,177 @@ GEO_C_API GeoStatus geo_project_load_dat(
     }
 }
 
+GEO_C_API GeoStatus geo_project_load_sjw(
+    GeoProjectHandle handle,
+    int32_t surface_slot,
+    const char* utf8_file_path,
+    double tile_size,
+    GeoSjwImportSummary* out_summary) {
+    if (handle == nullptr || utf8_file_path == nullptr || utf8_file_path[0] == '\0') {
+        return SetLastError(GEO_STATUS_INVALID_ARGUMENT, "参数非法：工程句柄或 SJW 文件路径为空", true, __func__);
+    }
+    if (surface_slot < 0 || IsSystemDerivedSlot(surface_slot)) {
+        return SetLastError(
+            GEO_STATUS_INVALID_ARGUMENT,
+            "非法目标槽位号：不能将 .sjw 导入负槽位或系统放坡保留槽位 (2/3)",
+            true,
+            __func__);
+    }
+
+    try {
+        const double safe_tile = (tile_size > 1.0) ? tile_size : 128.0;
+        const std::filesystem::path fs_path = Utf8ToFilesystemPath(utf8_file_path);
+
+        // 先在读锁下获取当前工程主 RTC 原点快照，以便在锁外执行磁盘内存映射与解析
+        RtcTransform working_rtc;
+        {
+            std::shared_lock<std::shared_mutex> read_lock(handle->rw_mutex);
+            working_rtc = handle->master_rtc;
+        }
+
+        std::vector<SurveyPoint> parsed_points;
+        TiledTinSurface parsed_tin;
+        DatParseStats parsed_dat_stats;
+        SjwImportStats parsed_sjw_stats;
+
+        SjwFileIo sjw_io;
+        const OperationResult import_res = sjw_io.ImportFile(
+            fs_path,
+            working_rtc,
+            safe_tile,
+            parsed_points,
+            parsed_tin,
+            parsed_dat_stats,
+            parsed_sjw_stats);
+        if (!import_res.IsOk()) {
+            return SetLastErrorFromResult(import_res, __func__);
+        }
+
+        // 写锁写入目标槽位；若并发期间另一线程抢先初始化了不同的主 RTC 原点，自动安全修正对齐
+        {
+            std::unique_lock<std::shared_mutex> write_lock(handle->rw_mutex);
+            if (!handle->master_rtc.initialized) {
+                handle->master_rtc = working_rtc;
+                GEO_LOG_INFO(
+                    "已锁定工程全局主 RTC 坐标原点: E=%.1f, N=%.1f, H=%.1f (由 SJW 槽位 %d 初始化)",
+                    handle->master_rtc.origin.x,
+                    handle->master_rtc.origin.y,
+                    handle->master_rtc.origin.z,
+                    surface_slot);
+            } else {
+                const Vec3d rtc_delta = working_rtc.origin - handle->master_rtc.origin;
+                if (rtc_delta.LengthSquared() > 1e-12) {
+                    ShiftPointsToMasterRtc(parsed_points, rtc_delta);
+                    std::vector<TinVertex> shifted_verts = parsed_tin.Vertices();
+                    for (auto& v : shifted_verts) {
+                        v.x += rtc_delta.x;
+                        v.y += rtc_delta.y;
+                        v.z += rtc_delta.z;
+                    }
+                    std::vector<TinTriangle> copied_tris = parsed_tin.Triangles();
+                    const OperationResult fix_res = parsed_tin.BuildFromCustomMesh(
+                        std::move(shifted_verts), std::move(copied_tris), safe_tile);
+                    if (!fix_res.IsOk()) {
+                        return SetLastErrorFromResult(fix_res, __func__);
+                    }
+                    parsed_sjw_stats.rtc_transform = handle->master_rtc;
+                    parsed_sjw_stats.local_bounds.min_pt =
+                        parsed_sjw_stats.global_bounds.min_pt - handle->master_rtc.origin;
+                    parsed_sjw_stats.local_bounds.max_pt =
+                        parsed_sjw_stats.global_bounds.max_pt - handle->master_rtc.origin;
+                    parsed_dat_stats.rtc_transform = handle->master_rtc;
+                    parsed_dat_stats.local_bounds = parsed_sjw_stats.local_bounds;
+                }
+            }
+
+            SurfaceSlotData& slot_data = handle->GetOrCreateSlot(surface_slot);
+            slot_data.ResetDerivedGeometry();
+            slot_data.points = std::move(parsed_points);
+            slot_data.code_dict.assign(1, "");
+            slot_data.dat_stats = parsed_dat_stats;
+            slot_data.rtc_transform = handle->master_rtc;
+            slot_data.tin = std::move(parsed_tin);
+        }
+
+        if (out_summary != nullptr) {
+            out_summary->file_bytes = parsed_sjw_stats.file_bytes;
+            out_summary->raw_triangles_read = parsed_sjw_stats.raw_triangles_read;
+            out_summary->valid_triangles = parsed_sjw_stats.valid_triangles;
+            out_summary->skipped_degenerate_triangles = parsed_sjw_stats.skipped_degenerate_triangles;
+            out_summary->unique_vertices = parsed_sjw_stats.unique_vertices;
+            out_summary->total_tiles = parsed_sjw_stats.total_tiles;
+            out_summary->elapsed_seconds = parsed_sjw_stats.elapsed_seconds;
+
+            out_summary->rtc_origin[0] = parsed_sjw_stats.rtc_transform.origin.x;
+            out_summary->rtc_origin[1] = parsed_sjw_stats.rtc_transform.origin.y;
+            out_summary->rtc_origin[2] = parsed_sjw_stats.rtc_transform.origin.z;
+
+            out_summary->global_min[0] = parsed_sjw_stats.global_bounds.min_pt.x;
+            out_summary->global_min[1] = parsed_sjw_stats.global_bounds.min_pt.y;
+            out_summary->global_min[2] = parsed_sjw_stats.global_bounds.min_pt.z;
+            out_summary->global_max[0] = parsed_sjw_stats.global_bounds.max_pt.x;
+            out_summary->global_max[1] = parsed_sjw_stats.global_bounds.max_pt.y;
+            out_summary->global_max[2] = parsed_sjw_stats.global_bounds.max_pt.z;
+
+            out_summary->local_min[0] = parsed_sjw_stats.local_bounds.min_pt.x;
+            out_summary->local_min[1] = parsed_sjw_stats.local_bounds.min_pt.y;
+            out_summary->local_min[2] = parsed_sjw_stats.local_bounds.min_pt.z;
+            out_summary->local_max[0] = parsed_sjw_stats.local_bounds.max_pt.x;
+            out_summary->local_max[1] = parsed_sjw_stats.local_bounds.max_pt.y;
+            out_summary->local_max[2] = parsed_sjw_stats.local_bounds.max_pt.z;
+        }
+
+        return SetLastError(GEO_STATUS_OK, "SJW 三角网无损导入成功");
+    } catch (const std::bad_alloc&) {
+        GEO_REPORT_DETAILED_ERROR("C_API", "SJW 导入失败：内存分配不足");
+        return SetLastError(GEO_STATUS_OUT_OF_MEMORY, "SJW 导入失败：内存分配不足");
+    } catch (const std::exception& ex) {
+        GEO_REPORT_DETAILED_ERROR("C_API", std::string("SJW 导入异常: ") + ex.what());
+        return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("SJW 导入异常: ") + ex.what());
+    }
+}
+
+GEO_C_API GeoStatus geo_project_export_sjw(
+    GeoProjectHandle handle,
+    int32_t surface_slot,
+    const char* utf8_file_path,
+    GeoSjwExportSummary* out_summary) {
+    if (handle == nullptr || utf8_file_path == nullptr || utf8_file_path[0] == '\0') {
+        return SetLastError(GEO_STATUS_INVALID_ARGUMENT, "参数非法：工程句柄或导出路径为空", true, __func__);
+    }
+    try {
+        std::shared_lock<std::shared_mutex> lock(handle->rw_mutex);
+        const SurfaceSlotData* slot_data = handle->FindSlot(surface_slot);
+        if (slot_data == nullptr || !slot_data->tin.IsValid()) {
+            return SetLastError(
+                GEO_STATUS_EMPTY_DATASET,
+                "目标槽位当前没有可导出的有效三角网数据",
+                true,
+                __func__);
+        }
+
+        SjwFileIo sjw_io;
+        SjwExportStats stats;
+        const std::filesystem::path fs_path = Utf8ToFilesystemPath(utf8_file_path);
+        const OperationResult export_res =
+            sjw_io.ExportFile(fs_path, slot_data->tin, slot_data->rtc_transform, stats);
+        if (!export_res.IsOk()) {
+            return SetLastErrorFromResult(export_res, __func__);
+        }
+
+        if (out_summary != nullptr) {
+            out_summary->exported_triangles = stats.exported_triangles;
+            out_summary->exported_vertices = stats.exported_vertices;
+            out_summary->bytes_written = stats.bytes_written;
+            out_summary->elapsed_seconds = stats.elapsed_seconds;
+        }
+        return SetLastError(GEO_STATUS_OK, "SJW 三角网无损导出成功");
+    } catch (const std::exception& ex) {
+        GEO_REPORT_DETAILED_ERROR("C_API", std::string("SJW 导出异常: ") + ex.what());
+        return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("SJW 导出异常: ") + ex.what());
+    }
+}
+
 GEO_C_API GeoOctreeParams geo_default_octree_params(void) {
     GeoOctreeParams p{};
     p.max_depth = 10;
@@ -815,9 +1208,7 @@ GEO_C_API GeoStatus geo_project_build_tin(
         if (!res.IsOk()) {
             return SetLastErrorFromResult(res, __func__);
         }
-        if (slot_data->editor) {
-            slot_data->editor->ClearHistory();
-        }
+        slot_data->ClearAllHistory();
 
         if (out_summary != nullptr) {
             out_summary->input_points = stats.input_points;
@@ -967,6 +1358,94 @@ GEO_C_API GeoStatus geo_project_fetch_tin_tile_gpu_packet(
     }
 }
 
+GEO_C_API GeoStatus geo_project_select_tin_triangles_frustum(
+    GeoProjectHandle handle,
+    int32_t surface_slot,
+    const double frustum_4_planes[4][4],
+    bool crossing_mode,
+    uint32_t max_results,
+    uint32_t* out_triangle_ids,
+    uint32_t capacity,
+    uint32_t* out_count) {
+    if (handle == nullptr || frustum_4_planes == nullptr || out_count == nullptr) {
+        return SetLastError(
+            GEO_STATUS_INVALID_ARGUMENT,
+            "参数非法：句柄、视锥体选框平面数组或输出数量指针为空",
+            true,
+            __func__);
+    }
+    try {
+        std::shared_lock<std::shared_mutex> lock(handle->rw_mutex);
+        const SurfaceSlotData* slot_data = handle->FindSlot(surface_slot);
+        if (slot_data == nullptr || !slot_data->tin.IsValid()) {
+            *out_count = 0;
+            return SetLastError(GEO_STATUS_OK, "目标槽位暂无有效三角网");
+        }
+
+        std::vector<uint32_t> matched;
+        SelectTinTrianglesInFrustum(
+            slot_data->tin, frustum_4_planes, crossing_mode, max_results, matched);
+
+        *out_count = static_cast<uint32_t>(matched.size());
+        if (out_triangle_ids != nullptr && capacity > 0 && !matched.empty()) {
+            const uint32_t copy_n = (std::min)(capacity, *out_count);
+            std::memcpy(out_triangle_ids, matched.data(), static_cast<size_t>(copy_n) * sizeof(uint32_t));
+        }
+        return SetLastError(GEO_STATUS_OK, "三角网视锥体框选查询完成");
+    } catch (const std::exception& ex) {
+        GEO_REPORT_DETAILED_ERROR("C_API", std::string("三角网框选查询异常: ") + ex.what());
+        return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("三角网框选查询异常: ") + ex.what());
+    }
+}
+
+GEO_C_API GeoStatus geo_project_get_tin_triangles_xyz(
+    GeoProjectHandle handle,
+    int32_t surface_slot,
+    const uint32_t* triangle_ids,
+    uint32_t triangle_count,
+    double* out_xyz_flat,
+    uint32_t xyz_double_capacity,
+    uint32_t* out_valid_triangle_count) {
+    if (handle == nullptr || out_valid_triangle_count == nullptr) {
+        return SetLastError(GEO_STATUS_INVALID_ARGUMENT, "参数非法：句柄或输出数量指针为空", true, __func__);
+    }
+    if (triangle_count == 0 || triangle_ids == nullptr) {
+        *out_valid_triangle_count = 0;
+        return SetLastError(GEO_STATUS_OK, "输入三角形编号列表为空");
+    }
+    try {
+        std::shared_lock<std::shared_mutex> lock(handle->rw_mutex);
+        const SurfaceSlotData* slot_data = handle->FindSlot(surface_slot);
+        if (slot_data == nullptr || !slot_data->tin.IsValid()) {
+            *out_valid_triangle_count = 0;
+            return SetLastError(GEO_STATUS_OK, "目标槽位暂无有效三角网");
+        }
+
+        std::vector<uint32_t> ids(triangle_ids, triangle_ids + triangle_count);
+        std::vector<double> xyz_flat;
+        const uint32_t valid_tris = ExtractTinTrianglesGeometry(slot_data->tin, ids, xyz_flat);
+
+        if (out_xyz_flat == nullptr || xyz_double_capacity == 0) {
+            *out_valid_triangle_count = valid_tris;
+            return SetLastError(GEO_STATUS_OK, "已返回有效三角形数量");
+        }
+
+        const uint32_t max_tris_fit = xyz_double_capacity / 9u;
+        const uint32_t copy_tris = (std::min)(valid_tris, max_tris_fit);
+        if (copy_tris > 0) {
+            std::memcpy(
+                out_xyz_flat,
+                xyz_flat.data(),
+                static_cast<size_t>(copy_tris) * 9u * sizeof(double));
+        }
+        *out_valid_triangle_count = copy_tris;
+        return SetLastError(GEO_STATUS_OK, "提取选中三角形局部三维几何成功");
+    } catch (const std::exception& ex) {
+        GEO_REPORT_DETAILED_ERROR("C_API", std::string("提取三角形坐标异常: ") + ex.what());
+        return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("提取三角形坐标异常: ") + ex.what());
+    }
+}
+
 GEO_C_API GeoStatus geo_project_pick_tin_ray(
     GeoProjectHandle handle,
     int32_t surface_slot,
@@ -1025,8 +1504,11 @@ GEO_C_API GeoStatus geo_project_tin_flip_edge(
         if (slot_data == nullptr || !slot_data->tin.IsValid() || !slot_data->editor) {
             return SetLastError(GEO_STATUS_EMPTY_DATASET, "目标槽位三角网未初始化", true, __func__);
         }
-        return SetLastErrorFromResult(
-            slot_data->editor->FlipEdge(triangle_id, edge_slot, force_flip), __func__);
+        const OperationResult res = slot_data->editor->FlipEdge(triangle_id, edge_slot, force_flip);
+        if (res.IsOk()) {
+            slot_data->RecordEditorDeltaOp("对角线翻转");
+        }
+        return SetLastErrorFromResult(res, __func__);
     } catch (const std::exception& ex) {
         GEO_REPORT_DETAILED_ERROR("C_API", std::string("边翻转操作异常: ") + ex.what());
         return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("边翻转操作异常: ") + ex.what());
@@ -1047,8 +1529,11 @@ GEO_C_API GeoStatus geo_project_tin_modify_vertex_z(
         if (slot_data == nullptr || !slot_data->tin.IsValid() || !slot_data->editor) {
             return SetLastError(GEO_STATUS_EMPTY_DATASET, "目标槽位三角网未初始化", true, __func__);
         }
-        return SetLastErrorFromResult(
-            slot_data->editor->ModifyVertexElevation(vertex_id, new_local_z), __func__);
+        const OperationResult res = slot_data->editor->ModifyVertexElevation(vertex_id, new_local_z);
+        if (res.IsOk()) {
+            slot_data->RecordEditorDeltaOp("修改顶点高程");
+        }
+        return SetLastErrorFromResult(res, __func__);
     } catch (const std::exception& ex) {
         GEO_REPORT_DETAILED_ERROR("C_API", std::string("修改顶点高程异常: ") + ex.what());
         return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("修改顶点高程异常: ") + ex.what());
@@ -1075,9 +1560,12 @@ GEO_C_API GeoStatus geo_project_tin_insert_vertex(
         const uint16_t flags = (code_id != 0)
             ? static_cast<uint16_t>(SurveyPoint::kFlagValid | SurveyPoint::kFlagFeature)
             : SurveyPoint::kFlagValid;
-        return SetLastErrorFromResult(
-            slot_data->editor->InsertVertex(pt, 0, code_id, flags, legalize_delaunay, out_vertex_id),
-            __func__);
+        const OperationResult res = slot_data->editor->InsertVertex(
+            pt, 0, code_id, flags, legalize_delaunay, out_vertex_id);
+        if (res.IsOk()) {
+            slot_data->RecordEditorDeltaOp("插入新顶点");
+        }
+        return SetLastErrorFromResult(res, __func__);
     } catch (const std::exception& ex) {
         GEO_REPORT_DETAILED_ERROR("C_API", std::string("插入顶点异常: ") + ex.what());
         return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("插入顶点异常: ") + ex.what());
@@ -1101,9 +1589,12 @@ GEO_C_API GeoStatus geo_project_tin_insert_breakline(
             return SetLastError(GEO_STATUS_EMPTY_DATASET, "目标槽位三角网未初始化", true, __func__);
         }
         const std::vector<Vec3d> polyline = UnpackVec3Array(xyz_array, point_count);
-        return SetLastErrorFromResult(
-            slot_data->editor->InsertBreakline(polyline, code_id, interpolate_z_from_tin),
-            __func__);
+        const OperationResult res =
+            slot_data->editor->InsertBreakline(polyline, code_id, interpolate_z_from_tin);
+        if (res.IsOk()) {
+            slot_data->RecordEditorDeltaOp("嵌入强制特征线");
+        }
+        return SetLastErrorFromResult(res, __func__);
     } catch (const std::exception& ex) {
         GEO_REPORT_DETAILED_ERROR("C_API", std::string("嵌入特征线异常: ") + ex.what());
         return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("嵌入特征线异常: ") + ex.what());
@@ -1123,10 +1614,93 @@ GEO_C_API GeoStatus geo_project_tin_delete_vertex(
         if (slot_data == nullptr || !slot_data->tin.IsValid() || !slot_data->editor) {
             return SetLastError(GEO_STATUS_EMPTY_DATASET, "目标槽位三角网未初始化", true, __func__);
         }
-        return SetLastErrorFromResult(slot_data->editor->DeleteVertex(vertex_id), __func__);
+        const OperationResult res = slot_data->editor->DeleteVertex(vertex_id);
+        if (res.IsOk()) {
+            slot_data->RecordEditorDeltaOp("删除顶点");
+        }
+        return SetLastErrorFromResult(res, __func__);
     } catch (const std::exception& ex) {
         GEO_REPORT_DETAILED_ERROR("C_API", std::string("删除顶点异常: ") + ex.what());
         return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("删除顶点异常: ") + ex.what());
+    }
+}
+
+GEO_C_API GeoStatus geo_project_tin_delete_triangles(
+    GeoProjectHandle handle,
+    int32_t surface_slot,
+    const uint32_t* triangle_ids,
+    uint32_t triangle_count,
+    uint32_t* out_deleted_count) {
+    if (handle == nullptr || out_deleted_count == nullptr) {
+        return SetLastError(GEO_STATUS_INVALID_ARGUMENT, "参数非法：句柄或输出删除计数指针为空", true, __func__);
+    }
+    if (triangle_ids == nullptr || triangle_count == 0) {
+        *out_deleted_count = 0;
+        return SetLastError(GEO_STATUS_OK, "未指定任何待删除三角形");
+    }
+    try {
+        std::unique_lock<std::shared_mutex> lock(handle->rw_mutex);
+        SurfaceSlotData* slot_data = handle->FindSlotMut(surface_slot);
+        if (slot_data == nullptr || !slot_data->tin.IsValid()) {
+            *out_deleted_count = 0;
+            return SetLastError(GEO_STATUS_EMPTY_DATASET, "目标槽位三角网为空，无法删除三角形", true, __func__);
+        }
+
+        // 删除前捕获完整无损快照以支持 Ctrl+Z 撤销
+        TinMeshSnapshotData before_snap = CaptureTinMeshSnapshot(slot_data->tin);
+        std::vector<uint32_t> id_list(triangle_ids, triangle_ids + triangle_count);
+
+        uint32_t deleted_cnt = 0;
+        const OperationResult res =
+            DeleteTinTrianglesBatch(slot_data->tin, id_list, deleted_cnt);
+        if (!res.IsOk()) {
+            return SetLastErrorFromResult(res, __func__);
+        }
+
+        *out_deleted_count = deleted_cnt;
+        if (deleted_cnt > 0) {
+            TinMeshSnapshotData after_snap = CaptureTinMeshSnapshot(slot_data->tin);
+            slot_data->RecordMeshSnapshotOp(
+                "批量删除 " + std::to_string(deleted_cnt) + " 个三角形",
+                std::move(before_snap),
+                std::move(after_snap));
+        }
+
+        return SetLastError(GEO_STATUS_OK, "批量删除三角网三角形成功");
+    } catch (const std::bad_alloc&) {
+        GEO_REPORT_DETAILED_ERROR("C_API", "批量删除三角形失败：内存分配不足");
+        return SetLastError(GEO_STATUS_OUT_OF_MEMORY, "批量删除三角形失败：内存分配不足");
+    } catch (const std::exception& ex) {
+        GEO_REPORT_DETAILED_ERROR("C_API", std::string("批量删除三角形异常: ") + ex.what());
+        return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("批量删除三角形异常: ") + ex.what());
+    }
+}
+
+GEO_C_API GeoStatus geo_project_tin_clear(
+    GeoProjectHandle handle,
+    int32_t surface_slot) {
+    if (handle == nullptr) {
+        return SetLastError(GEO_STATUS_INVALID_ARGUMENT, "参数非法：工程句柄为空", true, __func__);
+    }
+    try {
+        std::unique_lock<std::shared_mutex> lock(handle->rw_mutex);
+        SurfaceSlotData* slot_data = handle->FindSlotMut(surface_slot);
+        if (slot_data == nullptr || !slot_data->tin.IsValid()) {
+            return SetLastError(GEO_STATUS_OK, "目标槽位三角网已为空");
+        }
+
+        // 清空整幅三角网前保留可逆快照，支持用户按 Ctrl+Z 瞬间恢复整网
+        TinMeshSnapshotData before_snap = CaptureTinMeshSnapshot(slot_data->tin);
+        slot_data->tin.Clear();
+        TinMeshSnapshotData after_snap;
+        slot_data->RecordMeshSnapshotOp(
+            "删除整幅三角网", std::move(before_snap), std::move(after_snap));
+
+        GEO_LOG_INFO("[C_API] 已删除/清空槽位 %d 的整幅三角网（支持撤销恢复）", surface_slot);
+        return SetLastError(GEO_STATUS_OK, "已删除指定槽位的整幅三角网");
+    } catch (const std::exception& ex) {
+        GEO_REPORT_DETAILED_ERROR("C_API", std::string("清空三角网异常: ") + ex.what());
+        return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("清空三角网异常: ") + ex.what());
     }
 }
 
@@ -1146,8 +1720,11 @@ GEO_C_API GeoStatus geo_project_tin_clip_polygon(
             return SetLastError(GEO_STATUS_EMPTY_DATASET, "目标槽位三角网未初始化", true, __func__);
         }
         const std::vector<Vec3d> polygon = UnpackVec3Array(xyz_array, point_count);
-        return SetLastErrorFromResult(
-            slot_data->editor->ClipByPolygon(polygon, keep_inside), __func__);
+        const OperationResult res = slot_data->editor->ClipByPolygon(polygon, keep_inside);
+        if (res.IsOk()) {
+            slot_data->RecordEditorDeltaOp("多边形边界裁剪");
+        }
+        return SetLastErrorFromResult(res, __func__);
     } catch (const std::exception& ex) {
         GEO_REPORT_DETAILED_ERROR("C_API", std::string("多边形裁剪异常: ") + ex.what());
         return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("多边形裁剪异常: ") + ex.what());
@@ -1161,10 +1738,30 @@ GEO_C_API GeoStatus geo_project_tin_undo(GeoProjectHandle handle, int32_t surfac
     try {
         std::unique_lock<std::shared_mutex> lock(handle->rw_mutex);
         SurfaceSlotData* slot_data = handle->FindSlotMut(surface_slot);
-        if (slot_data == nullptr || !slot_data->editor) {
-            return SetLastError(GEO_STATUS_EMPTY_DATASET, "目标槽位未初始化", true, __func__);
+        if (slot_data == nullptr || !slot_data->CanUndo()) {
+            return SetLastError(GEO_STATUS_EMPTY_DATASET, "目标槽位没有可撤销的三角网编辑记录");
         }
-        return SetLastErrorFromResult(slot_data->editor->Undo(), __func__);
+
+        HybridHistoryEntry entry = std::move(slot_data->undo_timeline.back());
+        slot_data->undo_timeline.pop_back();
+
+        OperationResult res = OperationResult::Ok();
+        if (entry.kind == HistoryEntryKind::kEditorDelta) {
+            if (!slot_data->editor || !slot_data->editor->CanUndo()) {
+                return SetLastError(GEO_STATUS_EMPTY_DATASET, "拓扑编辑器撤销栈为空");
+            }
+            res = slot_data->editor->Undo();
+        } else {
+            res = RestoreTinMeshSnapshot(entry.before_mesh, slot_data->tin);
+        }
+
+        if (!res.IsOk()) {
+            slot_data->undo_timeline.push_back(std::move(entry));
+            return SetLastErrorFromResult(res, __func__);
+        }
+
+        slot_data->redo_timeline.push_back(std::move(entry));
+        return SetLastError(GEO_STATUS_OK, "三角网撤销操作成功");
     } catch (const std::exception& ex) {
         GEO_REPORT_DETAILED_ERROR("C_API", std::string("撤销操作异常: ") + ex.what());
         return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("撤销操作异常: ") + ex.what());
@@ -1178,10 +1775,30 @@ GEO_C_API GeoStatus geo_project_tin_redo(GeoProjectHandle handle, int32_t surfac
     try {
         std::unique_lock<std::shared_mutex> lock(handle->rw_mutex);
         SurfaceSlotData* slot_data = handle->FindSlotMut(surface_slot);
-        if (slot_data == nullptr || !slot_data->editor) {
-            return SetLastError(GEO_STATUS_EMPTY_DATASET, "目标槽位未初始化", true, __func__);
+        if (slot_data == nullptr || !slot_data->CanRedo()) {
+            return SetLastError(GEO_STATUS_EMPTY_DATASET, "目标槽位没有可重做的三角网编辑记录");
         }
-        return SetLastErrorFromResult(slot_data->editor->Redo(), __func__);
+
+        HybridHistoryEntry entry = std::move(slot_data->redo_timeline.back());
+        slot_data->redo_timeline.pop_back();
+
+        OperationResult res = OperationResult::Ok();
+        if (entry.kind == HistoryEntryKind::kEditorDelta) {
+            if (!slot_data->editor || !slot_data->editor->CanRedo()) {
+                return SetLastError(GEO_STATUS_EMPTY_DATASET, "拓扑编辑器重做栈为空");
+            }
+            res = slot_data->editor->Redo();
+        } else {
+            res = RestoreTinMeshSnapshot(entry.after_mesh, slot_data->tin);
+        }
+
+        if (!res.IsOk()) {
+            slot_data->redo_timeline.push_back(std::move(entry));
+            return SetLastErrorFromResult(res, __func__);
+        }
+
+        slot_data->undo_timeline.push_back(std::move(entry));
+        return SetLastError(GEO_STATUS_OK, "三角网重做操作成功");
     } catch (const std::exception& ex) {
         GEO_REPORT_DETAILED_ERROR("C_API", std::string("重做操作异常: ") + ex.what());
         return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("重做操作异常: ") + ex.what());
@@ -1199,13 +1816,13 @@ GEO_C_API GeoStatus geo_project_tin_get_history_state(
     try {
         std::shared_lock<std::shared_mutex> lock(handle->rw_mutex);
         const SurfaceSlotData* slot_data = handle->FindSlot(surface_slot);
-        if (slot_data == nullptr || !slot_data->editor) {
+        if (slot_data == nullptr) {
             *out_can_undo = false;
             *out_can_redo = false;
             return SetLastError(GEO_STATUS_OK, "目标槽位暂无编辑历史");
         }
-        *out_can_undo = slot_data->editor->CanUndo();
-        *out_can_redo = slot_data->editor->CanRedo();
+        *out_can_undo = slot_data->CanUndo();
+        *out_can_redo = slot_data->CanRedo();
         return SetLastError(GEO_STATUS_OK, "查询编辑历史状态成功");
     } catch (const std::exception& ex) {
         GEO_REPORT_DETAILED_ERROR("C_API", std::string("查询历史状态异常: ") + ex.what());
@@ -1412,17 +2029,13 @@ GEO_C_API GeoStatus geo_project_compute_slope_grading(
         SurfaceSlotData& design_slot = handle->GetOrCreateSlot(GEO_SURFACE_GRADING_DESIGN_ONLY);
         design_slot.rtc_transform = handle->master_rtc;
         design_slot.tin = std::move(new_design_tin);
-        if (design_slot.editor) {
-            design_slot.editor->ClearHistory();
-        }
+        design_slot.ClearAllHistory();
 
         if (generate_merged_terrain && new_merged_tin.IsValid()) {
             SurfaceSlotData& merged_slot = handle->GetOrCreateSlot(GEO_SURFACE_GRADING_MERGED_TERRAIN);
             merged_slot.rtc_transform = handle->master_rtc;
             merged_slot.tin = std::move(new_merged_tin);
-            if (merged_slot.editor) {
-                merged_slot.editor->ClearHistory();
-            }
+            merged_slot.ClearAllHistory();
         }
 
         const uint32_t dl_count = static_cast<uint32_t>(grading_res.daylight_polyline.size());

@@ -1,11 +1,20 @@
-//! 空间几何内核 `GeoKernelCore` 动态库 FFI 安全封装层
+//! 空间几何内核 `GeoKernelCore` 动态库 FFI 安全封装层 (v2.5.0)
 //!
-//! 设计与企业级健壮性规范：
-//!   1. 所有 `#[repr(C)]` 结构体与 `include/geo_kernel/geo_kernel_c_api.h` 逐字节严格对齐
-//!      （含新增的 `extend_last_stage_to_terrain` 与 `max_extension_height` 放坡自动延长参数）；
-//!   2. 严格同级目录加载策略：仅从当前桌面主程序同级目录装载核心动态链接库；
-//!   3. 绑定 `geo_install_crash_diagnostics` 与 `geo_set_log_callback`，将 C++20 内核的
-//!      断言拦截、SEH 崩溃堆栈及业务错误完整汇聚至宿主控制台与持久化日志。
+//! 企业级健壮性与架构规范：
+//!   1. 【逐字节严格 ABI 对齐】：
+//!      - 全部 `#[repr(C)]` 结构体字段顺序、类型及内存对齐方式与 `include/geo_kernel/geo_kernel_c_api.h`
+//!        (v2.5.0) 保持 100% 严格一致，覆盖 `.dat` 点云、`.sjw` 三角网双向无损读写、视锥体三角形窗选/窗交、
+//!        批量删面、清网以及支持最后一级自动延长至原地面相交的多级放坡参数。
+//!   2. 【同级目录精确装载策略】：
+//!      - 仅从当前主程序可执行文件所在的同级目录加载核心动态链接库（Windows: `GeoKernelCore.dll`，
+//!        macOS: `libGeoKernelCore.dylib`，Linux: `libGeoKernelCore.so`），杜绝跨目录误加载旧版动态库。
+//!   3. 【全链路诊断桥接】：
+//!      - 绑定 `geo_set_log_callback` 与 `geo_install_crash_diagnostics`，将 C++20 几何内核的
+//!        运行日志、Debug CRT 断言拦截与 SEH 崩溃栈回溯统一汇聚至 Rust 宿主控制台与持久化日志文件。
+//!   4. 【安全 RAII 资源管理与两段式缓冲区协议】：
+//!      - `SafeGeoProject` 实现 `Send + Sync + Drop`，析构时自动释放全部原生 C++20 内存；
+//!      - 对变长输出（活跃槽位、八叉树数据包、三角网瓦片包、框选三角形 ID、高亮三维坐标）统一采用
+//!        安全的两段式容量探测协议，杜绝跨语言缓冲区溢出。
 
 use libloading::{Library, Symbol};
 use serde::{Deserialize, Serialize};
@@ -14,6 +23,7 @@ use std::os::raw::{c_char, c_void};
 use std::ptr;
 use std::sync::Arc;
 
+/// 内核执行状态码枚举（与 C ABI `GeoStatus` 数值严格一一对应）
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum GeoStatus {
@@ -30,6 +40,7 @@ pub enum GeoStatus {
     InternalError = 99,
 }
 
+/// `.dat` 点云导入解析参数（与 C ABI `GeoDatLoadParams` 对齐）
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct GeoDatLoadParams {
@@ -41,6 +52,7 @@ pub struct GeoDatLoadParams {
     pub filter_zero_coordinates: bool,
 }
 
+/// `.dat` 点云导入结果统计摘要（与 C ABI `GeoDatSummary` 对齐）
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +72,7 @@ pub struct GeoDatSummary {
     pub local_max: [f64; 3],
 }
 
+/// 点云多级 LOD 八叉树构建参数
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct GeoOctreeParams {
@@ -69,6 +82,7 @@ pub struct GeoOctreeParams {
     pub thread_count: u32,
 }
 
+/// 点云八叉树构建统计摘要
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,6 +94,7 @@ pub struct GeoOctreeSummary {
     pub elapsed_seconds: f64,
 }
 
+/// 空间分块 Delaunay 三角网构建参数
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct GeoTinParams {
@@ -88,6 +103,7 @@ pub struct GeoTinParams {
     pub max_edge_length: f64,
 }
 
+/// 空间分块 Delaunay 三角网构建统计摘要
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,6 +117,37 @@ pub struct GeoTinSummary {
     pub elapsed_seconds: f64,
 }
 
+/// `.sjw` 测绘三角网无损导入结果摘要（与 C ABI `GeoSjwImportSummary` 严格对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoSjwImportSummary {
+    pub file_bytes: u64,
+    pub raw_triangles_read: u64,
+    pub valid_triangles: u64,
+    pub skipped_degenerate_triangles: u64,
+    pub unique_vertices: u64,
+    pub total_tiles: u32,
+    pub elapsed_seconds: f64,
+    pub rtc_origin: [f64; 3],
+    pub global_min: [f64; 3],
+    pub global_max: [f64; 3],
+    pub local_min: [f64; 3],
+    pub local_max: [f64; 3],
+}
+
+/// `.sjw` 测绘三角网无损导出结果摘要（与 C ABI `GeoSjwExportSummary` 严格对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoSjwExportSummary {
+    pub exported_triangles: u64,
+    pub exported_vertices: u64,
+    pub bytes_written: u64,
+    pub elapsed_seconds: f64,
+}
+
+/// 八叉树视锥体 LOD 查询相机参数
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct GeoCameraQuery {
@@ -113,6 +160,7 @@ pub struct GeoCameraQuery {
     pub enable_frustum_culling: bool,
 }
 
+/// 三维射线拾取三角网结果结构体
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +173,7 @@ pub struct GeoRayHitResult {
     pub hit_local_pos: [f64; 3],
 }
 
+/// 两期三角网土方算量结果摘要
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,6 +191,7 @@ pub struct GeoEarthworkSummary {
     pub elapsed_seconds: f64,
 }
 
+/// 单级放坡与马道配置结构体
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,6 +210,7 @@ fn default_max_extension_height() -> f64 {
     500.0
 }
 
+/// 多级放坡整体设计参数结构体（含最后一级边坡自动延长至原地面相交选项）
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,6 +229,7 @@ pub struct GeoGradingParams {
     pub output_tile_size: f64,
 }
 
+/// 多级放坡计算结果摘要
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -205,6 +257,7 @@ pub type GeoLogCallback = Option<
     ),
 >;
 
+/// 动态加载的 C++20 空间几何内核完整 C ABI 函数指针表
 pub struct GeoKernelLib {
     _lib: Library,
     pub geo_get_last_error: unsafe extern "C" fn() -> *const c_char,
@@ -229,6 +282,19 @@ pub struct GeoKernelLib {
         GeoProgressCallback,
         *mut c_void,
         *mut GeoDatSummary,
+    ) -> GeoStatus,
+    pub geo_project_load_sjw: unsafe extern "C" fn(
+        GeoProjectHandle,
+        i32,
+        *const c_char,
+        f64,
+        *mut GeoSjwImportSummary,
+    ) -> GeoStatus,
+    pub geo_project_export_sjw: unsafe extern "C" fn(
+        GeoProjectHandle,
+        i32,
+        *const c_char,
+        *mut GeoSjwExportSummary,
     ) -> GeoStatus,
     pub geo_default_octree_params: unsafe extern "C" fn() -> GeoOctreeParams,
     pub geo_project_build_octree: unsafe extern "C" fn(
@@ -276,6 +342,25 @@ pub struct GeoKernelLib {
         usize,
         *mut usize,
     ) -> GeoStatus,
+    pub geo_project_select_tin_triangles_frustum: unsafe extern "C" fn(
+        GeoProjectHandle,
+        i32,
+        *const [f64; 4],
+        bool,
+        u32,
+        *mut u32,
+        u32,
+        *mut u32,
+    ) -> GeoStatus,
+    pub geo_project_get_tin_triangles_xyz: unsafe extern "C" fn(
+        GeoProjectHandle,
+        i32,
+        *const u32,
+        u32,
+        *mut f64,
+        u32,
+        *mut u32,
+    ) -> GeoStatus,
     pub geo_project_pick_tin_ray: unsafe extern "C" fn(
         GeoProjectHandle,
         i32,
@@ -293,6 +378,9 @@ pub struct GeoKernelLib {
         unsafe extern "C" fn(GeoProjectHandle, i32, *const f64, u32, u16, bool) -> GeoStatus,
     pub geo_project_tin_delete_vertex:
         unsafe extern "C" fn(GeoProjectHandle, i32, u32) -> GeoStatus,
+    pub geo_project_tin_delete_triangles:
+        unsafe extern "C" fn(GeoProjectHandle, i32, *const u32, u32, *mut u32) -> GeoStatus,
+    pub geo_project_tin_clear: unsafe extern "C" fn(GeoProjectHandle, i32) -> GeoStatus,
     pub geo_project_tin_clip_polygon:
         unsafe extern "C" fn(GeoProjectHandle, i32, *const f64, u32, bool) -> GeoStatus,
     pub geo_project_tin_undo: unsafe extern "C" fn(GeoProjectHandle, i32) -> GeoStatus,
@@ -334,6 +422,7 @@ pub struct GeoKernelLib {
 }
 
 impl GeoKernelLib {
+    /// 严格从当前可执行文件同级目录装载核心动态链接库并绑定全部 ABI 符号
     pub fn load_auto<F>(mut log_fn: F) -> Result<Self, String>
     where
         F: FnMut(&str),
@@ -374,7 +463,7 @@ impl GeoKernelLib {
             )
         })?;
 
-        log_fn("核心动态库装载成功，开始绑定全部 C ABI 符号...");
+        log_fn("核心动态库装载成功，开始绑定全部 v2.5.0 C ABI 符号...");
         let bound = unsafe { Self::bind_symbols(lib)? };
         log_fn("C++20 核心动态库全部 ABI 符号绑定完成");
         Ok(bound)
@@ -449,6 +538,25 @@ impl GeoKernelLib {
                     GeoProgressCallback,
                     *mut c_void,
                     *mut GeoDatSummary,
+                ) -> GeoStatus
+            ),
+            geo_project_load_sjw: load_sym!(
+                geo_project_load_sjw,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    i32,
+                    *const c_char,
+                    f64,
+                    *mut GeoSjwImportSummary,
+                ) -> GeoStatus
+            ),
+            geo_project_export_sjw: load_sym!(
+                geo_project_export_sjw,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    i32,
+                    *const c_char,
+                    *mut GeoSjwExportSummary,
                 ) -> GeoStatus
             ),
             geo_default_octree_params: load_sym!(
@@ -529,6 +637,31 @@ impl GeoKernelLib {
                     *mut usize,
                 ) -> GeoStatus
             ),
+            geo_project_select_tin_triangles_frustum: load_sym!(
+                geo_project_select_tin_triangles_frustum,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    i32,
+                    *const [f64; 4],
+                    bool,
+                    u32,
+                    *mut u32,
+                    u32,
+                    *mut u32,
+                ) -> GeoStatus
+            ),
+            geo_project_get_tin_triangles_xyz: load_sym!(
+                geo_project_get_tin_triangles_xyz,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    i32,
+                    *const u32,
+                    u32,
+                    *mut f64,
+                    u32,
+                    *mut u32,
+                ) -> GeoStatus
+            ),
             geo_project_pick_tin_ray: load_sym!(
                 geo_project_pick_tin_ray,
                 unsafe extern "C" fn(
@@ -572,6 +705,20 @@ impl GeoKernelLib {
             geo_project_tin_delete_vertex: load_sym!(
                 geo_project_tin_delete_vertex,
                 unsafe extern "C" fn(GeoProjectHandle, i32, u32) -> GeoStatus
+            ),
+            geo_project_tin_delete_triangles: load_sym!(
+                geo_project_tin_delete_triangles,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    i32,
+                    *const u32,
+                    u32,
+                    *mut u32,
+                ) -> GeoStatus
+            ),
+            geo_project_tin_clear: load_sym!(
+                geo_project_tin_clear,
+                unsafe extern "C" fn(GeoProjectHandle, i32) -> GeoStatus
             ),
             geo_project_tin_clip_polygon: load_sym!(
                 geo_project_tin_clip_polygon,
@@ -669,6 +816,7 @@ impl GeoKernelLib {
     }
 }
 
+/// 线程安全的工程句柄 RAII 包装器
 pub struct SafeGeoProject {
     pub lib: Arc<GeoKernelLib>,
     pub handle: GeoProjectHandle,
@@ -747,6 +895,161 @@ impl SafeGeoProject {
         };
         self.lib.check_status(st)?;
         Ok(summary)
+    }
+
+    /// 无损导入标准 `.sjw` 三角网文件到指定期数槽位
+    pub fn load_sjw(
+        &self,
+        slot: i32,
+        file_path: &str,
+        tile_size: f64,
+    ) -> Result<GeoSjwImportSummary, String> {
+        let c_path = CString::new(file_path).map_err(|_| "SJW 文件路径包含非法空字符".to_string())?;
+        let mut summary = GeoSjwImportSummary::default();
+        let st = unsafe {
+            (self.lib.geo_project_load_sjw)(
+                self.handle,
+                slot,
+                c_path.as_ptr(),
+                tile_size,
+                &mut summary,
+            )
+        };
+        self.lib.check_status(st)?;
+        Ok(summary)
+    }
+
+    /// 将指定槽位的当前三角网无损导出为标准 `.sjw` 文本文件
+    pub fn export_sjw(
+        &self,
+        slot: i32,
+        file_path: &str,
+    ) -> Result<GeoSjwExportSummary, String> {
+        let c_path = CString::new(file_path).map_err(|_| "SJW 导出路径包含非法空字符".to_string())?;
+        let mut summary = GeoSjwExportSummary::default();
+        let st = unsafe {
+            (self.lib.geo_project_export_sjw)(
+                self.handle,
+                slot,
+                c_path.as_ptr(),
+                &mut summary,
+            )
+        };
+        self.lib.check_status(st)?;
+        Ok(summary)
+    }
+
+    /// AutoCAD 窗选/窗交四平面视锥体三角形快速查询（两段式安全内存探测）
+    pub fn select_tin_triangles_frustum(
+        &self,
+        slot: i32,
+        planes: &[[f64; 4]; 4],
+        crossing_mode: bool,
+        max_results: u32,
+    ) -> Result<Vec<u32>, String> {
+        let mut count: u32 = 0;
+        let st1 = unsafe {
+            (self.lib.geo_project_select_tin_triangles_frustum)(
+                self.handle,
+                slot,
+                planes.as_ptr(),
+                crossing_mode,
+                max_results,
+                ptr::null_mut(),
+                0,
+                &mut count,
+            )
+        };
+        self.lib.check_status(st1)?;
+
+        let mut ids = vec![0u32; count as usize];
+        if count > 0 {
+            let st2 = unsafe {
+                (self.lib.geo_project_select_tin_triangles_frustum)(
+                    self.handle,
+                    slot,
+                    planes.as_ptr(),
+                    crossing_mode,
+                    max_results,
+                    ids.as_mut_ptr(),
+                    count,
+                    &mut count,
+                )
+            };
+            self.lib.check_status(st2)?;
+            ids.truncate(count as usize);
+        }
+        Ok(ids)
+    }
+
+    /// 提取选中三角形集合的扁平局部三维坐标（每三角形 9 个 f64，供前端高精度高亮叠加）
+    pub fn get_tin_triangles_xyz(
+        &self,
+        slot: i32,
+        triangle_ids: &[u32],
+    ) -> Result<Vec<f64>, String> {
+        if triangle_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut valid_tris: u32 = 0;
+        let st1 = unsafe {
+            (self.lib.geo_project_get_tin_triangles_xyz)(
+                self.handle,
+                slot,
+                triangle_ids.as_ptr(),
+                triangle_ids.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut valid_tris,
+            )
+        };
+        self.lib.check_status(st1)?;
+        if valid_tris == 0 {
+            return Ok(Vec::new());
+        }
+
+        let total_doubles = (valid_tris as usize) * 9;
+        let mut out_xyz = vec![0.0f64; total_doubles];
+        let mut copied_tris: u32 = 0;
+        let st2 = unsafe {
+            (self.lib.geo_project_get_tin_triangles_xyz)(
+                self.handle,
+                slot,
+                triangle_ids.as_ptr(),
+                triangle_ids.len() as u32,
+                out_xyz.as_mut_ptr(),
+                total_doubles as u32,
+                &mut copied_tris,
+            )
+        };
+        self.lib.check_status(st2)?;
+        out_xyz.truncate((copied_tris as usize) * 9);
+        Ok(out_xyz)
+    }
+
+    /// 批量删除指定三角形集合（自动记录可逆 Undo 快照）
+    pub fn tin_delete_triangles(&self, slot: i32, triangle_ids: &[u32]) -> Result<u32, String> {
+        if triangle_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut deleted_count: u32 = 0;
+        let st = unsafe {
+            (self.lib.geo_project_tin_delete_triangles)(
+                self.handle,
+                slot,
+                triangle_ids.as_ptr(),
+                triangle_ids.len() as u32,
+                &mut deleted_count,
+            )
+        };
+        self.lib.check_status(st)?;
+        Ok(deleted_count)
+    }
+
+    /// 删除/清空指定槽位的整幅三角网（保留点云，并支持 Ctrl+Z 撤销恢复）
+    pub fn tin_clear(&self, slot: i32) -> Result<(), String> {
+        let st = unsafe { (self.lib.geo_project_tin_clear)(self.handle, slot) };
+        self.lib.check_status(st)
     }
 
     pub fn fetch_octree_packet(&self, slot: i32, node_id: u32) -> Result<Vec<u8>, String> {

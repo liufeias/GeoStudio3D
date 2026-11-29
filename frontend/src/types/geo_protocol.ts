@@ -1,14 +1,13 @@
 /**
  * @file geo_protocol.ts
- * @brief 空间几何内核前后端二进制通信协议、多期槽位契约与零拷贝解包工具
- *
- * 版本：2.4.0（同步扩展最后一级边坡自动延长至原地面相交参数）
+ * @brief 空间几何内核前后端二进制通信协议、多期槽位契约与零拷贝解包工具 (v2.5.0)
  *
  * 严格逐字节对齐 C++20 端 `include/geo_kernel/core_types.hpp` 与 `geo_kernel_c_api.h`：
  *   - GpuTilePacketHeader: 固定 96 字节紧凑小端序包头 (Magic = 0x544F4547, "GEOT")
  *   - GpuPointVertex:      固定 16 字节 (float32 x, y, z + uint16 code_id + uint16 flags)
  *   - GpuMeshVertex:       固定 28 字节 (float32 x, y, z, nx, ny, nz + uint16 code_id + uint16 flags)
  *   - IndexBuffer:         紧跟顶点缓冲区之后的 Uint32Array（每 3 个索引组成 1 个 CCW 三角形）
+ *   - 新增 `.sjw` 三角网双向无损导入导出摘要接口 `SjwImportSummary` / `SjwExportSummary`。
  */
 
 export const GPU_PACKET_MAGIC = 0x544f4547; // 小端序 ASCII "GEOT"
@@ -210,6 +209,34 @@ export interface DatSummary {
   localMax: [number, number, number];
 }
 
+/**
+ * `.sjw` 测绘三角网无损导入结果摘要
+ */
+export interface SjwImportSummary {
+  fileBytes: number;
+  rawTrianglesRead: number;
+  validTriangles: number;
+  skippedDegenerateTriangles: number;
+  uniqueVertices: number;
+  totalTiles: number;
+  elapsedSeconds: number;
+  rtcOrigin: [number, number, number];
+  globalMin: [number, number, number];
+  globalMax: [number, number, number];
+  localMin: [number, number, number];
+  localMax: [number, number, number];
+}
+
+/**
+ * `.sjw` 测绘三角网无损导出结果摘要
+ */
+export interface SjwExportSummary {
+  exportedTriangles: number;
+  exportedVertices: number;
+  bytesWritten: number;
+  elapsedSeconds: number;
+}
+
 export interface OctreeSummary {
   totalPoints: number;
   totalNodes: number;
@@ -279,16 +306,12 @@ export interface SlopeStageSpec {
 }
 
 export interface GradingParams {
-  /** 0 = 向外放坡, 1 = 向内放坡 */
   direction: 0 | 1;
-  /** 0 = 自动挖填, -1 = 强制向下, 1 = 强制向上 */
   verticalMode: -1 | 0 | 1;
   useUniformBaseElevation: boolean;
   baseElevation: number;
   autoDaylightToTerrain: boolean;
-  /** 是否允许最后一级边坡按其坡比自动延长直至与原地面相交 */
   extendLastStageToTerrain: boolean;
-  /** 最后一级自动延长的最大安全垂直高差上限（米，默认 500.0） */
   maxExtensionHeight: number;
   capInwardBottom: boolean;
   perimeterSampleStep: number;
@@ -308,12 +331,18 @@ export interface GradingSummary {
   daylightPolyline: Array<[number, number, number]>;
 }
 
+/**
+ * 期数原始数据来源类型：`.dat` 测绘点云 或 `.sjw` 无损三角网
+ */
+export type PeriodSourceFormat = 'dat' | 'sjw';
+
 export interface PeriodRecord {
   slot: SlotId;
   periodIndex: number;
   name: string;
   filePath: string;
   fileName: string;
+  sourceFormat: PeriodSourceFormat;
   colorHex: string;
   showPointCloud: boolean;
   showTin: boolean;

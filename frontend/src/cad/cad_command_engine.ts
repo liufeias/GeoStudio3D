@@ -1,36 +1,20 @@
 /**
  * @file cad_command_engine.ts
- * @brief 企业级 AutoCAD 兼容 PLINE / 3DPOLY 命令引擎、高程采集向导与矢量实体管理器
+ * @brief 企业级 AutoCAD 全兼容命令状态机（SELECT / ERASE / OOPS / POINT / PLINE / 3DPOLY）
  *
- * 完整对标 AutoCAD 工程绘图工作流：
- *   1. `PLINE`（别名 `PL`）二维多段线命令：
- *      - 指定起点 -> 循环指定下一点，支持直线模式与圆弧模式无缝切换：
- *          * `A`：切换至圆弧模式（自动沿上一段终点切方向光滑相切生成实时预览圆弧）
- *          * `L`：在圆弧模式下切回直线模式；在直线模式下触发 AutoCAD“长度(L)”子选项，
- *                 沿上一段方向精确延伸指定长度
- *          * `C`：闭合多段线并结束命令
- *          * `U`：撤销上一个顶点（支持连续回退并恢复前一段切方向）
- *          * `E`：实时修改当前 PLINE 的统一平面大地标高 H
- *          * `Enter / 空格 / 右键`：结束绘制并保存为持久化矢量实体
- *          * `Esc`：随时安全取消当前绘制
- *   2. `3DPOLY`（别名 `3P`）三维多段线命令：
- *      - 指定起点 -> 逐点构建空间三维折线，全面支持三种高程采集策略：
- *          * `tin`（三角网自动采集）：点击任意位置自动贴合指定期数三角网高程
- *          * `uniform`（指定统一高程）：全部节点采用指定大地高程 H
- *          * `manual_step`（逐节点手动/三角网混合采集）：每点击一个平面位置或输入 E,N 后，
- *            自动异步读取该点三角网高程并呼出逐节点采集交互条，用户可直接手输高程，或按 `T` /
- *            点击“采三角网高程”瞬间采用当前三角网高程（亦可现场切换采集源期数）！
- *      - 支持 `C`（闭合）、`U`（放弃）、`E,N,H` 直接三维坐标、`@dE,dN,dH`、`@距离<角度` 与直接距离输入。
- *   3. `PLINE` -> `3DPOLY` 三模式转换引擎 (`convertPlineTo3DPoly`)：
- *      - 自动将 PLINE 中的全部圆弧段按设定步长精确离散为平滑折点；
- *      - 模式 A（统一高程）：一次性赋予统一大地高程 H；
- *      - 模式 B（从三角网数据采集）：支持先按加密步长细分长边，再并行批量调用内核
- *        `queryElevationAt` 精准采样每个节点高程，使转换后的 3DPOLY 紧密贴合三维地形；
- *      - 模式 C（逐节点手动与三角网混合采集）：启动交互式逐节点向导，三维视口同步以高亮球体
- *        指示当前节点，用户可逐点手输高程、单点一键采三角网、回退上一节点或将剩余节点一键全采三角网！
- *   4. AutoCAD 习惯细节全覆盖：
- *      - 空闲时按 `Enter` / `空格` 自动重复执行上一次绘图命令；
- *      - `F8` 实时切换正交锁定，`F3` 实时切换端点/节点/中点对象捕捉 (OSNAP)。
+ * 本次关键缺陷修复与架构加固：
+ *   - 【彻底根治构造期回调重入（Constructor Callback Re-entrancy）崩溃】：
+ *     构造函数不再在对象赋值完成前同步触发 `onPromptChanged` / `onModeFlagsChanged` / `onSelectionChanged`，
+ *     改由宿主完成实例赋值后显式调用 `initialize()` 执行首次状态广播，彻底杜绝宿主引用为 `undefined`
+ *     导致整个应用初始化中止的严重故障。
+ *
+ * 完整对标 AutoCAD 工程绘图与编辑习惯：
+ *   1. `SELECT` (`S` / `SE`) 与先选后删 (Pickfirst) 选择机制：单点选、左→右蓝框窗选 (W)、
+ *      右→左绿框窗交 (C)、ALL、TIN（选中整幅三角网）、L、P、R、A、U 及 Shift 临时移出；
+ *   2. `ERASE` (`E` / `Delete`) 删除与 `OOPS` 恢复：一次性删除选中的高程点、PLINE、3DPOLY、
+ *      三角网单个/批量三角形及整幅三角网；
+ *   3. `POINT` (`PO` / `PT`) 高程点绘制、`PLINE` (`PL`) 二维多段线（直线/圆弧/闭合/放弃/长度/标高）、
+ *      `3DPOLY` (`3P`) 三维多段线及 `PLINE -> 3DPOLY` 三模式高程采集转换。
  */
 
 import { frontendLogger } from '../bridge/kernel_bridge';
@@ -44,25 +28,41 @@ import {
   CadEntityRole,
   CadPolylineEntity,
   CadRubberBandPreview,
+  CadScreenProjector,
+  CadScreenRect,
+  CadSelectionBoxMode,
+  CadSelectionSet,
+  CadSelectionSummary,
   CadSnapResult,
   CadStepElevationRequest,
   CadVertex,
   applyOrthoConstraint2D,
+  cloneSelectionSet,
   computeArcExitTangent,
   computeBulgeFromTangentAndEnd,
+  createEmptySelectionSet,
   densifyPointsForTerrain,
   findOsnapTarget,
+  hitTestCadEntitiesOnScreen,
   parseAutoCadCoordInput,
+  summarizeSelectionSet,
   tessellateBulgeArc,
   tessellateEntityToPoints,
+  testCadEntityInScreenRect,
 } from './cad_types';
 
+/**
+ * 命令行历史单条日志记录
+ */
 export interface CadCommandLogEntry {
   timestamp: string;
   type: 'cmd' | 'info' | 'warn' | 'error';
   text: string;
 }
 
+/**
+ * 命令引擎与外层宿主之间的解耦回调契约
+ */
 export interface CadEngineHostCallbacks {
   getRtcOrigin: () => [number, number, number];
   getActiveTinSlot: () => SlotId | null;
@@ -73,6 +73,19 @@ export interface CadEngineHostCallbacks {
     localX: number,
     localY: number
   ) => Promise<ElevationQueryResult | null>;
+  selectTinTrianglesInScreenRect: (
+    slot: SlotId,
+    rect: CadScreenRect
+  ) => Promise<number[]>;
+  pickTinTriangleAtScreen: (
+    slot: SlotId,
+    screenX: number,
+    screenY: number
+  ) => Promise<number | null>;
+  eraseTinTargets: (
+    trianglesBySlot: Map<SlotId, number[]>,
+    wholeTinSlots: SlotId[]
+  ) => Promise<{ deletedTriangles: number; clearedTins: number }>;
   onLog: (entry: CadCommandLogEntry) => void;
   onPromptChanged: (
     promptText: string,
@@ -85,32 +98,49 @@ export interface CadEngineHostCallbacks {
     entities: readonly CadPolylineEntity[],
     selectedId: string | null
   ) => void;
+  onSelectionChanged: (
+    selection: CadSelectionSet,
+    summary: CadSelectionSummary
+  ) => void;
   onStepElevationPrompt: (req: CadStepElevationRequest | null) => void;
   onFocusVertexChanged: (localPos: [number, number, number] | null) => void;
   onModeFlagsChanged: (flags: {
     ortho: boolean;
     osnap: boolean;
     drawingActive: boolean;
+    selectionCommandActive: boolean;
+    forcedBoxMode: CadSelectionBoxMode | null;
   }) => void;
 }
 
 interface ActiveDrawSession {
   kind: CadEntityKind;
   vertices: CadVertex[];
-  /** PLINE 专用：当前处于直线模式还是圆弧模式 */
   segmentMode: 'line' | 'arc';
-  /** PLINE 直线模式按下 L 后等待用户输入延伸长度 */
   awaitingLengthInput: boolean;
-  /** PLINE 按下 E 后等待用户输入新的统一大地高程 H */
   awaitingPlineElevInput: boolean;
-  /** PLINE 固定局部高程 Z */
   plineLocalZ: number;
-  /** 上一段终点单位切方向（用于圆弧模式相切预览与长度延伸） */
   lastTangentDir: [number, number];
 }
 
-interface PendingDraw3DStepState {
+interface ActiveSelectSession {
+  purpose: 'SELECT' | 'ERASE';
+  subMode: 'add' | 'remove';
+  forcedBoxMode: CadSelectionBoxMode | null;
+  stepHistory: CadSelectionSet[];
+}
+
+interface PendingDraw3DPolyStepState {
   source: 'draw_3dpoly';
+  localX: number;
+  localY: number;
+  sampledTinGlobalZ: number | null;
+  sampledSlot: SlotId | null;
+  suggestedGlobalZ: number;
+}
+
+interface PendingDrawPointStepState {
+  source: 'draw_point';
   localX: number;
   localY: number;
   sampledTinGlobalZ: number | null;
@@ -126,19 +156,18 @@ interface PendingConvertStepState {
   keepOriginal: boolean;
   colorHex: string;
   role: CadEntityRole;
-  /** 离散后的所有二维控制点列表 */
   xyPoints: Array<[number, number]>;
-  /** 已确认的局部高程数组（与 xyPoints 等长） */
   assignedLocalZ: Array<number | null>;
-  /** 当前正在采集高程的节点索引 */
   currentIndex: number;
-  /** 当前节点实时参考采样槽位与结果 */
   tinSlot: SlotId | null;
   sampledTinGlobalZ: number | null;
   suggestedGlobalZ: number;
 }
 
-type StepElevationSession = PendingDraw3DStepState | PendingConvertStepState;
+type StepElevationSession =
+  | PendingDraw3DPolyStepState
+  | PendingDrawPointStepState
+  | PendingConvertStepState;
 
 function formatShortTime(): string {
   const d = new Date();
@@ -152,42 +181,74 @@ export class CadCommandEngine {
   private readonly host: CadEngineHostCallbacks;
 
   private readonly entities: CadPolylineEntity[] = [];
+  private readonly deletedEntitiesUndoStack: CadPolylineEntity[][] = [];
   private selectedEntityId: string | null = null;
   private entitySeq = 1;
 
-  // AutoCAD 经典状态标志
+  private selectionSet: CadSelectionSet = createEmptySelectionSet();
+  private previousSelectionSet: CadSelectionSet = createEmptySelectionSet();
+
   private orthoEnabled = false;
   private osnapEnabled = true;
-  private lastExecutedCommand: 'PLINE' | '3DPOLY' | null = null;
+  private lastExecutedCommand: 'POINT' | 'PLINE' | '3DPOLY' | 'SELECT' | 'ERASE' | null = null;
 
-  // 高程采集默认配置（供 3DPOLY 绘制与 PLINE 标高参考）
   private drawElevationMode: CadElevationMode = 'tin';
   private uniformGlobalZ = 100.0;
   private tinSampleSlot: SlotId | null = null;
 
-  // 当前交互会话状态
   private drawSession: ActiveDrawSession | null = null;
+  private selectSession: ActiveSelectSession | null = null;
   private stepSession: StepElevationSession | null = null;
+
   private lastCursorLocal: [number, number, number] = [0, 0, 0];
   private lastCursorHitTin = false;
   private currentSnap: CadSnapResult | null = null;
+  private initialized = false;
 
+  /**
+   * 纯净无副作用构造：绝不在构造函数期间触发宿主回调，避免宿主成员变量未赋值引发空引用崩溃
+   */
   constructor(host: CadEngineHostCallbacks) {
     this.host = host;
+  }
+
+  /**
+   * 显式初始化广播：在宿主完成全部成员变量赋值及 UI 事件绑定后调用一次，同步首帧命令行与状态栏
+   */
+  public initialize(): void {
+    if (this.initialized) return;
+    this.initialized = true;
     this.emitIdlePrompt();
     this.emitModeFlags();
+    this.emitSelectionChanged();
   }
 
   // ============================================================================
-  // 一、状态查询与全局配置（正交 F8 / 对象捕捉 F3 / 高程采集模式）
+  // 一、状态查询与全局绘图参数配置
   // ============================================================================
 
   isDrawingActive(): boolean {
     return this.drawSession !== null;
   }
 
+  isSelectionCommandActive(): boolean {
+    return this.selectSession !== null;
+  }
+
   isStepElevationActive(): boolean {
     return this.stepSession !== null;
+  }
+
+  getForcedBoxMode(): CadSelectionBoxMode | null {
+    return this.selectSession ? this.selectSession.forcedBoxMode : null;
+  }
+
+  getSelectionSet(): CadSelectionSet {
+    return this.selectionSet;
+  }
+
+  getSelectionSummary(): CadSelectionSummary {
+    return summarizeSelectionSet(this.selectionSet, this.entities);
   }
 
   isOrthoEnabled(): boolean {
@@ -200,7 +261,7 @@ export class CadCommandEngine {
 
   toggleOrtho(): boolean {
     this.orthoEnabled = !this.orthoEnabled;
-    this.log('info', `正交模式 (F8): ${this.orthoEnabled ? '已开启 <正交 开>' : '已关闭 <正交 关>'}`);
+    this.log('info', `正交模式 (F8): ${this.orthoEnabled ? '<正交 开>' : '<正交 关>'}`);
     this.emitModeFlags();
     this.rebuildAndEmitPreview();
     return this.orthoEnabled;
@@ -212,7 +273,7 @@ export class CadCommandEngine {
       this.currentSnap = null;
       this.host.onSnapChanged(null);
     }
-    this.log('info', `对象捕捉 (F3): ${this.osnapEnabled ? '已开启 <对象捕捉 开>' : '已关闭 <对象捕捉 关>'}`);
+    this.log('info', `对象捕捉 (F3): ${this.osnapEnabled ? '<对象捕捉 开>' : '<对象捕捉 关>'}`);
     this.emitModeFlags();
     this.rebuildAndEmitPreview();
     return this.osnapEnabled;
@@ -225,7 +286,7 @@ export class CadCommandEngine {
       uniform: '指定统一高程',
       manual_step: '逐节点手动输入（支持单点采三角网高程）',
     };
-    this.log('info', `3DPOLY 高程采集模式已切换为: ${labelMap[mode]}`);
+    this.log('info', `高程采集模式已切换为: ${labelMap[mode]}`);
     this.refreshActivePrompt();
   }
 
@@ -259,8 +320,26 @@ export class CadCommandEngine {
   }
 
   // ============================================================================
-  // 二、启动与中止 AutoCAD 命令 (PLINE / 3DPOLY)
+  // 二、启动与取消 AutoCAD 标准命令 (POINT / PLINE / 3DPOLY / SELECT / ERASE / OOPS)
   // ============================================================================
+
+  startPointCommand(): void {
+    this.cancelActiveCommand(true);
+    this.drawSession = {
+      kind: 'POINT',
+      vertices: [],
+      segmentMode: 'line',
+      awaitingLengthInput: false,
+      awaitingPlineElevInput: false,
+      plineLocalZ: this.host.getFallbackLocalZ(),
+      lastTangentDir: [1.0, 0.0],
+    };
+    this.lastExecutedCommand = 'POINT';
+    this.log('cmd', '命令: POINT (绘制三维高程点 — 连续点击落点，Enter/Esc 结束)');
+    this.emitModeFlags();
+    this.refreshActivePrompt();
+    this.rebuildAndEmitPreview();
+  }
 
   startPlineCommand(): void {
     this.cancelActiveCommand(true);
@@ -312,9 +391,86 @@ export class CadCommandEngine {
     this.rebuildAndEmitPreview();
   }
 
+  startSelectCommand(): void {
+    this.cancelActiveCommand(true);
+    this.selectSession = {
+      purpose: 'SELECT',
+      subMode: 'add',
+      forcedBoxMode: null,
+      stepHistory: [cloneSelectionSet(this.selectionSet)],
+    };
+    this.lastExecutedCommand = 'SELECT';
+    this.log(
+      'cmd',
+      '命令: SELECT (选择高程点/PLINE/3DPOLY/三角形/三角网；左→右蓝框窗选，右→左绿框窗交，Enter 确认)'
+    );
+    this.emitModeFlags();
+    this.refreshActivePrompt();
+  }
+
+  async startEraseCommand(): Promise<void> {
+    this.lastExecutedCommand = 'ERASE';
+    const currentSum = this.getSelectionSummary();
+    if (!this.drawSession && !this.selectSession && currentSum.totalCount > 0) {
+      this.log('cmd', `命令: ERASE (发现预选集共 ${currentSum.totalCount} 个对象，立即执行删除)`);
+      await this.executeEraseOnCurrentSelection();
+      return;
+    }
+
+    this.cancelActiveCommand(true);
+    this.selectSession = {
+      purpose: 'ERASE',
+      subMode: 'add',
+      forcedBoxMode: null,
+      stepHistory: [cloneSelectionSet(this.selectionSet)],
+    };
+    this.log('cmd', '命令: ERASE — 请选择要删除的对象（高程点/PLINE/3DPOLY/三角形/整网），Enter 确认删除');
+    this.emitModeFlags();
+    this.refreshActivePrompt();
+  }
+
+  executeOopsCommand(): void {
+    if (this.deletedEntitiesUndoStack.length === 0) {
+      this.log('warn', 'OOPS: 没有可恢复的已删除高程点或多段线对象');
+      return;
+    }
+    const restored = this.deletedEntitiesUndoStack.pop();
+    if (!restored || restored.length === 0) {
+      return;
+    }
+    for (const ent of restored) {
+      this.entities.push(ent);
+    }
+    this.selectedEntityId = restored[restored.length - 1].id;
+    this.emitEntitiesChanged();
+    this.log('info', `OOPS: 已恢复最近删除的 ${restored.length} 个 CAD 矢量对象`);
+  }
+
+  clearSelection(silent = false): void {
+    const prevSum = this.getSelectionSummary();
+    if (prevSum.totalCount > 0) {
+      this.previousSelectionSet = cloneSelectionSet(this.selectionSet);
+    }
+    this.selectionSet = createEmptySelectionSet();
+    this.emitSelectionChanged();
+    if (!silent && prevSum.totalCount > 0) {
+      this.log('info', '已清空当前选择集');
+    }
+  }
+
   cancelActiveCommand(silent = false): void {
-    const hadAnything = this.drawSession !== null || this.stepSession !== null;
+    const hadSession =
+      this.drawSession !== null || this.selectSession !== null || this.stepSession !== null;
+    const hadSelection = this.getSelectionSummary().totalCount > 0;
+
+    if (this.selectSession && this.selectSession.purpose === 'ERASE') {
+      this.clearSelection(true);
+    } else if (!hadSession && hadSelection && !silent) {
+      this.clearSelection(false);
+    }
+
     this.drawSession = null;
+    this.selectSession = null;
     this.stepSession = null;
     this.currentSnap = null;
 
@@ -325,7 +481,7 @@ export class CadCommandEngine {
     this.emitModeFlags();
     this.emitIdlePrompt();
 
-    if (hadAnything && !silent) {
+    if (hadSession && !silent) {
       this.log('warn', '*取消*');
     }
   }
@@ -337,10 +493,10 @@ export class CadCommandEngine {
   async executeCommandText(rawInput: string): Promise<void> {
     const trimmed = rawInput.trim();
 
-    // 1. 若当前正在等待逐节点手动输入高程（支持直接在命令行敲数值或敲 T 采三角网）
-    if (this.stepSession !== null) {
+    const activeStep = this.stepSession;
+    if (activeStep !== null) {
       if (trimmed.length === 0) {
-        await this.submitStepElevation(this.stepSession.suggestedGlobalZ);
+        await this.submitStepElevation(activeStep.suggestedGlobalZ);
         return;
       }
       const upper = trimmed.toUpperCase();
@@ -363,12 +519,11 @@ export class CadCommandEngine {
       if (Number.isFinite(parsedVal)) {
         await this.submitStepElevation(parsedVal);
       } else {
-        this.log('warn', `无效的高程输入 "${trimmed}"，请输入数字或输入 T 采集三角网高程`);
+        this.log('warn', `无效的高程输入 "${trimmed}"，请输入数字或按 T 采集三角网高程`);
       }
       return;
     }
 
-    // 2. 空输入（回车或空格）：空闲时重复上次命令；绘制中结束并提交实体
     if (trimmed.length === 0) {
       await this.handleEnterOrSpace();
       return;
@@ -376,13 +531,37 @@ export class CadCommandEngine {
 
     const upper = trimmed.toUpperCase();
 
-    // 3. 全局命令识别（任何时刻均可直接键入新命令或状态开关）
     if (upper === 'PLINE' || upper === 'PL') {
       this.startPlineCommand();
       return;
     }
     if (upper === '3DPOLY' || upper === '3P') {
       this.start3DPolyCommand();
+      return;
+    }
+    if (upper === 'POINT' || upper === 'PO' || upper === 'PT') {
+      this.startPointCommand();
+      return;
+    }
+    if (
+      upper === 'SELECT' ||
+      upper === 'SE' ||
+      (upper === 'S' && !this.drawSession && !this.selectSession)
+    ) {
+      this.startSelectCommand();
+      return;
+    }
+    if (
+      upper === 'ERASE' ||
+      upper === 'DEL' ||
+      upper === 'DELETE' ||
+      (upper === 'E' && !this.drawSession && !this.selectSession)
+    ) {
+      await this.startEraseCommand();
+      return;
+    }
+    if (upper === 'OOPS') {
+      this.executeOopsCommand();
       return;
     }
     if (upper === 'ORTHO' || upper === 'F8') {
@@ -398,42 +577,42 @@ export class CadCommandEngine {
       return;
     }
 
-    // 4. 若当前未启动绘图命令
+    if (this.selectSession !== null) {
+      await this.handleSelectSessionKeyword(upper);
+      return;
+    }
+
     if (!this.drawSession) {
       this.log(
         'warn',
-        `未知命令 "${trimmed}"。可用命令: PLINE (PL)、3DPOLY (3P)、ORTHO (F8)、OSNAP (F3)`
+        `未知命令 "${trimmed}"。可用命令: SELECT(S)、ERASE(E)、POINT(PO)、PLINE(PL)、3DPOLY(3P)、OOPS`
       );
       return;
     }
 
     const sess = this.drawSession;
 
-    // 5. 处理 PLINE 子状态：等待输入标高 E
     if (sess.awaitingPlineElevInput) {
       const h = Number.parseFloat(trimmed);
       if (!Number.isFinite(h)) {
-        this.log('warn', `标高数值非法: "${trimmed}"，请重新输入有效大地高程 H`);
+        this.log('warn', `标高数值非法: "${trimmed}"`);
         return;
       }
       const rtc = this.host.getRtcOrigin();
       sess.plineLocalZ = h - rtc[2];
       this.uniformGlobalZ = h;
-      for (const v of sess.vertices) {
-        v.z = sess.plineLocalZ;
-      }
+      for (const v of sess.vertices) v.z = sess.plineLocalZ;
       sess.awaitingPlineElevInput = false;
-      this.log('info', `已将当前 PLINE 统一平面标高设为 H = ${h.toFixed(3)} m`);
+      this.log('info', `当前 PLINE 统一平面标高已设为 H = ${h.toFixed(3)} m`);
       this.refreshActivePrompt();
       this.rebuildAndEmitPreview();
       return;
     }
 
-    // 6. 处理 PLINE 子状态：直线模式下等待输入延伸长度 L
     if (sess.awaitingLengthInput) {
       const len = Number.parseFloat(trimmed);
       if (!Number.isFinite(len) || len <= 1e-6) {
-        this.log('warn', `长度必须为大于 0 的实数，收到: "${trimmed}"`);
+        this.log('warn', `延伸长度必须为正实数，收到: "${trimmed}"`);
         return;
       }
       sess.awaitingLengthInput = false;
@@ -447,14 +626,13 @@ export class CadCommandEngine {
       return;
     }
 
-    // 7. 处理绘图会话内的 AutoCAD 经典关键字选项
     if (upper === 'A' || upper === 'ARC') {
       if (sess.kind === 'PLINE') {
         if (sess.vertices.length === 0) {
           this.log('warn', '请先指定 PLINE 起点后再切换至圆弧模式');
         } else {
           sess.segmentMode = 'arc';
-          this.log('cmd', '选项: 圆弧(A) — 自动沿上一段切线方向绘制圆弧');
+          this.log('cmd', '选项: 圆弧(A)');
           this.refreshActivePrompt();
           this.rebuildAndEmitPreview();
         }
@@ -466,7 +644,7 @@ export class CadCommandEngine {
       if (sess.kind === 'PLINE') {
         if (sess.segmentMode === 'arc') {
           sess.segmentMode = 'line';
-          this.log('cmd', '选项: 直线(L) — 已切换回直线段绘制模式');
+          this.log('cmd', '选项: 直线(L)');
           this.refreshActivePrompt();
           this.rebuildAndEmitPreview();
           return;
@@ -495,11 +673,12 @@ export class CadCommandEngine {
     }
 
     if (upper === 'C' || upper === 'CLOSE') {
-      this.finishDrawSession(true);
+      if (sess.kind !== 'POINT') {
+        this.finishDrawSession(true);
+      }
       return;
     }
 
-    // 8. 尝试按 AutoCAD 坐标/距离语法解析输入
     const rtc = this.host.getRtcOrigin();
     const lastVert =
       sess.vertices.length > 0 ? sess.vertices[sess.vertices.length - 1] : null;
@@ -517,11 +696,10 @@ export class CadCommandEngine {
     }
 
     if (parsed.kind === 'distance') {
-      if (!lastPt) {
-        this.log('warn', '直接距离输入需要先指定至少一个起点');
+      if (!lastPt || sess.kind === 'POINT') {
+        this.log('warn', '直接距离输入需要先指定多段线起点');
         return;
       }
-      // 计算当前光标方向（已自动结合 F8 正交约束）
       const constrainedCursor = this.resolveConstrainedCursor(this.lastCursorLocal);
       const dx = constrainedCursor[0] - lastPt[0];
       const dy = constrainedCursor[1] - lastPt[1];
@@ -533,7 +711,7 @@ export class CadCommandEngine {
         lastPt[1] + dirY * parsed.distance,
         sess.kind === 'PLINE' ? sess.plineLocalZ : lastPt[2],
       ];
-      this.log('cmd', `直接距离: 沿当前光标方向延伸 ${parsed.distance.toFixed(3)} m`);
+      this.log('cmd', `直接距离: 延伸 ${parsed.distance.toFixed(3)} m`);
       await this.commitNextPoint(targetPt, false, false);
       return;
     }
@@ -559,6 +737,26 @@ export class CadCommandEngine {
       await this.submitStepElevation(this.stepSession.suggestedGlobalZ);
       return;
     }
+    if (this.selectSession !== null) {
+      const purpose = this.selectSession.purpose;
+      const sum = this.getSelectionSummary();
+      this.selectSession = null;
+      this.emitModeFlags();
+      if (purpose === 'ERASE') {
+        if (sum.totalCount > 0) {
+          await this.executeEraseOnCurrentSelection();
+        } else {
+          this.log('warn', 'ERASE: 未选择任何对象，操作已结束');
+        }
+      } else {
+        if (sum.totalCount > 0) {
+          this.previousSelectionSet = cloneSelectionSet(this.selectionSet);
+        }
+        this.log('info', `SELECT 完成: 当前共选中 ${this.formatSelectionBrief(sum)}`);
+      }
+      this.emitIdlePrompt();
+      return;
+    }
     if (this.drawSession !== null) {
       if (this.drawSession.awaitingLengthInput || this.drawSession.awaitingPlineElevInput) {
         this.drawSession.awaitingLengthInput = false;
@@ -566,19 +764,383 @@ export class CadCommandEngine {
         this.refreshActivePrompt();
         return;
       }
+      if (this.drawSession.kind === 'POINT') {
+        this.cancelActiveCommand(true);
+        this.log('info', '高程点绘制命令已结束');
+        return;
+      }
       this.finishDrawSession(false);
       return;
     }
-    // 空闲状态按 Enter / Space：像 AutoCAD 一样自动重复上次命令
-    if (this.lastExecutedCommand === 'PLINE') {
-      this.startPlineCommand();
-    } else if (this.lastExecutedCommand === '3DPOLY') {
-      this.start3DPolyCommand();
-    }
+
+    if (this.lastExecutedCommand === 'PLINE') this.startPlineCommand();
+    else if (this.lastExecutedCommand === '3DPOLY') this.start3DPolyCommand();
+    else if (this.lastExecutedCommand === 'POINT') this.startPointCommand();
+    else if (this.lastExecutedCommand === 'SELECT') this.startSelectCommand();
+    else if (this.lastExecutedCommand === 'ERASE') await this.startEraseCommand();
   }
 
   // ============================================================================
-  // 四、三维视口鼠标实时移动（橡皮筋与对象捕捉）与左/右键点击交互
+  // 四、AutoCAD SELECT / ERASE 选择集交互核心
+  // ============================================================================
+
+  private async handleSelectSessionKeyword(upper: string): Promise<void> {
+    const sel = this.selectSession;
+    if (!sel) return;
+
+    if (upper === 'W' || upper === 'WINDOW') {
+      sel.forcedBoxMode = 'window';
+      this.log('cmd', '选框模式锁定为: 窗口(W) — 蓝框完全包含对象');
+      this.emitModeFlags();
+      this.refreshActivePrompt();
+      return;
+    }
+    if (upper === 'C' || upper === 'CROSSING') {
+      sel.forcedBoxMode = 'crossing';
+      this.log('cmd', '选框模式锁定为: 窗交(C) — 绿框相交即选中');
+      this.emitModeFlags();
+      this.refreshActivePrompt();
+      return;
+    }
+    if (upper === 'R' || upper === 'REMOVE') {
+      sel.subMode = 'remove';
+      this.log('cmd', '切换为: 移出(R) 模式 — 点选或框选对象将从选择集中移出');
+      this.refreshActivePrompt();
+      return;
+    }
+    if (upper === 'A' || upper === 'ADD') {
+      sel.subMode = 'add';
+      this.log('cmd', '切换为: 添加(A) 模式 — 点选或框选对象将加入选择集');
+      this.refreshActivePrompt();
+      return;
+    }
+    if (upper === 'U' || upper === 'UNDO') {
+      if (sel.stepHistory.length > 1) {
+        sel.stepHistory.pop();
+        this.selectionSet = cloneSelectionSet(sel.stepHistory[sel.stepHistory.length - 1]);
+        this.emitSelectionChanged();
+        const sum = this.getSelectionSummary();
+        this.log('info', `已放弃上一次选择操作，当前选集: ${this.formatSelectionBrief(sum)}`);
+        this.refreshActivePrompt();
+      } else {
+        this.log('warn', '本次选择会话没有可回退的上一步选择');
+      }
+      return;
+    }
+    if (upper === 'ALL') {
+      this.pushSelectionHistorySnapshot();
+      const removeMode = sel.subMode === 'remove';
+      let changed = 0;
+      for (const ent of this.entities) {
+        if (!ent.visible) continue;
+        if (removeMode) {
+          if (this.selectionSet.entityIds.delete(ent.id)) ++changed;
+        } else if (!this.selectionSet.entityIds.has(ent.id)) {
+          this.selectionSet.entityIds.add(ent.id);
+          ++changed;
+        }
+      }
+      this.emitSelectionChanged();
+      this.log(
+        'info',
+        `${removeMode ? '移出' : '全选'}可见矢量对象 ${changed} 个，总计: ${this.formatSelectionBrief(this.getSelectionSummary())}`
+      );
+      this.refreshActivePrompt();
+      return;
+    }
+    if (upper === 'L' || upper === 'LAST') {
+      const lastVisible = [...this.entities].reverse().find((e) => e.visible);
+      if (!lastVisible) {
+        this.log('warn', '没有可选择的最新矢量对象 (Last)');
+        return;
+      }
+      this.pushSelectionHistorySnapshot();
+      if (sel.subMode === 'remove') {
+        this.selectionSet.entityIds.delete(lastVisible.id);
+      } else {
+        this.selectionSet.entityIds.add(lastVisible.id);
+        this.selectedEntityId = lastVisible.id;
+      }
+      this.emitSelectionChanged();
+      this.emitEntitiesChanged();
+      this.log('info', `已选择最新对象 [${lastVisible.name}]`);
+      this.refreshActivePrompt();
+      return;
+    }
+    if (upper === 'P' || upper === 'PREVIOUS') {
+      const prevSum = summarizeSelectionSet(this.previousSelectionSet, this.entities);
+      if (prevSum.totalCount === 0) {
+        this.log('warn', '没有可用的前一个选择集 (Previous)');
+        return;
+      }
+      this.pushSelectionHistorySnapshot();
+      const removeMode = sel.subMode === 'remove';
+      this.mergeSelectionSet(this.previousSelectionSet, removeMode);
+      this.emitSelectionChanged();
+      this.log(
+        'info',
+        `已${removeMode ? '移出' : '恢复'}前一个选择集 (${prevSum.totalCount} 个对象)`
+      );
+      this.refreshActivePrompt();
+      return;
+    }
+    if (upper === 'TIN' || upper === 'SURFACE') {
+      const slot = this.host.getActiveTinSlot();
+      if (slot === null) {
+        this.log('warn', '当前没有激活的编辑期三角网可供选择');
+        return;
+      }
+      this.pushSelectionHistorySnapshot();
+      if (sel.subMode === 'remove') {
+        this.selectionSet.wholeTinSlots.delete(slot);
+        this.log('info', `已从选择集中移出整幅三角网 (槽位 ${slot})`);
+      } else {
+        this.selectionSet.wholeTinSlots.add(slot);
+        this.selectionSet.tinTrianglesBySlot.delete(slot);
+        this.log('info', `已选中当前编辑期整幅三角网 (槽位 ${slot})，按 Enter 执行 ERASE 可整网删除`);
+      }
+      this.emitSelectionChanged();
+      this.refreshActivePrompt();
+      return;
+    }
+
+    this.log(
+      'warn',
+      `无效的选择选项 "${upper}"。可用关键字: W(窗口)、C(窗交)、ALL(全部)、L(上一个)、P(前一次)、R(移出)、A(添加)、U(放弃)、TIN(整幅三角网)`
+    );
+  }
+
+  async handleSelectionPointClick(
+    screenX: number,
+    screenY: number,
+    project: CadScreenProjector,
+    shiftPressed: boolean
+  ): Promise<boolean> {
+    const removeMode =
+      this.selectSession !== null
+        ? this.selectSession.subMode === 'remove' || shiftPressed
+        : shiftPressed;
+
+    const hitEntity = hitTestCadEntitiesOnScreen(screenX, screenY, this.entities, project, 11.0);
+    if (hitEntity) {
+      this.pushSelectionHistorySnapshot();
+      if (removeMode) {
+        this.selectionSet.entityIds.delete(hitEntity.id);
+        this.log('info', `移出选择: [${hitEntity.name}] (${hitEntity.kind})`);
+      } else {
+        this.selectionSet.entityIds.add(hitEntity.id);
+        this.selectedEntityId = hitEntity.id;
+        this.log('info', `选中对象: [${hitEntity.name}] (${hitEntity.kind})`);
+      }
+      this.emitSelectionChanged();
+      this.emitEntitiesChanged();
+      this.refreshActivePrompt();
+      return true;
+    }
+
+    const activeSlot = this.host.getActiveTinSlot();
+    if (activeSlot !== null) {
+      const triId = await this.host.pickTinTriangleAtScreen(activeSlot, screenX, screenY);
+      if (triId !== null) {
+        this.pushSelectionHistorySnapshot();
+        let triSet = this.selectionSet.tinTrianglesBySlot.get(activeSlot);
+        if (!triSet) {
+          triSet = new Set<number>();
+          this.selectionSet.tinTrianglesBySlot.set(activeSlot, triSet);
+        }
+        if (removeMode) {
+          triSet.delete(triId);
+          if (triSet.size === 0) this.selectionSet.tinTrianglesBySlot.delete(activeSlot);
+          this.log('info', `移出选择: 槽位 ${activeSlot} 三角形 #${triId}`);
+        } else {
+          triSet.add(triId);
+          this.log(
+            'info',
+            `选中三角形: 槽位 ${activeSlot} #${triId}（当前共选 ${this.formatSelectionBrief(this.getSelectionSummary())}）`
+          );
+        }
+        this.emitSelectionChanged();
+        this.refreshActivePrompt();
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  async handleSelectionBoxComplete(
+    rawRect: CadScreenRect,
+    project: CadScreenProjector,
+    shiftPressed: boolean
+  ): Promise<void> {
+    const effectiveRect: CadScreenRect = {
+      ...rawRect,
+      mode: this.selectSession?.forcedBoxMode ?? rawRect.mode,
+    };
+    if (this.selectSession && this.selectSession.forcedBoxMode !== null) {
+      this.selectSession.forcedBoxMode = null;
+      this.emitModeFlags();
+    }
+
+    const removeMode =
+      this.selectSession !== null
+        ? this.selectSession.subMode === 'remove' || shiftPressed
+        : shiftPressed;
+
+    this.pushSelectionHistorySnapshot();
+
+    let matchedCadCount = 0;
+    for (const ent of this.entities) {
+      if (testCadEntityInScreenRect(ent, effectiveRect, project)) {
+        if (removeMode) {
+          if (this.selectionSet.entityIds.delete(ent.id)) ++matchedCadCount;
+        } else {
+          if (!this.selectionSet.entityIds.has(ent.id)) ++matchedCadCount;
+          this.selectionSet.entityIds.add(ent.id);
+          this.selectedEntityId = ent.id;
+        }
+      }
+    }
+
+    let matchedTriCount = 0;
+    const activeSlot = this.host.getActiveTinSlot();
+    if (activeSlot !== null) {
+      const triIds = await this.host.selectTinTrianglesInScreenRect(activeSlot, effectiveRect);
+      if (triIds.length > 0) {
+        let triSet = this.selectionSet.tinTrianglesBySlot.get(activeSlot);
+        if (!triSet && !removeMode) {
+          triSet = new Set<number>();
+          this.selectionSet.tinTrianglesBySlot.set(activeSlot, triSet);
+        }
+        if (triSet) {
+          for (const tid of triIds) {
+            if (removeMode) {
+              if (triSet.delete(tid)) ++matchedTriCount;
+            } else {
+              if (!triSet.has(tid)) ++matchedTriCount;
+              triSet.add(tid);
+            }
+          }
+          if (triSet.size === 0) {
+            this.selectionSet.tinTrianglesBySlot.delete(activeSlot);
+          }
+        }
+      }
+    }
+
+    this.emitSelectionChanged();
+    this.emitEntitiesChanged();
+
+    const modeName = effectiveRect.mode === 'window' ? '窗选(蓝框)' : '窗交(绿框)';
+    const sum = this.getSelectionSummary();
+    this.log(
+      'info',
+      `${modeName}${removeMode ? '移出' : '找到'} ${matchedCadCount} 个矢量对象、${matchedTriCount} 个三角形 | 当前选集: ${this.formatSelectionBrief(sum)}`
+    );
+    this.refreshActivePrompt();
+  }
+
+  async executeEraseOnCurrentSelection(): Promise<void> {
+    const sum = this.getSelectionSummary();
+    if (sum.totalCount === 0) {
+      this.log('warn', 'ERASE: 当前没有选中的对象');
+      return;
+    }
+
+    const deletedCadBatch: CadPolylineEntity[] = [];
+    if (this.selectionSet.entityIds.size > 0) {
+      for (let i = this.entities.length - 1; i >= 0; --i) {
+        if (this.selectionSet.entityIds.has(this.entities[i].id)) {
+          deletedCadBatch.push(this.entities[i]);
+          this.entities.splice(i, 1);
+        }
+      }
+      if (deletedCadBatch.length > 0) {
+        deletedCadBatch.reverse();
+        this.deletedEntitiesUndoStack.push(deletedCadBatch);
+        if (this.deletedEntitiesUndoStack.length > 32) {
+          this.deletedEntitiesUndoStack.shift();
+        }
+      }
+      if (
+        this.selectedEntityId &&
+        !this.entities.some((e) => e.id === this.selectedEntityId)
+      ) {
+        this.selectedEntityId = this.entities.length > 0 ? this.entities[0].id : null;
+      }
+    }
+
+    const triMap = new Map<SlotId, number[]>();
+    for (const [slot, set] of this.selectionSet.tinTrianglesBySlot.entries()) {
+      if (!this.selectionSet.wholeTinSlots.has(slot) && set.size > 0) {
+        triMap.set(slot, Array.from(set));
+      }
+    }
+    const wholeSlots = Array.from(this.selectionSet.wholeTinSlots);
+
+    let tinRes = { deletedTriangles: 0, clearedTins: 0 };
+    if (triMap.size > 0 || wholeSlots.length > 0) {
+      tinRes = await this.host.eraseTinTargets(triMap, wholeSlots);
+    }
+
+    this.previousSelectionSet = createEmptySelectionSet();
+    this.selectionSet = createEmptySelectionSet();
+    this.emitSelectionChanged();
+    this.emitEntitiesChanged();
+
+    const parts: string[] = [];
+    if (deletedCadBatch.length > 0) parts.push(`${deletedCadBatch.length} 个矢量对象 (可键入 OOPS 恢复)`);
+    if (tinRes.deletedTriangles > 0) parts.push(`${tinRes.deletedTriangles} 个三角形 (可 Ctrl+Z 撤销)`);
+    if (tinRes.clearedTins > 0) parts.push(`${tinRes.clearedTins} 幅完整三角网 (可 Ctrl+Z 撤销)`);
+    this.log('info', `ERASE 删除完成: ${parts.join('、')}`);
+  }
+
+  private pushSelectionHistorySnapshot(): void {
+    if (!this.selectSession) return;
+    this.selectSession.stepHistory.push(cloneSelectionSet(this.selectionSet));
+    if (this.selectSession.stepHistory.length > 32) {
+      this.selectSession.stepHistory.shift();
+    }
+  }
+
+  private mergeSelectionSet(other: CadSelectionSet, removeMode: boolean): void {
+    for (const id of other.entityIds) {
+      if (removeMode) this.selectionSet.entityIds.delete(id);
+      else if (this.entities.some((e) => e.id === id)) this.selectionSet.entityIds.add(id);
+    }
+    for (const slot of other.wholeTinSlots) {
+      if (removeMode) this.selectionSet.wholeTinSlots.delete(slot);
+      else this.selectionSet.wholeTinSlots.add(slot);
+    }
+    for (const [slot, set] of other.tinTrianglesBySlot.entries()) {
+      let dst = this.selectionSet.tinTrianglesBySlot.get(slot);
+      if (!dst && !removeMode) {
+        dst = new Set<number>();
+        this.selectionSet.tinTrianglesBySlot.set(slot, dst);
+      }
+      if (dst) {
+        for (const tid of set) {
+          if (removeMode) dst.delete(tid);
+          else dst.add(tid);
+        }
+        if (dst.size === 0) this.selectionSet.tinTrianglesBySlot.delete(slot);
+      }
+    }
+  }
+
+  private formatSelectionBrief(sum: CadSelectionSummary): string {
+    if (sum.totalCount === 0) return '0 个对象';
+    const items: string[] = [];
+    if (sum.pointCount > 0) items.push(`${sum.pointCount}个高程点`);
+    if (sum.plineCount > 0) items.push(`${sum.plineCount}条PLINE`);
+    if (sum.poly3dCount > 0) items.push(`${sum.poly3dCount}条3DPOLY`);
+    if (sum.triangleCount > 0) items.push(`${sum.triangleCount}个三角形`);
+    if (sum.wholeTinCount > 0) items.push(`${sum.wholeTinCount}幅整网`);
+    return `共 ${sum.totalCount} 项 (${items.join(', ')})`;
+  }
+
+  // ============================================================================
+  // 五、绘图会话鼠标移动与点击交互（POINT / PLINE / 3DPOLY）
   // ============================================================================
 
   handlePointerMove(rawLocalPos: [number, number, number], hitTin: boolean): void {
@@ -593,7 +1155,6 @@ export class CadCommandEngine {
       return;
     }
 
-    // 1. 执行对象捕捉 (OSNAP, F3)
     if (this.osnapEnabled) {
       const snapRadius = Math.max(0.25, this.host.getSnapRadiusWorld());
       this.currentSnap = findOsnapTarget(
@@ -606,8 +1167,6 @@ export class CadCommandEngine {
       this.currentSnap = null;
     }
     this.host.onSnapChanged(this.currentSnap);
-
-    // 2. 刷新 60FPS 橡皮筋动态预览
     this.rebuildAndEmitPreview();
   }
 
@@ -617,14 +1176,11 @@ export class CadCommandEngine {
     button: number
   ): Promise<void> {
     if (!this.drawSession) return;
-
-    // 若当前正处于逐节点高程等待状态，忽略画布点击，防止误插点
     if (this.stepSession !== null) {
-      this.log('warn', '请先完成当前节点的高程输入（或按 Esc 取消当前节点）');
+      this.log('warn', '请先完成当前节点的高程输入（或按 Esc 取消）');
       return;
     }
 
-    // AutoCAD 规范：右键快捷确认/结束当前绘图命令
     if (button === 2) {
       await this.handleEnterOrSpace();
       return;
@@ -634,7 +1190,6 @@ export class CadCommandEngine {
     this.lastCursorLocal = [...rawLocalPos];
     this.lastCursorHitTin = hitTin;
 
-    // 应用对象捕捉或正交锁定得到最终点击坐标
     let finalPos: [number, number, number];
     let snappedHasZ = false;
     if (this.osnapEnabled && this.currentSnap) {
@@ -644,9 +1199,9 @@ export class CadCommandEngine {
       finalPos = this.resolveConstrainedCursor(rawLocalPos);
     }
 
-    // PLINE 自动首尾重合检测：若用户直接捕捉点击回起点且已有至少 2 个点，智能提示并闭合
     const sess = this.drawSession;
     if (
+      sess.kind !== 'POINT' &&
       sess.vertices.length >= 2 &&
       Math.hypot(finalPos[0] - sess.vertices[0].x, finalPos[1] - sess.vertices[0].y) < 1e-4
     ) {
@@ -666,6 +1221,7 @@ export class CadCommandEngine {
     if (
       this.orthoEnabled &&
       this.drawSession &&
+      this.drawSession.kind !== 'POINT' &&
       this.drawSession.vertices.length > 0 &&
       this.drawSession.segmentMode === 'line'
     ) {
@@ -675,9 +1231,6 @@ export class CadCommandEngine {
     return [...rawLocal];
   }
 
-  /**
-   * 提交下一个控制顶点（自动处理 PLINE 凸度计算、3DPOLY 三种高程采集策略与实时预览更新）
-   */
   private async commitNextPoint(
     localPos: [number, number, number],
     hasExplicitZ: boolean,
@@ -685,10 +1238,31 @@ export class CadCommandEngine {
   ): Promise<void> {
     const sess = this.drawSession;
     if (!sess) return;
-
     const rtc = this.host.getRtcOrigin();
 
-    // 过滤与上一顶点平面极近的重复误触点
+    if (sess.kind === 'POINT') {
+      if (hasExplicitZ) {
+        this.createElevationPointEntity(localPos[0], localPos[1], localPos[2]);
+        return;
+      }
+      if (this.drawElevationMode === 'uniform') {
+        this.createElevationPointEntity(localPos[0], localPos[1], this.uniformGlobalZ - rtc[2]);
+        return;
+      }
+      if (this.drawElevationMode === 'tin') {
+        const slot = this.resolveSampleSlot();
+        let finalZ = localPos[2];
+        if (slot !== null) {
+          const q = await this.safeQueryTin(slot, localPos[0], localPos[1]);
+          if (q) finalZ = q.localZ;
+        }
+        this.createElevationPointEntity(localPos[0], localPos[1], finalZ);
+        return;
+      }
+      await this.launchStepElevationForDraw('draw_point', localPos, hitTin);
+      return;
+    }
+
     if (sess.vertices.length > 0) {
       const prev = sess.vertices[sess.vertices.length - 1];
       const dist2d = Math.hypot(localPos[0] - prev.x, localPos[1] - prev.y);
@@ -703,11 +1277,7 @@ export class CadCommandEngine {
       }
     }
 
-    // ------------------------------------------------------------------------
-    // 分支 A：PLINE（二维多段线，整条线共享统一平面高程，支持直线与凸度圆弧）
-    // ------------------------------------------------------------------------
     if (sess.kind === 'PLINE') {
-      // 若为首点且用户选择三角网模式并命中地形，自动将首点地形高程作为该 PLINE 的初始标高
       if (sess.vertices.length === 0 && this.drawElevationMode === 'tin' && hitTin) {
         sess.plineLocalZ = localPos[2];
       } else if (sess.vertices.length === 0 && hasExplicitZ) {
@@ -736,9 +1306,7 @@ export class CadCommandEngine {
           const dx = newVert.x - prev.x;
           const dy = newVert.y - prev.y;
           const d = Math.hypot(dx, dy);
-          if (d > 1e-8) {
-            sess.lastTangentDir = [dx / d, dy / d];
-          }
+          if (d > 1e-8) sess.lastTangentDir = [dx / d, dy / d];
         }
       }
 
@@ -748,89 +1316,111 @@ export class CadCommandEngine {
       return;
     }
 
-    // ------------------------------------------------------------------------
-    // 分支 B：3DPOLY（三维多段线，按用户选定的高程采集模式确定每个节点的精确 Z）
-    // ------------------------------------------------------------------------
     if (hasExplicitZ) {
-      // 用户在命令行输入了显式三维坐标 E,N,H / @dE,dN,dH 或精确捕捉到了已有三维顶点
       this.append3DPolyVertex(localPos[0], localPos[1], localPos[2]);
       return;
     }
-
     if (this.drawElevationMode === 'uniform') {
-      const localZ = this.uniformGlobalZ - rtc[2];
-      this.append3DPolyVertex(localPos[0], localPos[1], localZ);
+      this.append3DPolyVertex(localPos[0], localPos[1], this.uniformGlobalZ - rtc[2]);
       return;
     }
-
     if (this.drawElevationMode === 'tin') {
       const sampleSlot = this.resolveSampleSlot();
       let finalLocalZ = localPos[2];
       if (sampleSlot !== null) {
         const q = await this.safeQueryTin(sampleSlot, localPos[0], localPos[1]);
-        if (q) {
-          finalLocalZ = q.localZ;
-        } else if (!hitTin) {
-          this.log(
-            'warn',
-            `节点 #${sess.vertices.length + 1} 位于三角网范围外，已沿用参考高程 H = ${(rtc[2] + finalLocalZ).toFixed(3)} m`
-          );
-        }
+        if (q) finalLocalZ = q.localZ;
       }
       this.append3DPolyVertex(localPos[0], localPos[1], finalLocalZ);
       return;
     }
+    await this.launchStepElevationForDraw('draw_3dpoly', localPos, hitTin);
+  }
 
-    // 分支 B-3：逐节点手动输入高程模式 (manual_step)
-    // 先异步查询当前点在三角网上的精确参考高程，随后呼出浮动采集条供用户手输或一键采三角网
+  private async launchStepElevationForDraw(
+    source: 'draw_3dpoly' | 'draw_point',
+    localPos: [number, number, number],
+    hitTin: boolean
+  ): Promise<void> {
+    const rtc = this.host.getRtcOrigin();
     const sampleSlot = this.resolveSampleSlot();
     let sampledGlobalZ: number | null = null;
     if (sampleSlot !== null) {
       const q = await this.safeQueryTin(sampleSlot, localPos[0], localPos[1]);
-      if (q) {
-        sampledGlobalZ = q.globalZ;
-      }
+      if (q) sampledGlobalZ = q.globalZ;
     }
+    if (!this.drawSession) return;
+
     if (sampledGlobalZ === null && hitTin) {
       sampledGlobalZ = rtc[2] + localPos[2];
     }
 
     const prevLocalZ =
-      sess.vertices.length > 0
-        ? sess.vertices[sess.vertices.length - 1].z
+      this.drawSession.vertices.length > 0
+        ? this.drawSession.vertices[this.drawSession.vertices.length - 1].z
         : this.uniformGlobalZ - rtc[2];
-    const suggestedGlobalZ =
-      sampledGlobalZ !== null ? sampledGlobalZ : rtc[2] + prevLocalZ;
+    const suggestedGlobalZ = sampledGlobalZ !== null ? sampledGlobalZ : rtc[2] + prevLocalZ;
 
-    this.stepSession = {
-      source: 'draw_3dpoly',
-      localX: localPos[0],
-      localY: localPos[1],
-      sampledTinGlobalZ: sampledGlobalZ,
-      sampledSlot: sampleSlot,
-      suggestedGlobalZ,
-    };
+    if (source === 'draw_point') {
+      this.stepSession = {
+        source: 'draw_point',
+        localX: localPos[0],
+        localY: localPos[1],
+        sampledTinGlobalZ: sampledGlobalZ,
+        sampledSlot: sampleSlot,
+        suggestedGlobalZ,
+      };
+    } else {
+      this.stepSession = {
+        source: 'draw_3dpoly',
+        localX: localPos[0],
+        localY: localPos[1],
+        sampledTinGlobalZ: sampledGlobalZ,
+        sampledSlot: sampleSlot,
+        suggestedGlobalZ,
+      };
+    }
 
-    const focusLocalZ = suggestedGlobalZ - rtc[2];
-    this.host.onFocusVertexChanged([localPos[0], localPos[1], focusLocalZ]);
+    this.host.onFocusVertexChanged([localPos[0], localPos[1], suggestedGlobalZ - rtc[2]]);
     this.emitStepElevationPrompt();
     this.refreshActivePrompt();
+  }
+
+  private createElevationPointEntity(x: number, y: number, z: number): void {
+    const rtc = this.host.getRtcOrigin();
+    const seq = this.entitySeq++;
+    const globalH = rtc[2] + z;
+    const entity: CadPolylineEntity = {
+      id: `cad_pt_${Date.now()}_${seq}`,
+      name: `高程点-${seq} (H=${globalH.toFixed(2)})`,
+      kind: 'POINT',
+      closed: false,
+      constantLocalZ: z,
+      vertices: [{ x, y, z, bulge: 0 }],
+      colorHex: '#facc15',
+      visible: true,
+      role: 'general',
+      createdAt: Date.now(),
+    };
+    this.entities.push(entity);
+    this.selectedEntityId = entity.id;
+    this.emitEntitiesChanged();
+    this.log(
+      'info',
+      `已绘制高程点 [${entity.name}] | E=${(rtc[0] + x).toFixed(3)}, N=${(rtc[1] + y).toFixed(3)}, H=${globalH.toFixed(3)} m`
+    );
   }
 
   private append3DPolyVertex(x: number, y: number, z: number): void {
     const sess = this.drawSession;
     if (!sess) return;
-
     if (sess.vertices.length > 0) {
       const prev = sess.vertices[sess.vertices.length - 1];
       const dx = x - prev.x;
       const dy = y - prev.y;
       const d = Math.hypot(dx, dy);
-      if (d > 1e-8) {
-        sess.lastTangentDir = [dx / d, dy / d];
-      }
+      if (d > 1e-8) sess.lastTangentDir = [dx / d, dy / d];
     }
-
     sess.vertices.push({ x, y, z, bulge: 0 });
     this.refreshActivePrompt();
     this.rebuildAndEmitPreview();
@@ -838,18 +1428,14 @@ export class CadCommandEngine {
 
   private undoLastDrawVertex(): void {
     const sess = this.drawSession;
-    if (!sess) return;
-    if (sess.vertices.length === 0) {
+    if (!sess || sess.vertices.length === 0) {
       this.log('warn', '当前尚无可放弃的顶点');
       return;
     }
-
     sess.vertices.pop();
     if (sess.vertices.length > 0) {
       sess.vertices[sess.vertices.length - 1].bulge = 0;
     }
-
-    // 同步重新推导最新末段切方向，保证放弃后继续画圆弧依然完全光滑
     if (sess.vertices.length >= 2) {
       const pPrev = sess.vertices[sess.vertices.length - 2];
       const pLast = sess.vertices[sess.vertices.length - 1];
@@ -857,7 +1443,6 @@ export class CadCommandEngine {
     } else {
       sess.lastTangentDir = [1.0, 0.0];
     }
-
     this.log('info', `已放弃上一节点（剩余 ${sess.vertices.length} 个顶点）`);
     this.refreshActivePrompt();
     this.rebuildAndEmitPreview();
@@ -868,15 +1453,11 @@ export class CadCommandEngine {
     if (!sess) return;
 
     if (closed) {
-      const minVertsForClose = sess.kind === 'PLINE' && sess.segmentMode === 'arc' ? 2 : 3;
-      if (sess.vertices.length < minVertsForClose) {
-        this.log(
-          'warn',
-          `闭合至少需要 ${minVertsForClose} 个顶点（当前仅 ${sess.vertices.length} 个）`
-        );
+      const minVerts = sess.kind === 'PLINE' && sess.segmentMode === 'arc' ? 2 : 3;
+      if (sess.vertices.length < minVerts) {
+        this.log('warn', `闭合至少需要 ${minVerts} 个顶点`);
         return;
       }
-      // 若 PLINE 在圆弧模式下执行闭合，自动以切线圆弧闭合回起点
       if (sess.kind === 'PLINE' && sess.segmentMode === 'arc') {
         const last = sess.vertices[sess.vertices.length - 1];
         const first = sess.vertices[0];
@@ -926,38 +1507,46 @@ export class CadCommandEngine {
     );
     frontendLogger.info(
       'CAD',
-      () => `创建矢量实体: id=${entity.id}, kind=${entity.kind}, vertices=${entity.vertices.length}, closed=${closed}`
+      () => `创建矢量实体: id=${entity.id}, kind=${entity.kind}, vertices=${entity.vertices.length}`
     );
   }
 
   // ============================================================================
-  // 五、逐节点高程交互采集控制（同时支持 3DPOLY 逐点绘制 与 PLINE 转 3DPOLY 向导）
+  // 六、逐节点高程采集控制 & PLINE -> 3DPOLY 转换引擎
   // ============================================================================
 
   async submitStepElevation(globalH: number): Promise<void> {
-    if (!this.stepSession || !Number.isFinite(globalH)) return;
+    const session = this.stepSession;
+    if (!session || !Number.isFinite(globalH)) return;
+
     const rtc = this.host.getRtcOrigin();
     const localZ = globalH - rtc[2];
 
-    if (this.stepSession.source === 'draw_3dpoly') {
-      const { localX, localY } = this.stepSession;
+    if (session.source === 'draw_point') {
+      const { localX, localY } = session;
       this.stepSession = null;
       this.host.onFocusVertexChanged(null);
       this.host.onStepElevationPrompt(null);
-      this.log(
-        'info',
-        `3DPOLY 节点高程已确认: H = ${globalH.toFixed(3)} m`
-      );
+      this.createElevationPointEntity(localX, localY, localZ);
+      this.refreshActivePrompt();
+      return;
+    }
+
+    if (session.source === 'draw_3dpoly') {
+      const { localX, localY } = session;
+      this.stepSession = null;
+      this.host.onFocusVertexChanged(null);
+      this.host.onStepElevationPrompt(null);
+      this.log('info', `3DPOLY 节点高程已确认: H = ${globalH.toFixed(3)} m`);
       this.append3DPolyVertex(localX, localY, localZ);
       return;
     }
 
-    // 分支：PLINE 转 3DPOLY 逐节点采集
-    const conv = this.stepSession;
+    const conv: PendingConvertStepState = session;
     conv.assignedLocalZ[conv.currentIndex] = localZ;
     this.log(
       'info',
-      `[${conv.sourceEntityName}] 节点 #${conv.currentIndex + 1}/${conv.xyPoints.length} 高程已设为 H = ${globalH.toFixed(3)} m`
+      `[${conv.sourceEntityName}] 节点 #${conv.currentIndex + 1}/${conv.xyPoints.length} 高程设为 H = ${globalH.toFixed(3)} m`
     );
 
     if (conv.currentIndex + 1 < conv.xyPoints.length) {
@@ -968,18 +1557,16 @@ export class CadCommandEngine {
     }
   }
 
-  /**
-   * 便捷从指定（或默认）三角网采集当前焦点的精确高程并刷新提示条
-   */
   async sampleStepElevationFromTin(overrideSlot?: SlotId | null): Promise<number | null> {
-    if (!this.stepSession) return null;
+    const session = this.stepSession;
+    if (!session) return null;
 
     const targetSlot =
       typeof overrideSlot !== 'undefined'
         ? overrideSlot
-        : this.stepSession.source === 'convert_pline'
-          ? (this.stepSession.tinSlot ?? this.resolveSampleSlot())
-          : (this.stepSession.sampledSlot ?? this.resolveSampleSlot());
+        : session.source === 'convert_pline'
+          ? (session.tinSlot ?? this.resolveSampleSlot())
+          : (session.sampledSlot ?? this.resolveSampleSlot());
 
     if (targetSlot === null) {
       this.log('warn', '当前工程尚未加载可用三角网期数，无法从三角网采集高程');
@@ -987,28 +1574,31 @@ export class CadCommandEngine {
     }
 
     const localX =
-      this.stepSession.source === 'draw_3dpoly'
-        ? this.stepSession.localX
-        : this.stepSession.xyPoints[this.stepSession.currentIndex][0];
+      session.source === 'convert_pline'
+        ? session.xyPoints[session.currentIndex][0]
+        : session.localX;
     const localY =
-      this.stepSession.source === 'draw_3dpoly'
-        ? this.stepSession.localY
-        : this.stepSession.xyPoints[this.stepSession.currentIndex][1];
+      session.source === 'convert_pline'
+        ? session.xyPoints[session.currentIndex][1]
+        : session.localY;
 
     const res = await this.safeQueryTin(targetSlot, localX, localY);
+    if (this.stepSession !== session) {
+      return null;
+    }
     if (!res) {
-      this.log('warn', '当前节点平面位置位于所选三角网覆盖范围之外，无法采样高程');
+      this.log('warn', '当前节点平面位置位于所选三角网覆盖范围之外');
       return null;
     }
 
-    if (this.stepSession.source === 'draw_3dpoly') {
-      this.stepSession.sampledSlot = targetSlot;
-      this.stepSession.sampledTinGlobalZ = res.globalZ;
-      this.stepSession.suggestedGlobalZ = res.globalZ;
+    if (session.source === 'convert_pline') {
+      session.tinSlot = targetSlot;
+      session.sampledTinGlobalZ = res.globalZ;
+      session.suggestedGlobalZ = res.globalZ;
     } else {
-      this.stepSession.tinSlot = targetSlot;
-      this.stepSession.sampledTinGlobalZ = res.globalZ;
-      this.stepSession.suggestedGlobalZ = res.globalZ;
+      session.sampledSlot = targetSlot;
+      session.sampledTinGlobalZ = res.globalZ;
+      session.suggestedGlobalZ = res.globalZ;
     }
 
     this.host.onFocusVertexChanged([localX, localY, res.localZ]);
@@ -1017,29 +1607,26 @@ export class CadCommandEngine {
     return res.globalZ;
   }
 
-  /**
-   * 逐节点转换向导：回退至上一节点重新指定高程
-   */
   async stepElevationGoPrevious(): Promise<void> {
-    if (!this.stepSession) return;
-    if (this.stepSession.source === 'draw_3dpoly') {
+    const session = this.stepSession;
+    if (!session) return;
+    if (session.source !== 'convert_pline') {
       this.cancelStepElevation();
       return;
     }
-    if (this.stepSession.currentIndex <= 0) {
+    if (session.currentIndex <= 0) {
       this.log('warn', '当前已经是第 1 个节点');
       return;
     }
-    this.stepSession.currentIndex -= 1;
-    await this.prepareConvertStepNode(this.stepSession);
+    session.currentIndex -= 1;
+    await this.prepareConvertStepNode(session);
   }
 
-  /**
-   * 逐节点转换向导：一键将当前及所有剩余节点全部从三角网自动采集高程并完成转换
-   */
   async stepElevationFillRemainingFromTin(overrideSlot?: SlotId | null): Promise<void> {
-    if (!this.stepSession || this.stepSession.source !== 'convert_pline') return;
-    const conv = this.stepSession;
+    const session = this.stepSession;
+    if (!session || session.source !== 'convert_pline') return;
+    const conv: PendingConvertStepState = session;
+
     const slot =
       typeof overrideSlot !== 'undefined' && overrideSlot !== null
         ? overrideSlot
@@ -1060,6 +1647,7 @@ export class CadCommandEngine {
     for (let i = conv.currentIndex; i < conv.xyPoints.length; ++i) {
       const [lx, ly] = conv.xyPoints[i];
       const q = await this.safeQueryTin(slot, lx, ly);
+      if (this.stepSession !== conv) return;
       if (q) {
         conv.assignedLocalZ[i] = q.localZ;
         lastValidZ = q.localZ;
@@ -1076,13 +1664,14 @@ export class CadCommandEngine {
   }
 
   cancelStepElevation(): void {
-    if (!this.stepSession) return;
-    const wasDraw = this.stepSession.source === 'draw_3dpoly';
+    const session = this.stepSession;
+    if (!session) return;
+    const isConvert = session.source === 'convert_pline';
     this.stepSession = null;
     this.host.onFocusVertexChanged(null);
     this.host.onStepElevationPrompt(null);
-    if (wasDraw) {
-      this.log('warn', '已取消当前待定节点的高程输入，可继续点击下一个点');
+    if (!isConvert) {
+      this.log('warn', '已取消当前节点高程输入，可继续点击下一个点');
       this.refreshActivePrompt();
     } else {
       this.log('warn', '已取消 PLINE 逐节点转 3DPOLY 向导');
@@ -1090,50 +1679,32 @@ export class CadCommandEngine {
     }
   }
 
-  // ============================================================================
-  // 六、PLINE 二维多段线转换为 3DPOLY 三维多段线（支持全部三种高程采集方式）
-  // ============================================================================
-
   async convertPlineTo3DPoly(
     entityId: string,
     options: CadConvertTo3DOptions
   ): Promise<CadPolylineEntity | null> {
     const src = this.entities.find((e) => e.id === entityId);
-    if (!src) {
-      this.log('error', '未找到待转换的 PLINE 实体');
-      return null;
-    }
-    if (src.vertices.length < 2) {
-      this.log('warn', '多段线顶点数不足 2 个，无法转换');
+    if (!src || src.kind !== 'PLINE' || src.vertices.length < 2) {
+      this.log('error', '未找到有效的待转换 PLINE 实体');
       return null;
     }
 
-    // 先取消可能进行中的其它绘制或向导任务
     this.cancelActiveCommand(true);
-
-    // 1. 将 PLINE 中的圆弧段精确离散为平滑三维点列（不重复闭合尾点）
     let pts = tessellateEntityToPoints(src, Math.max(0.1, options.arcTessellateStepM), false);
     if (pts.length < 2) {
-      this.log('error', '多段线离散失败，无法生成有效三维节点');
+      this.log('error', '多段线离散失败');
       return null;
     }
 
-    // 2. 若选择从三角网采集且配置了地形加密步长，先沿长边自动插点贴合地形起伏
     if (options.elevationMode === 'tin' && options.terrainDensifyStepM > 0.05) {
       pts = densifyPointsForTerrain(pts, src.closed, options.terrainDensifyStepM);
     }
 
     const rtc = this.host.getRtcOrigin();
 
-    // 模式 1：指定统一高程转换
     if (options.elevationMode === 'uniform') {
       const localZ = options.uniformGlobalZ - rtc[2];
-      const verts: CadVertex[] = pts.map((p) => ({
-        x: p[0],
-        y: p[1],
-        z: localZ,
-        bulge: 0,
-      }));
+      const verts: CadVertex[] = pts.map((p) => ({ x: p[0], y: p[1], z: localZ, bulge: 0 }));
       return this.commitConverted3DPoly(
         src,
         verts,
@@ -1142,7 +1713,6 @@ export class CadCommandEngine {
       );
     }
 
-    // 模式 2：从指定三角网自动采集高程转换
     if (options.elevationMode === 'tin') {
       const sampleSlot = options.tinSlot ?? this.resolveSampleSlot();
       if (sampleSlot === null) {
@@ -1153,9 +1723,8 @@ export class CadCommandEngine {
       const sampledLocalZs: Array<number | null> = new Array(pts.length).fill(null);
       let hitCount = 0;
       let sumZ = 0;
-
-      // 分批并发查询内核高程，兼顾上千加密节点的极速响应与稳定性
       const batchSize = 32;
+
       for (let i = 0; i < pts.length; i += batchSize) {
         const end = Math.min(pts.length, i + batchSize);
         const batchPromises: Array<Promise<void>> = [];
@@ -1175,19 +1744,14 @@ export class CadCommandEngine {
       }
 
       if (hitCount === 0) {
-        this.log('error', '该多段线全部节点均位于所选三角网覆盖范围之外，无法采样高程');
+        this.log('error', '该多段线全部节点均位于所选三角网覆盖范围之外');
         return null;
       }
 
-      // 对少量越界边缘点采用线性插值或邻近有效高程平滑填充，保证 3DPOLY 连续无突跳
-      const avgLocalZ = sumZ / hitCount;
-      let lastKnownZ = avgLocalZ;
+      let lastKnownZ = sumZ / hitCount;
       for (let i = 0; i < sampledLocalZs.length; ++i) {
-        if (sampledLocalZs[i] !== null) {
-          lastKnownZ = sampledLocalZs[i] as number;
-        } else {
-          sampledLocalZs[i] = lastKnownZ;
-        }
+        if (sampledLocalZs[i] !== null) lastKnownZ = sampledLocalZs[i] as number;
+        else sampledLocalZs[i] = lastKnownZ;
       }
 
       const verts: CadVertex[] = pts.map((p, idx) => ({
@@ -1196,16 +1760,14 @@ export class CadCommandEngine {
         z: sampledLocalZs[idx] as number,
         bulge: 0,
       }));
-
-      const missed = pts.length - hitCount;
-      const note =
-        missed > 0
-          ? `三角网采集 (${hitCount}/${pts.length} 点命中，${missed} 个越界点平滑过渡)`
-          : `三角网精确采集 (${pts.length} 节点全部贴合地形)`;
-      return this.commitConverted3DPoly(src, verts, options.keepOriginal, note);
+      return this.commitConverted3DPoly(
+        src,
+        verts,
+        options.keepOriginal,
+        `三角网采样 (${hitCount}/${pts.length} 点命中)`
+      );
     }
 
-    // 模式 3：逐节点手动输入（并支持单点便捷采集三角网高程）交互向导
     const convSession: PendingConvertStepState = {
       source: 'convert_pline',
       sourceEntityId: src.id,
@@ -1223,10 +1785,6 @@ export class CadCommandEngine {
     };
 
     this.stepSession = convSession;
-    this.log(
-      'cmd',
-      `启动逐节点高程转换向导: [${src.name}] 共 ${pts.length} 个节点（可手动输入或按 T 采集三角网高程）`
-    );
     await this.prepareConvertStepNode(convSession);
     return null;
   }
@@ -1235,33 +1793,24 @@ export class CadCommandEngine {
     const rtc = this.host.getRtcOrigin();
     const [lx, ly] = conv.xyPoints[conv.currentIndex];
     let sampledGlobalZ: number | null = null;
-
     if (conv.tinSlot !== null) {
       const q = await this.safeQueryTin(conv.tinSlot, lx, ly);
-      if (q) {
-        sampledGlobalZ = q.globalZ;
-      }
+      if (q) sampledGlobalZ = q.globalZ;
     }
+    if (this.stepSession !== conv) return;
 
     conv.sampledTinGlobalZ = sampledGlobalZ;
 
-    // 推荐默认值优先级：当前节点已有赋值 -> 三角网采样高程 -> 上一节点高程 -> 原 PLINE 标高
     const existingLocalZ = conv.assignedLocalZ[conv.currentIndex];
-    if (existingLocalZ !== null) {
-      conv.suggestedGlobalZ = rtc[2] + existingLocalZ;
-    } else if (sampledGlobalZ !== null) {
-      conv.suggestedGlobalZ = sampledGlobalZ;
-    } else if (
-      conv.currentIndex > 0 &&
-      conv.assignedLocalZ[conv.currentIndex - 1] !== null
-    ) {
+    if (existingLocalZ !== null) conv.suggestedGlobalZ = rtc[2] + existingLocalZ;
+    else if (sampledGlobalZ !== null) conv.suggestedGlobalZ = sampledGlobalZ;
+    else if (conv.currentIndex > 0 && conv.assignedLocalZ[conv.currentIndex - 1] !== null) {
       conv.suggestedGlobalZ = rtc[2] + (conv.assignedLocalZ[conv.currentIndex - 1] as number);
     } else {
       conv.suggestedGlobalZ = this.uniformGlobalZ;
     }
 
-    const focusLocalZ = conv.suggestedGlobalZ - rtc[2];
-    this.host.onFocusVertexChanged([lx, ly, focusLocalZ]);
+    this.host.onFocusVertexChanged([lx, ly, conv.suggestedGlobalZ - rtc[2]]);
     this.emitStepElevationPrompt();
     this.refreshActivePrompt();
   }
@@ -1270,7 +1819,6 @@ export class CadCommandEngine {
     const src = this.entities.find((e) => e.id === conv.sourceEntityId);
     const rtc = this.host.getRtcOrigin();
     const fallbackZ = this.uniformGlobalZ - rtc[2];
-
     const verts: CadVertex[] = conv.xyPoints.map(([lx, ly], idx) => ({
       x: lx,
       y: ly,
@@ -1283,7 +1831,7 @@ export class CadCommandEngine {
     this.host.onStepElevationPrompt(null);
 
     if (src) {
-      this.commitConverted3DPoly(src, verts, conv.keepOriginal, `逐节点高程采集 (${verts.length} 节点)`);
+      this.commitConverted3DPoly(src, verts, conv.keepOriginal, `逐节点采集 (${verts.length} 点)`);
     }
     this.emitIdlePrompt();
   }
@@ -1317,24 +1865,18 @@ export class CadCommandEngine {
       this.entities.push(converted);
     } else {
       const idx = this.entities.findIndex((e) => e.id === src.id);
-      if (idx >= 0) {
-        this.entities[idx] = converted;
-      } else {
-        this.entities.push(converted);
-      }
+      if (idx >= 0) this.entities[idx] = converted;
+      else this.entities.push(converted);
     }
 
     this.selectedEntityId = converted.id;
     this.emitEntitiesChanged();
-    this.log(
-      'info',
-      `PLINE [${src.name}] 已成功转换为 3DPOLY [${converted.name}]（${modeSummary}）`
-    );
+    this.log('info', `PLINE [${src.name}] 已转换为 3DPOLY [${converted.name}]（${modeSummary}）`);
     return converted;
   }
 
   // ============================================================================
-  // 七、持久化矢量实体管理与离散导出
+  // 七、持久化矢量实体管理接口
   // ============================================================================
 
   getEntities(): readonly CadPolylineEntity[] {
@@ -1343,11 +1885,6 @@ export class CadCommandEngine {
 
   getSelectedEntityId(): string | null {
     return this.selectedEntityId;
-  }
-
-  getSelectedEntity(): CadPolylineEntity | null {
-    if (!this.selectedEntityId) return null;
-    return this.entities.find((e) => e.id === this.selectedEntityId) ?? null;
   }
 
   getEntityById(id: string): CadPolylineEntity | undefined {
@@ -1370,6 +1907,10 @@ export class CadCommandEngine {
     const ent = this.entities.find((e) => e.id === id);
     if (!ent) return;
     ent.visible = visible;
+    if (!visible) {
+      this.selectionSet.entityIds.delete(id);
+      this.emitSelectionChanged();
+    }
     this.emitEntitiesChanged();
   }
 
@@ -1384,19 +1925,27 @@ export class CadCommandEngine {
     const idx = this.entities.findIndex((e) => e.id === id);
     if (idx < 0) return;
     const [removed] = this.entities.splice(idx, 1);
+    this.deletedEntitiesUndoStack.push([removed]);
+    this.selectionSet.entityIds.delete(id);
     if (this.selectedEntityId === id) {
       this.selectedEntityId = this.entities.length > 0 ? this.entities[0].id : null;
     }
+    this.emitSelectionChanged();
     this.emitEntitiesChanged();
-    this.log('info', `已删除矢量实体 [${removed.name}]`);
+    this.log('info', `已删除矢量对象 [${removed.name}]（可键入 OOPS 恢复）`);
   }
 
   clearAllEntities(): void {
     this.cancelActiveCommand(true);
+    if (this.entities.length > 0) {
+      this.deletedEntitiesUndoStack.push([...this.entities]);
+    }
     this.entities.length = 0;
     this.selectedEntityId = null;
+    this.selectionSet.entityIds.clear();
+    this.emitSelectionChanged();
     this.emitEntitiesChanged();
-    this.log('info', '已清空全部 CAD 矢量多段线实体');
+    this.log('info', '已清空全部 CAD 高程点与多段线实体');
   }
 
   getTessellatedEntityPoints(id: string, arcStepM = 1.0): Array<[number, number, number]> {
@@ -1406,7 +1955,7 @@ export class CadCommandEngine {
   }
 
   // ============================================================================
-  // 八、内部预览构建、提示刷新与安全采样辅助函数
+  // 八、内部预览构建与命令行提示状态机
   // ============================================================================
 
   private resolveSampleSlot(): SlotId | null {
@@ -1426,40 +1975,42 @@ export class CadCommandEngine {
   }
 
   private emitStepElevationPrompt(): void {
-    if (!this.stepSession) {
+    const session = this.stepSession;
+    if (!session) {
       this.host.onStepElevationPrompt(null);
       return;
     }
     const rtc = this.host.getRtcOrigin();
-    if (this.stepSession.source === 'draw_3dpoly') {
-      const idx = this.drawSession ? this.drawSession.vertices.length : 0;
-      this.host.onStepElevationPrompt({
-        source: 'draw_3dpoly',
-        vertexIndex: idx,
-        totalVertices: null,
-        localX: this.stepSession.localX,
-        localY: this.stepSession.localY,
-        geodeticE: rtc[0] + this.stepSession.localX,
-        geodeticN: rtc[1] + this.stepSession.localY,
-        sampledTinGlobalZ: this.stepSession.sampledTinGlobalZ,
-        sampledSlot: this.stepSession.sampledSlot,
-        suggestedGlobalZ: this.stepSession.suggestedGlobalZ,
-        title: `3DPOLY 第 ${idx + 1} 节点高程采集`,
-      });
-    } else {
-      const [lx, ly] = this.stepSession.xyPoints[this.stepSession.currentIndex];
+    if (session.source === 'convert_pline') {
+      const [lx, ly] = session.xyPoints[session.currentIndex];
       this.host.onStepElevationPrompt({
         source: 'convert_pline',
-        vertexIndex: this.stepSession.currentIndex,
-        totalVertices: this.stepSession.xyPoints.length,
+        vertexIndex: session.currentIndex,
+        totalVertices: session.xyPoints.length,
         localX: lx,
         localY: ly,
         geodeticE: rtc[0] + lx,
         geodeticN: rtc[1] + ly,
-        sampledTinGlobalZ: this.stepSession.sampledTinGlobalZ,
-        sampledSlot: this.stepSession.tinSlot,
-        suggestedGlobalZ: this.stepSession.suggestedGlobalZ,
-        title: `PLINE 转 3DPOLY · ${this.stepSession.sourceEntityName}`,
+        sampledTinGlobalZ: session.sampledTinGlobalZ,
+        sampledSlot: session.tinSlot,
+        suggestedGlobalZ: session.suggestedGlobalZ,
+        title: `PLINE 转 3DPOLY · ${session.sourceEntityName}`,
+      });
+    } else {
+      const idx = this.drawSession ? this.drawSession.vertices.length : 0;
+      const isPt = session.source === 'draw_point';
+      this.host.onStepElevationPrompt({
+        source: session.source,
+        vertexIndex: idx,
+        totalVertices: null,
+        localX: session.localX,
+        localY: session.localY,
+        geodeticE: rtc[0] + session.localX,
+        geodeticN: rtc[1] + session.localY,
+        sampledTinGlobalZ: session.sampledTinGlobalZ,
+        sampledSlot: session.sampledSlot,
+        suggestedGlobalZ: session.suggestedGlobalZ,
+        title: isPt ? '高程点 (POINT) 高程采集' : `3DPOLY 第 ${idx + 1} 节点高程采集`,
       });
     }
   }
@@ -1481,7 +2032,20 @@ export class CadCommandEngine {
           : cursorPos[2];
     const effectiveCursor: [number, number, number] = [cursorPos[0], cursorPos[1], previewZ];
 
-    // 1. 构建已确认部分的连续点列
+    if (sess.kind === 'POINT') {
+      const hud = `高程点 | E=${(rtc[0] + effectiveCursor[0]).toFixed(2)}, N=${(rtc[1] + effectiveCursor[1]).toFixed(2)}, H=${(rtc[2] + effectiveCursor[2]).toFixed(2)}m${this.lastCursorHitTin ? ' (贴合TIN)' : ''}`;
+      this.host.onPreviewChanged({
+        active: true,
+        kind: 'POINT',
+        committedPoints: [],
+        previewSegmentPoints: [],
+        closeHintSegment: [],
+        vertexMarkers: [effectiveCursor],
+        cursorHudText: this.currentSnap ? `[捕捉:${this.currentSnap.label}] ${hud}` : hud,
+      });
+      return;
+    }
+
     const tempEntity: CadPolylineEntity = {
       id: '__preview__',
       name: '',
@@ -1501,7 +2065,6 @@ export class CadCommandEngine {
       sess.kind === 'PLINE' ? sess.plineLocalZ : v.z,
     ]);
 
-    // 2. 构建当前活动橡皮筋（直线段或光滑相切圆弧）
     let previewSegmentPoints: Array<[number, number, number]> = [];
     let closeHintSegment: Array<[number, number, number]> = [];
     let hudText = '';
@@ -1550,16 +2113,12 @@ export class CadCommandEngine {
         ];
       }
     } else {
-      const geodE = rtc[0] + effectiveCursor[0];
-      const geodN = rtc[1] + effectiveCursor[1];
-      const geodH = rtc[2] + effectiveCursor[2];
-      hudText = `${sess.kind} 起点 | E=${geodE.toFixed(2)}, N=${geodN.toFixed(2)}, H=${geodH.toFixed(2)}m${this.lastCursorHitTin ? ' (贴合TIN)' : ''}`;
+      hudText = `${sess.kind} 起点 | E=${(rtc[0] + effectiveCursor[0]).toFixed(2)}, N=${(rtc[1] + effectiveCursor[1]).toFixed(2)}, H=${(rtc[2] + effectiveCursor[2]).toFixed(2)}m`;
     }
 
-    if (this.currentSnap) {
-      hudText = `[捕捉:${this.currentSnap.label}] ` + hudText;
-    } else if (this.orthoEnabled && sess.vertices.length > 0 && sess.segmentMode === 'line') {
-      hudText = '[正交] ' + hudText;
+    if (this.currentSnap) hudText = `[捕捉:${this.currentSnap.label}] ${hudText}`;
+    else if (this.orthoEnabled && sess.vertices.length > 0 && sess.segmentMode === 'line') {
+      hudText = `[正交] ${hudText}`;
     }
 
     this.host.onPreviewChanged({
@@ -1587,31 +2146,72 @@ export class CadCommandEngine {
 
   private emitIdlePrompt(): void {
     const keywords: CadCommandKeyword[] = [
-      { key: 'PLINE', label: 'PLINE (PL)', hint: '绘制 AutoCAD 二维多段线（支持直线/圆弧与闭合）' },
-      { key: '3DPOLY', label: '3DPOLY (3P)', hint: '绘制三维空间多段线（支持三角网/统一/逐点高程）' },
+      { key: 'SELECT', label: 'SELECT (S)', hint: 'AutoCAD 对象选择命令（单点/窗选/窗交/整网）' },
+      { key: 'ERASE', label: 'ERASE (E)', hint: '删除选中的高程点、PLINE、3DPOLY、三角形或整幅三角网' },
+      { key: 'POINT', label: 'POINT (PO)', hint: '绘制三维高程点' },
+      { key: 'PLINE', label: 'PLINE (PL)', hint: '绘制二维多段线（支持圆弧与闭合）' },
+      { key: '3DPOLY', label: '3DPOLY (3P)', hint: '绘制三维多段线' },
     ];
     this.host.onPromptChanged(
-      '命令: 键入 PLINE (PL) 或 3DPOLY (3P) 开始绘图（空闲按回车/空格重复上一次命令）',
+      '命令: 键入 SELECT(S) / ERASE(E) / POINT(PO) / PLINE(PL) / 3DPOLY(3P) / OOPS',
       keywords,
       null
     );
   }
 
   private refreshActivePrompt(): void {
-    if (this.stepSession) {
+    const step = this.stepSession;
+    if (step) {
       const tinTip =
-        this.stepSession.sampledTinGlobalZ !== null
-          ? `三角网参考 H=${this.stepSession.sampledTinGlobalZ.toFixed(3)}m`
+        step.sampledTinGlobalZ !== null
+          ? `三角网参考 H=${step.sampledTinGlobalZ.toFixed(3)}m`
           : '该点在三角网外';
-      const keywords: CadCommandKeyword[] = [
-        { key: 'T', label: '采三角网高程(T)', hint: '从当前选定三角网采集此节点高程' },
-        { key: 'ENTER', label: '确认默认(Enter)', hint: '采用当前默认/输入框高程' },
-        { key: 'ESC', label: '取消(Esc)', hint: '取消当前节点高程采集' },
-      ];
       this.host.onPromptChanged(
         `[逐节点高程] 请输入大地高程 H (${tinTip}) 或按 T 采集三角网高程:`,
+        [
+          { key: 'T', label: '采三角网高程(T)', hint: '采用当前三角网高程' },
+          { key: 'ENTER', label: '确认(Enter)', hint: '采用当前推荐值' },
+          { key: 'ESC', label: '取消(Esc)', hint: '取消当前采集' },
+        ],
+        step.source === 'convert_pline' ? 'TO3DPOLY' : 'ELEV'
+      );
+      return;
+    }
+
+    if (this.selectSession) {
+      const sel = this.selectSession;
+      const sum = this.getSelectionSummary();
+      const modeLabel = sel.subMode === 'remove' ? '移出对象' : '选择对象';
+      const boxHint =
+        sel.forcedBoxMode === 'window'
+          ? ' [锁定蓝框W]'
+          : sel.forcedBoxMode === 'crossing'
+            ? ' [锁定绿框C]'
+            : '';
+      const keywords: CadCommandKeyword[] = [
+        { key: 'W', label: '窗口(W)', hint: '强制蓝框完全包含选择' },
+        { key: 'C', label: '窗交(C)', hint: '强制绿框相交即选' },
+        { key: 'ALL', label: '全选矢量(ALL)', hint: '全选所有可见高程点与多段线' },
+        { key: 'TIN', label: '选整幅三角网(TIN)', hint: '选中当前编辑期整幅三角网以便整网删除' },
+        { key: 'P', label: '前次(P)', hint: '恢复上一次选择集' },
+        { key: 'L', label: '最新(L)', hint: '选中最新创建的矢量对象' },
+        {
+          key: sel.subMode === 'remove' ? 'A' : 'R',
+          label: sel.subMode === 'remove' ? '切回添加(A)' : '移出(R)',
+          hint: '在添加选择与移出选择之间切换（也可按住 Shift）',
+        },
+        { key: 'U', label: '放弃(U)', hint: '撤销上一次选区增减' },
+        {
+          key: 'ENTER',
+          label: sel.purpose === 'ERASE' ? '确认删除(Enter)' : '确认选集(Enter)',
+          hint: sel.purpose === 'ERASE' ? '立即删除全部已选对象' : '完成选择集建立',
+        },
+        { key: 'ESC', label: '取消(Esc)', hint: '中止当前命令' },
+      ];
+      this.host.onPromptChanged(
+        `${sel.purpose} ${modeLabel}${boxHint} (已选 ${this.formatSelectionBrief(sum)}):`,
         keywords,
-        this.stepSession.source === 'convert_pline' ? 'TO3DPOLY' : '3DPOLY'
+        sel.purpose
       );
       return;
     }
@@ -1619,6 +2219,18 @@ export class CadCommandEngine {
     const sess = this.drawSession;
     if (!sess) {
       this.emitIdlePrompt();
+      return;
+    }
+
+    if (sess.kind === 'POINT') {
+      this.host.onPromptChanged(
+        'POINT 指定高程点位置（鼠标点击或输入 E,N,H / E,N，右键/Enter 结束）:',
+        [
+          { key: 'ENTER', label: '结束(Enter)', hint: '结束高程点绘制' },
+          { key: 'ESC', label: '取消(Esc)', hint: '退出 POINT 命令' },
+        ],
+        'POINT'
+      );
       return;
     }
 
@@ -1651,39 +2263,35 @@ export class CadCommandEngine {
         return;
       }
       if (sess.segmentMode === 'arc') {
-        const keywords: CadCommandKeyword[] = [
-          { key: 'L', label: '直线(L)', hint: '切换回直线段绘制模式' },
-          { key: 'C', label: '闭合(C)', hint: '闭合回起点并完成绘制' },
-          { key: 'U', label: '放弃(U)', hint: '撤销上一个顶点' },
-          { key: 'ENTER', label: '完成(Enter)', hint: '结束当前 PLINE 绘制' },
-          { key: 'ESC', label: '取消(Esc)', hint: '放弃整条多段线' },
-        ];
         this.host.onPromptChanged(
           'PLINE [圆弧] 指定圆弧端点 或 [直线(L)/闭合(C)/放弃(U)] <完成>:',
-          keywords,
+          [
+            { key: 'L', label: '直线(L)', hint: '切换回直线段' },
+            { key: 'C', label: '闭合(C)', hint: '闭合回起点' },
+            { key: 'U', label: '放弃(U)', hint: '撤销上一个顶点' },
+            { key: 'ENTER', label: '完成(Enter)', hint: '结束绘制' },
+            { key: 'ESC', label: '取消(Esc)', hint: '放弃整条多段线' },
+          ],
           'PLINE'
         );
         return;
       }
-
-      const keywords: CadCommandKeyword[] = [
-        { key: 'A', label: '圆弧(A)', hint: '切换为光滑相切圆弧段绘制' },
-        { key: 'L', label: '长度(L)', hint: '沿上一段方向精确延伸指定长度' },
-        { key: 'C', label: '闭合(C)', hint: '闭合回起点并完成绘制' },
-        { key: 'U', label: '放弃(U)', hint: '撤销上一个顶点' },
-        { key: 'E', label: '标高(E)', hint: '修改本条 PLINE 统一标高' },
-        { key: 'ENTER', label: '完成(Enter)', hint: '结束当前 PLINE 绘制' },
-        { key: 'ESC', label: '取消(Esc)', hint: '放弃整条多段线' },
-      ];
       this.host.onPromptChanged(
         'PLINE 指定下一点 或 [圆弧(A)/长度(L)/闭合(C)/放弃(U)/标高(E)] <完成>:',
-        keywords,
+        [
+          { key: 'A', label: '圆弧(A)', hint: '切换为光滑相切圆弧' },
+          { key: 'L', label: '长度(L)', hint: '沿上一段方向延伸指定长度' },
+          { key: 'C', label: '闭合(C)', hint: '闭合回起点' },
+          { key: 'U', label: '放弃(U)', hint: '撤销上一个顶点' },
+          { key: 'E', label: '标高(E)', hint: '修改统一标高' },
+          { key: 'ENTER', label: '完成(Enter)', hint: '结束绘制' },
+          { key: 'ESC', label: '取消(Esc)', hint: '放弃整条多段线' },
+        ],
         'PLINE'
       );
       return;
     }
 
-    // 3DPOLY 命令行提示
     if (sess.vertices.length === 0) {
       this.host.onPromptChanged(
         '3DPOLY 指定三维多段线起点 (支持鼠标点击或输入 E,N,H / E,N):',
@@ -1692,16 +2300,14 @@ export class CadCommandEngine {
       );
       return;
     }
-
-    const keywords: CadCommandKeyword[] = [
-      { key: 'C', label: '闭合(C)', hint: '连接回起点形成闭合三维多段线' },
-      { key: 'U', label: '放弃(U)', hint: '撤销上一个三维顶点' },
-      { key: 'ENTER', label: '完成(Enter)', hint: '结束当前 3DPOLY 绘制' },
-      { key: 'ESC', label: '取消(Esc)', hint: '放弃整条三维多段线' },
-    ];
     this.host.onPromptChanged(
       '3DPOLY 指定直线端点 或 [闭合(C)/放弃(U)] (支持 @dE,dN,dH / @距离<角度 / 直接距离) <完成>:',
-      keywords,
+      [
+        { key: 'C', label: '闭合(C)', hint: '连接回起点形成闭合三维多段线' },
+        { key: 'U', label: '放弃(U)', hint: '撤销上一个三维顶点' },
+        { key: 'ENTER', label: '完成(Enter)', hint: '结束当前 3DPOLY 绘制' },
+        { key: 'ESC', label: '取消(Esc)', hint: '放弃整条三维多段线' },
+      ],
       '3DPOLY'
     );
   }
@@ -1710,11 +2316,17 @@ export class CadCommandEngine {
     this.host.onEntitiesChanged(this.entities, this.selectedEntityId);
   }
 
+  private emitSelectionChanged(): void {
+    this.host.onSelectionChanged(this.selectionSet, this.getSelectionSummary());
+  }
+
   private emitModeFlags(): void {
     this.host.onModeFlagsChanged({
       ortho: this.orthoEnabled,
       osnap: this.osnapEnabled,
       drawingActive: this.drawSession !== null,
+      selectionCommandActive: this.selectSession !== null,
+      forcedBoxMode: this.selectSession ? this.selectSession.forcedBoxMode : null,
     });
   }
 

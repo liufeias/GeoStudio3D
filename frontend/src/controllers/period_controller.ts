@@ -1,27 +1,34 @@
 /**
  * @file period_controller.ts
- * @brief 多期土方数据生命周期管理、独立三维显示通道控制与三角网交互拓扑编辑控制器
+ * @brief 多期土方数据生命周期管理（.dat 点云 + .sjw 三角网无损导入导出）、显示通道与拓扑编辑控制器
  *
- * 职责范围（高内聚模块化拆分）：
- *   1. 任意多期 `.dat/.txt/.csv` 点云批量/增量导入、单独重建三角网、卸载释放与一键清空；
- *   2. 左侧多期图层卡片渲染（独立点云开关、三角网开关、透明度调节、双击重命名、单期居中定位）；
- *   3. 8 项独立三维显示通道、设色方案、等高距、三维高程夸张倍率及 3D/2D 视图模式控制；
- *   4. 针对当前编辑目标期数的 7 项三角网拓扑编辑工具与增量撤销/重做 (Undo/Redo)。
+ * 本次新增核心能力：
+ *   1. 【`.sjw` 测绘三角网双向无损导入导出】：
+ *      - 导入：自动识别 `.sjw` / `.SJW` 文件后缀（支持与 `.dat` 在同一选择框批量混合导入，
+ *        也支持点击顶部专用“导入 SJW”按钮导入），直接保留原始三角网全部拓扑面片而不重新剖分；
+ *      - 导出：支持将任意一期三角网（含拓扑编辑或 ERASE 删面后的最新状态）以及系统生成的
+ *        “多级放坡设计面”和“缝合后完整设计地形”一键无损导出为标准 `.sjw` 文件。
+ *   2. 【删面/清网与 Undo/Redo 显存零残影同步】：
+ *      - 新增 `refreshSlotTinAfterFullRebuild(slot)` 与智能 `handleUndo` / `handleRedo`，
+ *        在批量删除三角形、删除整幅三角网或撤销恢复后精准同步 GPU 显存瓦片与期数卡片三角形数。
  */
 
 import { frontendLogger } from '../bridge/kernel_bridge';
 import { ViewportCameraMode, ViewportPickEvent } from '../renderer/geo_viewport';
 import { TinRenderMode } from '../shaders/terrain_tin_shader';
 import {
+  DatSummary,
   PERIOD_COLOR_PALETTE,
   PeriodRecord,
   SlotId,
   SurfaceSlot,
+  TinSummary,
 } from '../types/geo_protocol';
 import {
   AppSharedContext,
   EditorToolMode,
   extractShortFileName,
+  isSjwFilePath,
   stripFileExtension,
 } from './app_state';
 
@@ -30,6 +37,7 @@ export interface PeriodControllerHooks {
   onCadTinSlotUpdated: (slot: SlotId | null) => void;
   onCancelCadDrawing: () => void;
   onBusinessBindingsChanged: () => void;
+  onClearTinSelectionAfterMutation: () => void;
 }
 
 export class PeriodController {
@@ -41,18 +49,37 @@ export class PeriodController {
     this.hooks = hooks;
   }
 
-  /**
-   * 绑定全部与期数管理、独立渲染显示控制及拓扑编辑相关的 UI 事件
-   */
   public bindEvents(): void {
     document.getElementById('btn-import-periods')?.addEventListener('click', () => {
-      void this.handleImportPeriods();
+      void this.handleImportFiles(false);
     });
     document.getElementById('btn-quick-add-period')?.addEventListener('click', () => {
-      void this.handleImportPeriods();
+      void this.handleImportFiles(false);
+    });
+    document.getElementById('btn-import-sjw')?.addEventListener('click', () => {
+      void this.handleImportFiles(true);
+    });
+    document.getElementById('btn-export-sjw')?.addEventListener('click', () => {
+      if (this.ctx.activeEditSlot !== null) {
+        const p = this.ctx.findPeriodBySlot(this.ctx.activeEditSlot);
+        void this.handleExportSlotToSjw(
+          this.ctx.activeEditSlot,
+          p ? p.name : `期数_${this.ctx.activeEditSlot}`
+        );
+      } else {
+        this.ctx.setStatus('请先导入至少一期三角网数据后再导出 .sjw');
+      }
     });
     document.getElementById('btn-clear-periods')?.addEventListener('click', () => {
       void this.handleClearAllPeriods();
+    });
+
+    // 派生放坡设计面与缝合地形的 SJW 一键导出按钮
+    document.getElementById('btn-export-grading-sjw')?.addEventListener('click', () => {
+      void this.handleExportSlotToSjw(SurfaceSlot.GradingDesignOnly, '多级放坡设计面');
+    });
+    document.getElementById('btn-export-merged-sjw')?.addEventListener('click', () => {
+      void this.handleExportSlotToSjw(SurfaceSlot.GradingMergedTerrain, '放坡缝合完整地形');
     });
 
     document.getElementById('btn-view-3d')?.addEventListener('click', () => {
@@ -72,7 +99,6 @@ export class PeriodController {
       }
     });
 
-    // 系统派生放坡图层开关
     document.getElementById('chk-layer-grading')?.addEventListener('change', (e) => {
       this.ctx.viewport
         .getTinManager(SurfaceSlot.GradingDesignOnly)
@@ -84,7 +110,6 @@ export class PeriodController {
         ?.setVisible((e.target as HTMLInputElement).checked);
     });
 
-    // 8 项完全独立的显示通道开关
     document.getElementById('chk-show-3d-surface')?.addEventListener('change', (e) => {
       this.ctx.viewport.setAllTinSurfaceVisible((e.target as HTMLInputElement).checked);
       this.checkTinChannelsNotice();
@@ -116,7 +141,6 @@ export class PeriodController {
       this.ctx.viewport.setPointCloudTintMix((e.target as HTMLInputElement).checked ? 0.85 : 0.0);
     });
 
-    // 三维实体设色方案
     document.getElementById('sel-tin-shader')?.addEventListener('change', (e) => {
       const sel = e.target as HTMLSelectElement;
       const mode = Number.parseInt(sel.value, 10) as TinRenderMode;
@@ -131,7 +155,6 @@ export class PeriodController {
       );
     });
 
-    // 等高线间距与三维高程夸张倍率
     document.getElementById('num-contour-interval')?.addEventListener('change', () => {
       this.applyContourIntervalFromUi();
     });
@@ -186,9 +209,6 @@ export class PeriodController {
     });
   }
 
-  /**
-   * 启动时同步 HTML 初始渲染显示配置到三维视口
-   */
   public syncInitialDisplayControlsToViewport(): void {
     const isChecked = (id: string, fallback: boolean): boolean => {
       const el = document.getElementById(id) as HTMLInputElement | null;
@@ -238,12 +258,12 @@ export class PeriodController {
     }
 
     const hintMap: Record<EditorToolMode, string> = {
-      orbit: '当前模式：自由旋转/平移/缩放视口，左键点击查询当前目标期三角网精确坐标与高程。',
+      orbit: '当前模式：自由旋转/平移/缩放视口，左键点击查询坐标与高程（也可直接键入 SELECT/ERASE）。',
       'flip-edge': '对角线翻转：左键点击任意三角网边附近，自动检查凸性并翻转共享对角线。',
       'edit-z': '修改点高程：左键点击任意三角网顶点，输入新的大地高程 H 并刷新局部法线。',
       'insert-pt': '插入新测点：左键点击三角形内部，输入高程自动剖分并恢复局部 Delaunay 性质。',
       'delete-pt': '删除顶点：左键点击待删顶点，自动提取星形空腔并局部重剖分三角网。',
-      breakline: '绘制特征线：依次左键点击节点，点击“完成并嵌入”锁定约束边（亦可先画 PLINE/3DPOLY 再一键嵌入）。',
+      breakline: '绘制特征线：依次左键点击节点，点击“完成并嵌入”锁定约束边。',
       'clip-poly': '多边形裁剪：依次左键点击外边界顶点，完成后自动平滑裁剪多边形外部三角形。',
       'grading-poly': '框选放坡轮廓：依次左键点击轮廓角点，完成后点击“生成放坡与算量”。',
     };
@@ -257,6 +277,61 @@ export class PeriodController {
     this.renderPeriodLayersList();
     this.ctx.syncAllPeriodSelectors();
     void this.refreshUndoRedoButtons();
+  }
+
+  /**
+   * 供批量删除三角形、清空整幅三角网等全网级修改后调用：清空旧显存瓦片并全量拉取最新网格状态
+   */
+  public async refreshSlotTinAfterFullRebuild(slot: SlotId): Promise<void> {
+    const tinMgr = this.ctx.viewport.getTinManager(slot);
+    if (tinMgr) {
+      tinMgr.clearAll();
+      await tinMgr.syncDirtyTiles();
+    }
+    const period = this.ctx.findPeriodBySlot(slot);
+    if (period && tinMgr) {
+      const curTris = tinMgr.getTotalTriangleCount();
+      if (period.tinSummary) {
+        period.tinSummary.tinTriangles = curTris;
+      } else {
+        period.tinSummary = {
+          inputPoints: period.datSummary.validPoints,
+          deduplicatedPoints: 0,
+          decimatedPoints: 0,
+          tinVertices: period.datSummary.validPoints,
+          tinTriangles: curTris,
+          totalTiles: tinMgr.getLoadedTileCount(),
+          elapsedSeconds: 0,
+        };
+      }
+      this.renderPeriodLayersList();
+    }
+    await this.refreshUndoRedoButtons();
+  }
+
+  /**
+   * 将任意指定槽位（用户期数或放坡设计面/缝合地形）的当前三角网无损导出为标准 `.sjw` 文件
+   */
+  public async handleExportSlotToSjw(slot: SlotId, displayLabel: string): Promise<void> {
+    const safeFileName = `${displayLabel.replace(/[\\/:*?"<>|\s·]+/g, '_')}.sjw`;
+    const savePath = await this.ctx.bridge.pickSaveSjwFileDialog(
+      `导出 [${displayLabel}] 为标准 .sjw 三角网文件`,
+      safeFileName
+    );
+    if (!savePath) return;
+
+    try {
+      this.ctx.setStatus(`正在无损导出 [${displayLabel}] 至 ${extractShortFileName(savePath)}...`);
+      const res = await this.ctx.bridge.exportSjwFile(slot, savePath);
+      this.ctx.setStatus(
+        `SJW 导出成功: 共写出 ${res.exportedTriangles.toLocaleString()} 个三角形 (${(res.bytesWritten / 1024).toFixed(1)} KB, ${(res.elapsedSeconds * 1000).toFixed(1)} ms)`
+      );
+    } catch (err) {
+      this.ctx.reportError('SJW_EXPORT', `导出 [${displayLabel}] 为 .sjw 失败`, err, {
+        slot,
+        savePath,
+      });
+    }
   }
 
   public async handleTerrainPickAction(ev: ViewportPickEvent): Promise<void> {
@@ -361,29 +436,51 @@ export class PeriodController {
 
   public async handleUndo(): Promise<void> {
     if (this.ctx.activeEditSlot === null) return;
+    const slot = this.ctx.activeEditSlot;
     try {
-      await this.ctx.bridge.undoTin(this.ctx.activeEditSlot);
-      await this.ctx.viewport.getTinManager(this.ctx.activeEditSlot)?.syncDirtyTiles();
+      await this.ctx.bridge.undoTin(slot);
+      const tinMgr = this.ctx.viewport.getTinManager(slot);
+      if (tinMgr) {
+        const updated = await tinMgr.syncDirtyTiles();
+        if (updated === 0) {
+          tinMgr.clearAll();
+        }
+        const period = this.ctx.findPeriodBySlot(slot);
+        if (period && period.tinSummary) {
+          period.tinSummary.tinTriangles = tinMgr.getTotalTriangleCount();
+          this.renderPeriodLayersList();
+        }
+      }
+      this.hooks.onClearTinSelectionAfterMutation();
       await this.refreshUndoRedoButtons();
-      this.ctx.setStatus('已撤销当前编辑期最近一次三角网拓扑修改');
+      this.ctx.setStatus('已撤销当前编辑期最近一次三角网修改');
     } catch (err) {
-      this.ctx.reportError('HISTORY', '撤销三角网修改失败', err, {
-        slot: this.ctx.activeEditSlot,
-      });
+      this.ctx.reportError('HISTORY', '撤销三角网修改失败', err, { slot });
     }
   }
 
   public async handleRedo(): Promise<void> {
     if (this.ctx.activeEditSlot === null) return;
+    const slot = this.ctx.activeEditSlot;
     try {
-      await this.ctx.bridge.redoTin(this.ctx.activeEditSlot);
-      await this.ctx.viewport.getTinManager(this.ctx.activeEditSlot)?.syncDirtyTiles();
+      await this.ctx.bridge.redoTin(slot);
+      const tinMgr = this.ctx.viewport.getTinManager(slot);
+      if (tinMgr) {
+        const updated = await tinMgr.syncDirtyTiles();
+        if (updated === 0) {
+          tinMgr.clearAll();
+        }
+        const period = this.ctx.findPeriodBySlot(slot);
+        if (period && period.tinSummary) {
+          period.tinSummary.tinTriangles = tinMgr.getTotalTriangleCount();
+          this.renderPeriodLayersList();
+        }
+      }
+      this.hooks.onClearTinSelectionAfterMutation();
       await this.refreshUndoRedoButtons();
-      this.ctx.setStatus('已重做当前编辑期三角网拓扑修改');
+      this.ctx.setStatus('已重做当前编辑期三角网修改');
     } catch (err) {
-      this.ctx.reportError('HISTORY', '重做三角网修改失败', err, {
-        slot: this.ctx.activeEditSlot,
-      });
+      this.ctx.reportError('HISTORY', '重做三角网修改失败', err, { slot });
     }
   }
 
@@ -414,7 +511,7 @@ export class PeriodController {
 
     if (this.ctx.periods.length === 0) {
       container.innerHTML =
-        '<div class="empty-period-hint">尚未导入土方数据。点击上方“导入期数数据”可一次导入单期或批量导入任意多期 .dat 点云文件。</div>';
+        '<div class="empty-period-hint">尚未导入土方数据。支持导入 .dat 点云或 .sjw 三角网文件（可一次多选）。</div>';
       return;
     }
 
@@ -436,9 +533,13 @@ export class PeriodController {
       swatch.className = 'period-swatch';
       swatch.style.backgroundColor = period.colorHex;
 
+      const fmtBadge = document.createElement('span');
+      fmtBadge.className = `period-fmt-badge ${period.sourceFormat}`;
+      fmtBadge.textContent = period.sourceFormat.toUpperCase();
+
       const nameEl = document.createElement('span');
       nameEl.className = 'period-name';
-      nameEl.title = `${period.name}\n文件: ${period.filePath}\n双击可自定义重命名`;
+      nameEl.title = `${period.name}\n来源: ${period.filePath}\n双击可自定义重命名`;
       nameEl.textContent = period.name;
       nameEl.addEventListener('dblclick', () => {
         const renamed = window.prompt('请输入该期土方数据的新名称:', period.name);
@@ -450,6 +551,7 @@ export class PeriodController {
       });
 
       titleWrap.appendChild(swatch);
+      titleWrap.appendChild(fmtBadge);
       titleWrap.appendChild(nameEl);
       header.appendChild(titleWrap);
 
@@ -463,7 +565,7 @@ export class PeriodController {
 
       const meta = document.createElement('div');
       meta.className = 'period-meta';
-      meta.textContent = `点云 ${period.datSummary.validPoints.toLocaleString()} | 三角网 ${triCount.toLocaleString()} 面`;
+      meta.textContent = `节点 ${period.datSummary.validPoints.toLocaleString()} | 三角网 ${triCount.toLocaleString()} 面`;
       card.appendChild(meta);
 
       const toggleRow = document.createElement('div');
@@ -527,7 +629,7 @@ export class PeriodController {
 
       const btnEdit = document.createElement('button');
       btnEdit.className = 'btn btn-xs';
-      btnEdit.textContent = isEditTarget ? '当前编辑' : '设为编辑';
+      btnEdit.textContent = isEditTarget ? '编辑中' : '设编辑';
       btnEdit.disabled = isEditTarget;
       btnEdit.addEventListener('click', () => this.setActiveEditSlot(period.slot));
 
@@ -541,22 +643,33 @@ export class PeriodController {
         );
       });
 
+      const btnExport = document.createElement('button');
+      btnExport.className = 'btn btn-xs btn-cad';
+      btnExport.textContent = '导SJW';
+      btnExport.title = '无损导出本期三角网为标准 .sjw 文件';
+      btnExport.addEventListener('click', () => {
+        void this.handleExportSlotToSjw(period.slot, period.name);
+      });
+
       const btnRebuild = document.createElement('button');
       btnRebuild.className = 'btn btn-xs';
-      btnRebuild.textContent = '重构网';
+      btnRebuild.textContent = '重构';
+      btnRebuild.title = '按当前抽稀步长和长边裁剪阈值重新构建本期 Delaunay 三角网';
       btnRebuild.addEventListener('click', () => {
         void this.handleRebuildPeriodTin(period.slot);
       });
 
       const btnDel = document.createElement('button');
       btnDel.className = 'btn btn-xs btn-danger-ghost';
-      btnDel.textContent = '删除';
+      btnDel.textContent = '删';
+      btnDel.title = '彻底移除该期全部点云与三角网数据';
       btnDel.addEventListener('click', () => {
         void this.handleRemovePeriod(period.slot);
       });
 
       actionsRow.appendChild(btnEdit);
       actionsRow.appendChild(btnFocus);
+      actionsRow.appendChild(btnExport);
       actionsRow.appendChild(btnRebuild);
       actionsRow.appendChild(btnDel);
       card.appendChild(actionsRow);
@@ -583,7 +696,7 @@ export class PeriodController {
     this.ctx.setStatus(
       mode === '3d'
         ? '已切换至 3D 立体透视模式（左键自由旋转、右键平移、滚轮缩放）'
-        : '已切换至 2D 平面正射俯视模式（北朝上，最适合精准平面绘线与核对等高线）'
+        : '已切换至 2D 平面正射俯视模式（北朝上，最适合 AutoCAD 精准绘线与框选）'
     );
   }
 
@@ -669,16 +782,21 @@ export class PeriodController {
     }
   }
 
-  private async handleImportPeriods(): Promise<void> {
+  /**
+   * 统一多文件导入入口：自动按扩展名路由至 `.sjw` 无损三角网导入或 `.dat` 点云构网
+   */
+  private async handleImportFiles(sjwOnlyDialog: boolean): Promise<void> {
     if (this.ctx.isImportBusy) {
-      this.ctx.setStatus('当前正在导入点云数据，请稍候完成...');
+      this.ctx.setStatus('当前正在导入数据，请稍候完成...');
       return;
     }
 
-    const filePaths = await this.ctx.bridge.pickDatFilesDialog(
-      '选择一个或多个测绘点云文件（每文件自动建立独立土方期数）',
-      true
-    );
+    const filePaths = sjwOnlyDialog
+      ? await this.ctx.bridge.pickSjwFilesDialog('选择一个或多个 .sjw 测绘三角网文件', true)
+      : await this.ctx.bridge.pickDatFilesDialog(
+          '选择一个或多个测绘点云 (.dat) 或三角网 (.sjw) 文件',
+          true
+        );
     if (filePaths.length === 0) return;
 
     this.ctx.isImportBusy = true;
@@ -690,6 +808,7 @@ export class PeriodController {
       for (let i = 0; i < filePaths.length; ++i) {
         const filePath = filePaths[i];
         const fileName = extractShortFileName(filePath);
+        const isSjw = isSjwFilePath(filePath);
         const periodIdx = this.ctx.nextPeriodDisplaySeq++;
         const defaultName = `第${periodIdx}期 · ${stripFileExtension(fileName)}`;
         const colorHex = PERIOD_COLOR_PALETTE[(periodIdx - 1) % PERIOD_COLOR_PALETTE.length];
@@ -698,9 +817,50 @@ export class PeriodController {
         let allocatedSlot: SlotId | null = null;
         try {
           allocatedSlot = await this.ctx.bridge.createPeriodSlot();
-          this.ctx.setStatus(`${progressTag}正在多线程解析 ${defaultName} (${fileName})...`);
+          let datSummary: DatSummary;
+          let tinSummary: TinSummary;
+          let initialShowPc = false;
 
-          const datSummary = await this.ctx.bridge.loadDatFile(allocatedSlot, filePath, 0);
+          if (isSjw) {
+            this.ctx.setStatus(`${progressTag}正在无损导入 SJW 三角网 ${defaultName}...`);
+            const sjwSum = await this.ctx.bridge.loadSjwFile(allocatedSlot, filePath, 128.0);
+            datSummary = {
+              fileBytes: sjwSum.fileBytes,
+              totalLinesScanned: sjwSum.rawTrianglesRead * 9,
+              validPoints: sjwSum.uniqueVertices,
+              skippedLines: 0,
+              malformedLines: 0,
+              filteredOutliers: 0,
+              elapsedSeconds: sjwSum.elapsedSeconds,
+              throughputMptsPerSec: 0,
+              rtcOrigin: sjwSum.rtcOrigin,
+              globalMin: sjwSum.globalMin,
+              globalMax: sjwSum.globalMax,
+              localMin: sjwSum.localMin,
+              localMax: sjwSum.localMax,
+            };
+            tinSummary = {
+              inputPoints: sjwSum.uniqueVertices,
+              deduplicatedPoints: 0,
+              decimatedPoints: 0,
+              tinVertices: sjwSum.uniqueVertices,
+              tinTriangles: sjwSum.validTriangles,
+              totalTiles: sjwSum.totalTiles,
+              elapsedSeconds: sjwSum.elapsedSeconds,
+            };
+            initialShowPc = false;
+          } else {
+            this.ctx.setStatus(`${progressTag}正在多线程解析 ${defaultName} (${fileName})...`);
+            datSummary = await this.ctx.bridge.loadDatFile(allocatedSlot, filePath, 0);
+            initialShowPc = this.ctx.periods.length === 0;
+            this.ctx.setStatus(`${progressTag}正在构建 ${defaultName} 分块 Delaunay 三角网...`);
+            tinSummary = await this.ctx.bridge.buildTin(
+              allocatedSlot,
+              decimationStep,
+              128.0,
+              maxEdgeLength
+            );
+          }
 
           if (!this.ctx.masterRtcOrigin) {
             this.ctx.masterRtcOrigin = [...datSummary.rtcOrigin];
@@ -712,15 +872,11 @@ export class PeriodController {
               datSummary.rtcOrigin[2] +
               0.5 * (datSummary.localMin[2] + datSummary.localMax[2]);
             const elevInput = document.getElementById('num-grade-elev') as HTMLInputElement | null;
-            if (elevInput) {
-              elevInput.value = (midGlobalZ + 8.0).toFixed(1);
-            }
+            if (elevInput) elevInput.value = (midGlobalZ + 8.0).toFixed(1);
             const cadUniformInp = document.getElementById(
               'num-cad-uniform-z'
             ) as HTMLInputElement | null;
-            if (cadUniformInp) {
-              cadUniformInp.value = midGlobalZ.toFixed(2);
-            }
+            if (cadUniformInp) cadUniformInp.value = midGlobalZ.toFixed(2);
             this.hooks.onMasterRtcInitialized(midGlobalZ);
           }
 
@@ -735,22 +891,12 @@ export class PeriodController {
             zBias
           );
 
-          this.ctx.setStatus(
-            `${progressTag}${defaultName} 解析完毕 (${datSummary.validPoints.toLocaleString()} 点)，正在构建八叉树...`
-          );
+          // 同时为 .dat 与 .sjw 的顶点集构建八叉树，便于按需开启测点云查看
           const octreeSummary = await this.ctx.bridge.buildOctree(allocatedSlot);
           octree.clearAll();
           octree.setBuilt(true);
-          const initialShowPc = isFirst;
           octree.setVisible(initialShowPc);
 
-          this.ctx.setStatus(`${progressTag}正在构建 ${defaultName} 分块 Delaunay 三角网...`);
-          const tinSummary = await this.ctx.bridge.buildTin(
-            allocatedSlot,
-            decimationStep,
-            128.0,
-            maxEdgeLength
-          );
           tin.clearAll();
           await tin.syncDirtyTiles();
           tin.setVisible(true);
@@ -761,12 +907,13 @@ export class PeriodController {
             name: defaultName,
             filePath,
             fileName,
+            sourceFormat: isSjw ? 'sjw' : 'dat',
             colorHex,
             showPointCloud: initialShowPc,
             showTin: true,
             tinOpacity: initialOpacity,
-            decimationStep,
-            maxEdgeLength,
+            decimationStep: isSjw ? 0 : decimationStep,
+            maxEdgeLength: isSjw ? 0 : maxEdgeLength,
             datSummary,
             octreeSummary,
             tinSummary,
@@ -802,18 +949,17 @@ export class PeriodController {
           frontendLogger.info(
             'IMPORT',
             () =>
-              `期数 ${defaultName} (slot=${allocatedSlot}) 导入完成: ${datSummary.validPoints} 点, ${tinSummary.tinTriangles} 三角形`
+              `期数 ${defaultName} (${isSjw ? 'SJW' : 'DAT'}, slot=${allocatedSlot}) 导入完成: ${tinSummary.tinTriangles} 三角形`
           );
         } catch (err) {
           if (allocatedSlot !== null) {
             this.ctx.viewport.removePeriodLayer(allocatedSlot);
             await this.ctx.bridge.removePeriodSlot(allocatedSlot).catch(() => undefined);
           }
-          this.ctx.reportError('IMPORT', `导入点云文件 ${fileName} 失败`, err, {
+          this.ctx.reportError('IMPORT', `导入文件 ${fileName} 失败`, err, {
             filePath,
+            isSjw,
             allocatedSlot,
-            decimationStep,
-            maxEdgeLength,
           });
         }
       }
@@ -825,7 +971,7 @@ export class PeriodController {
         }
         await this.refreshUndoRedoButtons();
         this.ctx.setStatus(
-          `成功导入 ${successCount} 期数据（共 ${this.ctx.periods.length} 期，已统一坐标系）`
+          `成功导入 ${successCount} 期数据（当前共 ${this.ctx.periods.length} 期，已统一主坐标原点）`
         );
       }
     } finally {
@@ -853,6 +999,7 @@ export class PeriodController {
         await tinMgr.syncDirtyTiles();
       }
 
+      this.hooks.onClearTinSelectionAfterMutation();
       this.renderPeriodLayersList();
       await this.refreshUndoRedoButtons();
       this.ctx.setStatus(
@@ -909,6 +1056,7 @@ export class PeriodController {
         }
       }
 
+      this.hooks.onClearTinSelectionAfterMutation();
       this.ctx.recomputeGlobalBounds();
       this.ctx.viewport.rebalancePointBudgets();
       this.renderPeriodLayersList();
@@ -946,6 +1094,7 @@ export class PeriodController {
       const rtcEl = document.getElementById('hud-rtc-origin');
       if (rtcEl) rtcEl.textContent = '未加载';
 
+      this.hooks.onClearTinSelectionAfterMutation();
       this.ctx.recomputeGlobalBounds();
       this.renderPeriodLayersList();
       this.ctx.syncAllPeriodSelectors();

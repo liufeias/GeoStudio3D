@@ -1,19 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 # ==============================================================================
-# 项目名称：GeoKernelCore（三维测绘点云、多期三角网土方与多级放坡空间几何内核）
-# 版本：2.4.0（模块化拆分架构 + 进程级崩溃/断言调用栈诊断 + 最后一级边坡自动延长求交）
-#
-# 设计规范：
-#   1. 严格遵循模块化目录结构：
-#      - 公共头文件位于：include/geo_kernel/
-#      - 拆分后的高内聚实现文件位于：src/
-#   2. 配置阶段执行严格文件完整性预检，缺失任意源码文件立即输出清晰中文清单并中止。
-#   3. 严格保持 IEEE 754 精确浮点语义（禁用 -ffast-math / 启用 /fp:precise），
-#      确保 Shewchuk 自适应精确几何谓词在任意优化级别下符号 100% 数学精确。
+# 项目名称：GeoKernelCore（三维测绘点云、多期三角网土方、SJW 读写与多级放坡空间几何内核）
+# 版本：2.5.0（模块化架构 + SJW 无损双向导入导出 + AutoCAD 选区与批量删面 + 全链路崩溃诊断）
 # ==============================================================================
 project(GeoKernelCore
-    VERSION 2.4.0
-    DESCRIPTION "Enterprise C++20 Geospatial Point Cloud, Multi-Period TIN, Earthwork & Grading Kernel"
+    VERSION 2.5.0
+    DESCRIPTION "Enterprise C++20 Geospatial Point Cloud, SJW TIN I/O, Selection, Earthwork & Grading Kernel"
     LANGUAGES CXX C
 )
 
@@ -76,7 +68,7 @@ endif()
 find_package(Threads REQUIRED)
 
 # ------------------------------------------------------------------------------
-# 严格声明模块化后的核心几何内核头文件与实现源文件路径
+# 严格声明模块化核心几何内核头文件与实现源文件路径
 # ------------------------------------------------------------------------------
 set(GEO_KERNEL_HEADERS
     include/geo_kernel/core_types.hpp
@@ -84,9 +76,11 @@ set(GEO_KERNEL_HEADERS
     include/geo_kernel/exact_predicates.hpp
     include/geo_kernel/mmap_reader.hpp
     include/geo_kernel/dat_parser.hpp
+    include/geo_kernel/sjw_io.hpp
     include/geo_kernel/point_octree.hpp
     include/geo_kernel/tiled_tin.hpp
     include/geo_kernel/tin_editor.hpp
+    include/geo_kernel/tin_selection_ops.hpp
     include/geo_kernel/earthwork_calculator.hpp
     include/geo_kernel/slope_grading.hpp
     include/geo_kernel/geo_kernel_c_api.h
@@ -98,9 +92,11 @@ set(GEO_KERNEL_SOURCES
     src/exact_predicates.cpp
     src/mmap_reader.cpp
     src/dat_parser.cpp
+    src/sjw_io.cpp
     src/point_octree.cpp
     src/tiled_tin.cpp
     src/tin_editor.cpp
+    src/tin_selection_ops.cpp
     src/earthwork_calculator.cpp
     src/slope_grading_geometry.cpp
     src/slope_grading_daylight.cpp

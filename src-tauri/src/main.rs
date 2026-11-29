@@ -1,16 +1,18 @@
-//! GeoStudio 3D Tauri v2 桌面端后端宿主入口
+//! GeoStudio 3D Tauri v2 桌面端后端宿主入口 (v2.5.0)
 //!
-//! 本次诊断与健壮性增强要点：
-//!   1. 【Rust 全局 Panic 钩子 + 全栈回溯】：
-//!      - 启动即安装 `std::panic::set_hook`，捕获任意线程未预期 Panic 并采集完整
-//!        `std::backtrace::Backtrace::force_capture()`，同步输出至控制台与 `logs/geostudio3d.log`；
-//!   2. 【全链路控制台详尽错误输出】：
-//!      - 无论 Debug 还是 Release 构建，所有 `WARN` / `ERROR` 级别前端异常、Rust IPC 失败及
-//!        C++20 几何内核错误均会立即带时间戳、线程 ID、参数快照输出至控制台与日志文件；
-//!      - 放坡、土方算量、构网与点云导入命令执行前后均输出关键入参与执行结果摘要，极大缩短排障时间；
-//!   3. 【C++ 崩溃诊断自动装配】：
-//!      - 在挂载 `cpp_kernel_log_bridge` 之后立即调用 `install_crash_diagnostics()`，打通 C++20
-//!        Debug CRT 断言、SEH 异常与 Rust 宿主的统一日志流。
+//! 健壮性与工程能力说明：
+//!   1. 【全链路 UTF-8 控制台日志与全局 Rust Panic 栈回溯】：
+//!      - Windows 平台自动锁定标准流为 `_O_TEXT` 并通过 Win32 `WriteConsoleW` / `WriteFile`
+//!        直写中文日志，彻底免疫 UCRT Debug 断言；
+//!      - 全局捕获 Rust Panic 与 C++20 崩溃/断言日志，同步汇聚至控制台与 `logs/geostudio3d.log`。
+//!   2. 【`.sjw` 测绘三角网双向无损读写 IPC 命令】：
+//!      - `cmd_load_sjw`：异步线程调用内核无损解析 `.sjw` 文件并建立完整邻接分块三角网；
+//!      - `cmd_export_sjw`：异步线程将任意期数或放坡派生三角网无损导出为标准 `.sjw` 文件。
+//!   3. 【AutoCAD 风格选择与删除 IPC 命令】：
+//!      - `cmd_select_tin_triangles_frustum`：四平面选框视锥体窗选/窗交三角形快速查询；
+//!      - `cmd_get_tin_triangles_xyz`：提取选中三角形局部三维坐标供前端高精度高亮渲染；
+//!      - `cmd_tin_delete_triangles`：安全批量删除选中三角形（自动进入统一 Undo 栈）；
+//!      - `cmd_tin_clear`：安全删除整幅三角网（保留点云，并支持 Ctrl+Z 撤销恢复）。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -18,8 +20,8 @@ mod kernel_ffi;
 
 use kernel_ffi::{
     GeoCameraQuery, GeoDatSummary, GeoEarthworkSummary, GeoGradingParams, GeoGradingSummary,
-    GeoKernelLib, GeoOctreeSummary, GeoRayHitResult, GeoSlopeStageSpec, GeoStatus, GeoTinSummary,
-    SafeGeoProject,
+    GeoKernelLib, GeoOctreeSummary, GeoRayHitResult, GeoSjwExportSummary, GeoSjwImportSummary,
+    GeoSlopeStageSpec, GeoStatus, GeoTinSummary, SafeGeoProject,
 };
 use serde::{Deserialize, Serialize};
 use std::backtrace::Backtrace;
@@ -194,7 +196,6 @@ fn init_app_logger() {
         });
     let _ = GLOBAL_LOG_FILE.set(Mutex::new(log_file));
 
-    // 安装全局 Rust Panic 捕获钩子，输出完整源码位置与回溯栈至控制台和日志文件
     std::panic::set_hook(Box::new(|panic_info| {
         let location = panic_info
             .location()
@@ -380,7 +381,7 @@ struct GradingSummaryDto {
 }
 
 // ==============================================================================
-// 3. Tauri 异步与同步业务命令集（附带详尽错误控制台诊断）
+// 3. Tauri 异步与同步业务命令集
 // ==============================================================================
 
 #[tauri::command]
@@ -390,7 +391,6 @@ fn cmd_is_debug_mode() -> bool {
 
 #[tauri::command]
 fn cmd_write_frontend_log(level: String, module: String, message: String) {
-    // Release 模式下也始终保留前端 WARN 与 ERROR 日志输出至控制台和文件，方便现场排错
     let is_important = level.eq_ignore_ascii_case("ERROR") || level.eq_ignore_ascii_case("WARN");
     if cfg!(debug_assertions) || is_important {
         let mod_name = format!("FE:{}", module);
@@ -441,14 +441,18 @@ async fn cmd_load_dat(
     app_log(
         "INFO",
         "IPC",
-        &format!("开始导入点云: slot={}, coord_order={}, path={}", slot, coord_order, file_path),
+        &format!(
+            "开始导入点云: slot={}, coord_order={}, path={}",
+            slot, coord_order, file_path
+        ),
     );
     let t0 = Instant::now();
     let proj = Arc::clone(&state.project);
     let path_for_log = file_path.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || proj.load_dat(slot, &file_path, coord_order))
-        .await
-        .map_err(|e| format!("后台任务调度异常: {}", e))?;
+    let res =
+        tauri::async_runtime::spawn_blocking(move || proj.load_dat(slot, &file_path, coord_order))
+            .await
+            .map_err(|e| format!("后台任务调度异常: {}", e))?;
     match &res {
         Ok(s) => app_log(
             "INFO",
@@ -464,6 +468,85 @@ async fn cmd_load_dat(
             "ERROR",
             "IPC",
             &format!("导入点云失败: slot={}, path={}, 原因={}", slot, path_for_log, e),
+        ),
+    }
+    res
+}
+
+#[tauri::command]
+async fn cmd_load_sjw(
+    state: State<'_, AppKernelState>,
+    slot: i32,
+    file_path: String,
+    tile_size: Option<f64>,
+) -> Result<GeoSjwImportSummary, String> {
+    let ts = tile_size.unwrap_or(128.0);
+    app_log(
+        "INFO",
+        "SJW",
+        &format!("开始无损导入 SJW 三角网: slot={}, tile_size={}, path={}", slot, ts, file_path),
+    );
+    let t0 = Instant::now();
+    let proj = Arc::clone(&state.project);
+    let path_for_log = file_path.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || proj.load_sjw(slot, &file_path, ts))
+        .await
+        .map_err(|e| format!("后台任务调度异常: {}", e))?;
+    match &res {
+        Ok(s) => app_log(
+            "INFO",
+            "SJW",
+            &format!(
+                "导入 SJW 完成: slot={}, valid_tris={}, unique_verts={}, tiles={}, 耗时 {:.1} ms",
+                slot,
+                s.valid_triangles,
+                s.unique_vertices,
+                s.total_tiles,
+                t0.elapsed().as_secs_f64() * 1000.0
+            ),
+        ),
+        Err(e) => app_log(
+            "ERROR",
+            "SJW",
+            &format!("导入 SJW 失败: slot={}, path={}, 原因={}", slot, path_for_log, e),
+        ),
+    }
+    res
+}
+
+#[tauri::command]
+async fn cmd_export_sjw(
+    state: State<'_, AppKernelState>,
+    slot: i32,
+    file_path: String,
+) -> Result<GeoSjwExportSummary, String> {
+    app_log(
+        "INFO",
+        "SJW",
+        &format!("开始无损导出 SJW 三角网: slot={}, path={}", slot, file_path),
+    );
+    let t0 = Instant::now();
+    let proj = Arc::clone(&state.project);
+    let path_for_log = file_path.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || proj.export_sjw(slot, &file_path))
+        .await
+        .map_err(|e| format!("后台任务调度异常: {}", e))?;
+    match &res {
+        Ok(s) => app_log(
+            "INFO",
+            "SJW",
+            &format!(
+                "导出 SJW 完成: slot={}, exported_tris={}, bytes={}, 耗时 {:.1} ms",
+                slot,
+                s.exported_triangles,
+                s.bytes_written,
+                t0.elapsed().as_secs_f64() * 1000.0
+            ),
+        ),
+        Err(e) => app_log(
+            "ERROR",
+            "SJW",
+            &format!("导出 SJW 失败: slot={}, path={}, 原因={}", slot, path_for_log, e),
         ),
     }
     res
@@ -657,6 +740,74 @@ fn cmd_get_dirty_tin_tiles(
         proj.lib.check_status(st2)?;
     }
     Ok(tiles)
+}
+
+#[tauri::command]
+fn cmd_select_tin_triangles_frustum(
+    state: State<'_, AppKernelState>,
+    slot: i32,
+    frustum_planes: Vec<[f64; 4]>,
+    crossing_mode: bool,
+    max_results: Option<u32>,
+) -> Result<Vec<u32>, String> {
+    if frustum_planes.len() != 4 {
+        return Err("选框视锥体裁剪平面数量必须严格为 4 个".to_string());
+    }
+    let mut planes = [[0.0f64; 4]; 4];
+    for i in 0..4 {
+        planes[i] = frustum_planes[i];
+    }
+    state
+        .project
+        .select_tin_triangles_frustum(slot, &planes, crossing_mode, max_results.unwrap_or(100_000))
+        .map_err(|e| {
+            app_log("ERROR", "SELECT", &format!("视锥体框选三角形失败 (slot={}): {}", slot, e));
+            e
+        })
+}
+
+#[tauri::command]
+fn cmd_get_tin_triangles_xyz(
+    state: State<'_, AppKernelState>,
+    slot: i32,
+    triangle_ids: Vec<u32>,
+) -> Result<Vec<f64>, String> {
+    state
+        .project
+        .get_tin_triangles_xyz(slot, &triangle_ids)
+        .map_err(|e| {
+            app_log("ERROR", "SELECT", &format!("提取选中三角形坐标失败 (slot={}): {}", slot, e));
+            e
+        })
+}
+
+#[tauri::command]
+fn cmd_tin_delete_triangles(
+    state: State<'_, AppKernelState>,
+    slot: i32,
+    triangle_ids: Vec<u32>,
+) -> Result<u32, String> {
+    app_log(
+        "INFO",
+        "ERASE",
+        &format!("批量删除三角网三角形: slot={}, count={}", slot, triangle_ids.len()),
+    );
+    state
+        .project
+        .tin_delete_triangles(slot, &triangle_ids)
+        .map_err(|e| {
+            app_log("ERROR", "ERASE", &format!("批量删除三角形失败 (slot={}): {}", slot, e));
+            e
+        })
+}
+
+#[tauri::command]
+fn cmd_tin_clear(state: State<'_, AppKernelState>, slot: i32) -> Result<(), String> {
+    app_log("INFO", "ERASE", &format!("删除整幅三角网: slot={}", slot));
+    state.project.tin_clear(slot).map_err(|e| {
+        app_log("ERROR", "ERASE", &format!("删除整幅三角网失败 (slot={}): {}", slot, e));
+        e
+    })
 }
 
 #[tauri::command]
@@ -1025,7 +1176,7 @@ fn try_run_app() -> Result<(), String> {
     app_log(
         "INFO",
         "BOOT",
-        &format!("=== GeoStudio 3D ({}) 多期土方与全链路诊断引擎启动 ===", mode_label),
+        &format!("=== GeoStudio 3D v2.5 ({}) 启动初始化 ===", mode_label),
     );
 
     let kernel_lib = Arc::new(GeoKernelLib::load_auto(|msg| {
@@ -1110,11 +1261,17 @@ fn try_run_app() -> Result<(), String> {
             cmd_clear_all_periods,
             cmd_list_period_slots,
             cmd_load_dat,
+            cmd_load_sjw,
+            cmd_export_sjw,
             cmd_build_octree,
             cmd_build_tin,
             cmd_query_visible_octree_nodes,
             cmd_query_elevation,
             cmd_get_dirty_tin_tiles,
+            cmd_select_tin_triangles_frustum,
+            cmd_get_tin_triangles_xyz,
+            cmd_tin_delete_triangles,
+            cmd_tin_clear,
             cmd_pick_tin_ray,
             cmd_tin_flip_edge,
             cmd_tin_modify_vertex_z,
