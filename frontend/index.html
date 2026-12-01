@@ -7,8 +7,8 @@
   <!--
     文档解析最早期注册全局捕获阶段右键菜单屏蔽器：
     1. 彻底禁止 WebView2 / WebKitGTK / WKWebView 弹出浏览器默认 HTML 右键菜单；
-    2. 仅调用 preventDefault() 而不阻断事件冒泡，确保三维视口右键拖拽旋转、AutoCAD 绘图右键短按确认
-       以及 SELECT / ERASE 右键结束选集全部正常工作。
+    2. 仅调用 preventDefault() 而不阻断事件冒泡，确保三维视口右键拖拽旋转、AutoCAD 绘图右键短按确认、
+       SELECT / ERASE 右键结束选集及实时剖面拉线右键提交全部正常工作。
   -->
   <script>
     (function () {
@@ -24,17 +24,17 @@
 <body>
   <div id="app-root">
     <!-- =====================================================================
-         区域 1：顶部 5 步工程作业流水线功能区 (Ribbon)
+         区域 1：顶部 6 步工程作业流水线功能区 (Ribbon)
          ===================================================================== -->
     <header class="ribbon-header">
-      <!-- 顶行：版本徽标、当前工程名称、5 步流程标签页、全局撤销/重做/全图居中 -->
+      <!-- 顶行：版本徽标、当前工程名称、6 步生产闭环标签页、全局撤销/重做/全图居中 -->
       <div class="ribbon-top-bar">
         <div class="brand-area">
-          <span class="brand-badge">GEO v3.1</span>
+          <span class="brand-badge">GEO v3.2</span>
           <span id="hdr-project-name" class="project-name-title" title="当前工程名称">未命名土方工程</span>
         </div>
 
-        <nav class="ribbon-tabs" role="tablist" aria-label="五步工程作业流水线">
+        <nav class="ribbon-tabs" role="tablist" aria-label="六步工程作业流水线">
           <button class="ribbon-tab-btn active" data-ribbon-tab="project" role="tab">
             1. 工程与数据
           </button>
@@ -49,6 +49,9 @@
           </button>
           <button class="ribbon-tab-btn" data-ribbon-tab="earthwork" role="tab">
             5. 土方算量
+          </button>
+          <button class="ribbon-tab-btn" data-ribbon-tab="delivery" role="tab">
+            6. 核验与交付
           </button>
         </nav>
 
@@ -203,25 +206,51 @@
             </span>
           </div>
         </div>
+
+        <!-- 工序 6：成果核验与行业交付（第三阶段核心闭环） -->
+        <div class="ribbon-strip" data-ribbon-panel="delivery" style="display: none;">
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">多期成果核验</span>
+            <button id="btn-ribbon-profile-draw" class="btn btn-sm btn-cad" title="在三维视口直接拉线，实时打开 2D 多期高程剖面对比窗">
+              3D 拉线实时剖面
+            </button>
+            <button id="btn-ribbon-profile-from-cad" class="btn btn-sm" title="沿当前选中的 CAD 多段线或路线中心线一键执行多期剖面对比">
+              沿 CAD 线切剖面
+            </button>
+            <button id="btn-ribbon-gen-heatmap" class="btn btn-sm btn-primary" title="生成两期或平场填挖高差 3D 红蓝热力图，直观定位超挖与飞点">
+              生成 3D 填挖热力图
+            </button>
+          </div>
+          <span class="ribbon-sep"></span>
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">行业标准成果交付</span>
+            <button id="btn-ribbon-export-dxf" class="btn btn-sm btn-cad" title="导出 AutoCAD R12 分层 .dxf 施工图纸（含三角网、等高线、方格网、横断面图集与 CAD 矢量）">
+              导出分层 AutoCAD (.dxf)
+            </button>
+            <button id="btn-ribbon-export-xlsx" class="btn btn-sm btn-emerald" title="导出原生多工作表审计级 Excel 土方计算书（自带实时 SUM 复核公式）">
+              导出审计 Excel 计算书 (.xlsx)
+            </button>
+          </div>
+        </div>
       </div>
     </header>
 
     <!-- =====================================================================
-         主体三栏工作区：左(工程资源树) + 中(3D视口/悬浮条/命令行) + 右(上下文属性与任务面板)
+         主体三栏工作区：左(工程资源树) + 中(3D视口/热力图例/2D剖面窗/命令行) + 右(上下文属性与任务面板)
          ===================================================================== -->
     <main class="workspace-body">
       <!-- 区域 2：左侧唯一真相工程资源树 (Project Explorer) -->
       <aside class="side-panel explorer-panel">
         <div class="panel-pane-header">
           <span>工程资源树 (Explorer)</span>
-          <button id="btn-explorer-overview" class="btn btn-xs active" title="查看工程总览与五步导引">
+          <button id="btn-explorer-overview" class="btn btn-xs active" title="查看工程总览与六步作业导引">
             工程总览
           </button>
         </div>
         <div id="project-explorer-tree" class="explorer-tree-scroll"></div>
       </aside>
 
-      <!-- 区域 3：中央三维主视口 + 悬浮视图控制条 + AutoCAD 命令行 -->
+      <!-- 区域 3：中央三维主视口 + 悬浮视图控制条 + 实时 2D 剖面对比停靠窗 + AutoCAD 命令行 -->
       <section class="center-stage">
         <div class="viewport-container">
           <canvas id="gl-canvas"></canvas>
@@ -302,6 +331,17 @@
             </div>
           </div>
 
+          <!-- 第三阶段新增：左下角 3D 填挖高差红蓝热力图动态色标图例卡 -->
+          <div id="hud-heatmap-legend" class="hud-heatmap-legend" style="display: none;">
+            <div class="hm-legend-title">3D 填挖高差热力图色标 (ΔZ = 目标 - 原地面)</div>
+            <div class="hm-gradient-bar"></div>
+            <div class="hm-legend-labels">
+              <span id="hm-leg-min">-5.0m (深挖)</span>
+              <span id="hm-leg-zero">±0.05m 平衡</span>
+              <span id="hm-leg-max">+5.0m (深填)</span>
+            </div>
+          </div>
+
           <!-- AutoCAD 实时选择集计数胶囊 -->
           <div id="hud-selection-badge" class="hud-selection-badge" style="display: none;"></div>
 
@@ -341,6 +381,33 @@
           </div>
         </div>
 
+        <!-- 第三阶段新增：交互式实时 2D 多期高程剖面对比停靠窗（支持高分屏与 3D 双向定位联动） -->
+        <section id="profile-compare-dock" class="profile-compare-dock" style="display: none;" aria-label="实时 2D 多期高程剖面对比窗">
+          <div class="profile-dock-header">
+            <div class="profile-dock-title-group">
+              <span class="profile-dock-badge">2D 实时剖面核验</span>
+              <span id="profile-dock-stats" class="profile-dock-stats">等待剖面采样...</span>
+            </div>
+            <div class="profile-dock-actions">
+              <button id="btn-profile-dock-resample" class="btn btn-xs btn-cad" title="按最新步长或修编后的地形重新采样本条剖面线">
+                刷新重采
+              </button>
+              <button id="btn-profile-dock-close" class="btn btn-xs btn-danger-ghost" title="隐藏 2D 剖面对比窗（保留 3D 剖面切线）">
+                收起 ×
+              </button>
+            </div>
+          </div>
+          <div class="profile-dock-meta-row">
+            <div id="profile-dock-legend" class="profile-dock-legend"></div>
+            <div id="profile-hover-readout" class="profile-hover-readout">
+              在剖面图上移动鼠标可联动 3D 定位球核查高差，单击任意处可居中定位
+            </div>
+          </div>
+          <div class="profile-canvas-wrap">
+            <canvas id="profile-compare-canvas"></canvas>
+          </div>
+        </section>
+
         <!-- AutoCAD 经典底部命令行停靠栏 -->
         <section class="cad-command-dock" aria-label="AutoCAD 风格命令行">
           <div id="cad-cmd-history" class="cad-cmd-history"></div>
@@ -370,7 +437,7 @@
       <!-- 区域 4：右侧上下文动态属性与任务面板 (Context Inspector) -->
       <aside class="side-panel inspector-panel">
         <div class="panel-pane-header">
-          <span id="inspector-header-title">工程概况与作业导引</span>
+          <span id="inspector-header-title">工程概况与六步作业导引</span>
         </div>
 
         <div class="inspector-scroll">
@@ -484,7 +551,6 @@
 
           <!-- 专属任务视图 C：第二阶段四大土方算量协同工作台 -->
           <div id="inspector-task-earthwork" class="inspector-task-view" style="display: none;">
-            <!-- 顶部 4 模式算量引擎子选项卡 -->
             <div class="ew-subtabs-bar" role="tablist" aria-label="四大土方算量引擎切换">
               <button class="ew-subtab-btn active" data-ew-subtab="tin" role="tab">三角网法</button>
               <button class="ew-subtab-btn" data-ew-subtab="grid_cells" role="tab">方格网法</button>
@@ -492,7 +558,6 @@
               <button class="ew-subtab-btn" data-ew-subtab="balance" role="tab">平衡标高</button>
             </div>
 
-            <!-- 公共数据源选择区（基准期 + 对比期 + ROI 范围线 + 清除 3D 算量叠加层） -->
             <section class="panel-card" style="margin-bottom: 8px;">
               <div id="ew-active-task-meta" class="ew-task-meta-banner" style="display: none;"></div>
               <div class="roi-status-bar">
@@ -518,7 +583,7 @@
               </div>
             </section>
 
-            <!-- 子面板 1：两期三角网法（精确三棱柱叠加 + 快速网格微分估算） -->
+            <!-- 子面板 1：两期三角网法 -->
             <div class="ew-subpanel" data-ew-subpanel="tin">
               <section class="panel-card">
                 <h3 class="card-title">两期三角网精确三棱柱算量</h3>
@@ -540,7 +605,7 @@
               </section>
             </div>
 
-            <!-- 子面板 2：国标方格网法（自定义边长/旋转角/统一平场/零填挖线/逐格明细） -->
+            <!-- 子面板 2：国标方格网法 -->
             <div class="ew-subpanel" data-ew-subpanel="grid_cells" style="display: none;">
               <section class="panel-card">
                 <h3 class="card-title">国标方格网法算量配置</h3>
@@ -607,7 +672,7 @@
               </section>
             </div>
 
-            <!-- 子面板 3：线性工程横断面法（中心线/桩距/左右宽/积分公式/逐桩号表与3D断面线） -->
+            <!-- 子面板 3：线性工程横断面法 -->
             <div class="ew-subpanel" data-ew-subpanel="section" style="display: none;">
               <section class="panel-card">
                 <h3 class="card-title">道路 / 河道 / 管沟横断面法</h3>
@@ -703,7 +768,7 @@
               </section>
             </div>
 
-            <!-- 子面板 4：场地平场土方零填挖平衡标高解析自动试算 -->
+            <!-- 子面板 4：零填挖平衡标高自动试算 -->
             <div class="ew-subpanel" data-ew-subpanel="balance" style="display: none;">
               <section class="panel-card">
                 <h3 class="card-title">场地零填挖平衡标高自动试算</h3>
@@ -758,6 +823,155 @@
                 </div>
               </section>
             </div>
+          </div>
+
+          <!-- 专属任务视图 D：第三阶段成果核验与行业交付工作台 -->
+          <div id="inspector-task-delivery" class="inspector-task-view delivery-stack" style="display: none;">
+            <!-- 卡片 1：实时多期 2D 高程剖面对比核验 -->
+            <section class="panel-card">
+              <h3 class="card-title">1. 实时多期 2D 高程剖面核验</h3>
+              <p class="hint-text">
+                一次性对全部已加载地形曲面（含放坡设计面）并发切取高程剖面，悬停 2D 剖面窗即可联动 3D 视口排查飞点与错台。
+              </p>
+              <div class="form-group">
+                <label for="num-profile-step">沿切线平面采样步长 (m)</label>
+                <input type="number" id="num-profile-step" class="form-control" value="0.5" min="0.05" max="50" step="0.1" />
+              </div>
+              <div class="inline-actions">
+                <button id="btn-deliv-draw-profile" class="btn btn-primary btn-sm">3D 视口拉线剖切</button>
+                <button id="btn-deliv-profile-from-cad" class="btn btn-cad btn-sm">沿 CAD 线剖切</button>
+              </div>
+              <button id="btn-deliv-clear-profile" class="btn btn-danger-ghost btn-xs btn-full" style="margin-top: 6px;">
+                清除当前剖面切线与 2D 窗口
+              </button>
+            </section>
+
+            <!-- 卡片 2：填挖高差 3D 红蓝热力图 -->
+            <section class="panel-card">
+              <h3 class="card-title">2. 填挖高差 3D 红蓝热力图</h3>
+              <div class="form-group">
+                <label for="sel-hm-base-period">基准期 (原地面)</label>
+                <select id="sel-hm-base-period" class="form-control"></select>
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="chk-hm-uniform" />
+                <span>按统一平场设计标高生成热力图</span>
+              </label>
+              <div class="form-group" id="row-hm-target-period">
+                <label for="sel-hm-target-period">对比期 (目标设计/收方面)</label>
+                <select id="sel-hm-target-period" class="form-control"></select>
+              </div>
+              <div class="form-group" id="row-hm-design-z" style="display: none;">
+                <label for="num-hm-design-z">统一平场大地高程 H (m)</label>
+                <input type="number" id="num-hm-design-z" class="form-control" value="100.0" step="0.5" />
+              </div>
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="num-hm-step">采样步长 (m, 0=自动)</label>
+                  <input type="number" id="num-hm-step" class="form-control" value="0.0" min="0" max="50" step="0.5" />
+                </div>
+                <div class="form-group">
+                  <label for="num-hm-zero-band">零平衡带宽 (m)</label>
+                  <input type="number" id="num-hm-zero-band" class="form-control" value="0.05" min="0" max="2" step="0.01" />
+                </div>
+              </div>
+              <div class="inline-actions">
+                <button id="btn-gen-heatmap" class="btn btn-primary btn-sm">生成 3D 红蓝热力图</button>
+                <button id="btn-clear-heatmap" class="btn btn-danger-ghost btn-sm">清除热力图</button>
+              </div>
+
+              <!-- 纯 GPU Uniform 0ms 动态微调区 -->
+              <div class="hm-style-controls">
+                <label class="checkbox-row" style="margin-bottom: 4px;">
+                  <input type="checkbox" id="chk-hm-visible" checked />
+                  <span>显示 3D 填挖热力网格与色标图例</span>
+                </label>
+                <div class="form-group" style="margin-bottom: 5px;">
+                  <label for="rng-hm-scale">色标满量程 (防飞点截断): <strong id="lbl-hm-scale">±5.0 m</strong></label>
+                  <input type="range" id="rng-hm-scale" min="0.5" max="30" step="0.5" value="5.0" />
+                </div>
+                <div class="form-group" style="margin-bottom: 0;">
+                  <label for="rng-hm-opacity">热力图不透明度: <strong id="lbl-hm-opacity">82%</strong></label>
+                  <input type="range" id="rng-hm-opacity" min="0.15" max="1.0" step="0.05" value="0.82" />
+                </div>
+              </div>
+
+              <div class="result-grid">
+                <div class="result-item"><span>全区高差极值:</span><strong id="res-hm-range">---</strong></div>
+                <div class="result-item"><span>P05~P95 区间:</span><strong id="res-hm-p95">---</strong></div>
+                <div class="result-item"><span>挖方估算面积:</span><strong id="res-hm-cut-area">0.0 m²</strong></div>
+                <div class="result-item"><span>填方估算面积:</span><strong id="res-hm-fill-area">0.0 m²</strong></div>
+                <div class="result-item"><span>零平衡区面积:</span><strong id="res-hm-zero-area">0.0 m²</strong></div>
+                <div class="result-item"><span>采样精度/面数:</span><strong id="res-hm-step">---</strong></div>
+              </div>
+            </section>
+
+            <!-- 卡片 3：AutoCAD 分层 .dxf 施工图纸导出 -->
+            <section class="panel-card">
+              <h3 class="card-title">3. AutoCAD 分层施工图导出 (.dxf)</h3>
+              <p class="hint-text">
+                全量国家大地坐标输出，兼容 AutoCAD / 南方 CASS / 中望 CAD / Civil 3D 零告警直开。
+              </p>
+              <div class="form-group">
+                <label for="sel-dxf-base-tin">三角网与等高线提取源期数</label>
+                <select id="sel-dxf-base-tin" class="form-control"></select>
+              </div>
+              <div class="toggle-grid-2">
+                <label class="checkbox-row"><input type="checkbox" id="chk-dxf-tin" checked /><span>原地面 3DFACE</span></label>
+                <label class="checkbox-row"><input type="checkbox" id="chk-dxf-contours" checked /><span>首/计曲线等高线</span></label>
+                <label class="checkbox-row"><input type="checkbox" id="chk-dxf-grid" checked /><span>方格网与零填挖线</span></label>
+                <label class="checkbox-row"><input type="checkbox" id="chk-dxf-grid-text" checked /><span>角点标高与挖填字</span></label>
+                <label class="checkbox-row"><input type="checkbox" id="chk-dxf-sections" checked /><span>横断面 2D 图集</span></label>
+                <label class="checkbox-row"><input type="checkbox" id="chk-dxf-grading" checked /><span>多级放坡设计面</span></label>
+                <label class="checkbox-row"><input type="checkbox" id="chk-dxf-cad" checked /><span>用户 CAD 矢量</span></label>
+              </div>
+              <div class="form-row-3">
+                <div class="form-group">
+                  <label for="num-dxf-contour-int">等高距(m)</label>
+                  <input type="number" id="num-dxf-contour-int" class="form-control" value="1.0" min="0.1" max="100" step="0.5" />
+                </div>
+                <div class="form-group">
+                  <label for="num-dxf-contour-major">计曲线倍距</label>
+                  <input type="number" id="num-dxf-contour-major" class="form-control" value="5" min="1" max="20" step="1" />
+                </div>
+                <div class="form-group">
+                  <label for="num-dxf-text-h">字高(0=自动)</label>
+                  <input type="number" id="num-dxf-text-h" class="form-control" value="0.0" min="0" max="20" step="0.1" />
+                </div>
+              </div>
+              <button id="btn-export-dxf-run" class="btn btn-cad btn-full">
+                导出分层 AutoCAD 图纸 (.dxf)
+              </button>
+              <div id="lbl-export-dxf-result" class="export-result-note">
+                尚未执行 DXF 导出（支持自动集成最近一次方格网、横断面与放坡成果）
+              </div>
+            </section>
+
+            <!-- 卡片 4：审计级多工作表 Excel (.xlsx) 土方计算书导出 -->
+            <section class="panel-card">
+              <h3 class="card-title">4. 审计级 Excel 土方计算书 (.xlsx)</h3>
+              <p class="hint-text">
+                原生多工作表标准工作簿，直连 C++20 内存无截断输出全量明细并自带可复核 <code>SUM(...)</code> 审计公式。
+              </p>
+              <label class="checkbox-row">
+                <input type="checkbox" id="chk-xlsx-grid" checked />
+                <span>附表 2：国标方格网法全量逐格明细（含四角标高）</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="chk-xlsx-sections" checked />
+                <span>附表 3：线性工程横断面法全量逐桩号明细与累计方量</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="chk-xlsx-profile" checked />
+                <span>附表 4：当前实时多期高程剖面核验采样明细</span>
+              </label>
+              <button id="btn-export-xlsx-run" class="btn btn-emerald btn-full">
+                导出审计级 Excel 计算书 (.xlsx)
+              </button>
+              <div id="lbl-export-xlsx-result" class="export-result-note">
+                自动包含工作表 1《工程概况与土方汇总》（含多期台账与全部历史算量方案）
+              </div>
+            </section>
           </div>
         </div>
       </aside>

@@ -1,24 +1,21 @@
 /**
  * @file octree_lod_manager.ts
- * @brief 亿级多期点云八叉树视锥体 SSE LOD 调度器与异步 LRU 显存瓦片缓存池
+ * @brief 亿级测绘点云八叉树视锥体 SSE-LOD 流式调度与 GPU 显存 LRU 管理器 (v3.2.1)
  *
- * 本次关键工程增强与精度对齐说明：
- *   1. 【高程夸张空间下的精确视锥体逆变换】：
- *      - 当用户调节三维高程立体夸张倍率 (`zExaggeration = s`, 1.0x ~ 5.0x) 时，渲染容器
- *        `pointWorldGroup` 的 Z 轴按比例 `s` 缩放，而 C++20 几何内核中的八叉树包围盒始终
- *        处于 `1.0x` 真实局部大地坐标系。
- *      - 若直接将渲染相机位置与视锥体平面传给内核，高程夸张后会导致高处或低处点云节点被误裁剪。
- *      - 本调度器新增 `setZExaggeration(s)` 并严格按仿射变换对偶法则将 6 个视锥体平面
- *        $(a, b, c, d)$ 精确逆映射为真实空间单位化平面 $(a/L, b/L, c\cdot s/L, d/L)$
- *        （其中 $L = \sqrt{a^2 + b^2 + (c\cdot s)^2}$），同步逆缩放相机高程 `camZ / s`，
- *        保证任意夸张倍率下点云视锥体裁剪与屏幕空间误差 (SSE) 调度 100% 精确无缺块。
- *   2. 【任意容器挂载与安全生命周期销毁 (`dispose`)】：
- *      - 构造函数接收通用 `THREE.Object3D` 父容器（可直接挂载至 `pointWorldGroup`）；
- *      - 内置 `disposed` 异步栅栏，卸载某期点云时彻底释放全部显存 `BufferGeometry`、着色器材质
- *        与场景图节点，杜绝异步拉取回包写入已销毁对象。
- *   3. 【零拷贝双视图交错缓冲绑定】：
- *      - 16 字节紧凑顶点步长同时映射 `Float32Array` (`position`) 与 `Uint16Array` (`aAttrPair`)，
- *        零中间数组拷贝，且彻底规避 Windows WebView2/ANGLE 浮点次正规数清零 (FTZ) 缺陷。
+ * 企业级高性能架构与容错保障：
+ *   1. 【视锥体裁剪与屏幕空间误差 (SSE) 动态 LOD】：
+ *      - 每帧依据相机位姿、视口高度、FOV 与单期点云预算调用 C++20 内核
+ *        `queryVisibleOctreeNodes`，仅激活视锥内满足屏幕空间误差阈值的八叉树节点；
+ *      - 自动针对三维高程夸张系数 (`zExaggeration`) 对相机 Z 坐标与 6 个视锥裁剪平面执行
+ *        逆缩放归一化校准，确保高程拉伸至 5.0x 时视锥体裁剪仍与屏幕显示 100% 精准重合。
+ *   2. 【零背压查询节流 + 并发限流拉取队列】：
+ *      - 相机静止且无参数变化时自动跳过重复 IPC 查询，零额外 CPU/IPC 开销；
+ *      - 采用单在途查询锁 (`queryInFlight`) 与最大 6 路并发二进制数据包拉取队列，
+ *        防止快速缩放旋转时堆积大量过期网络请求导致 WebView2 卡顿。
+ *   3. 【代际隔离 (`generation`) + LRU 显存安全回收】：
+ *      - 每次重载、清空或卸载期数时递增 `generation` 计数器，在途异步返回的历史数据包立即丢弃，
+ *        杜绝竞态污染场景或显存泄漏；
+ *      - 内置 LRU 节点缓存上限（512 个八叉树节点），超出上限自动释放最久未可见节点的 GPU `BufferGeometry`。
  */
 
 import * as THREE from 'three';
@@ -26,412 +23,485 @@ import { IGeoKernelBridge, frontendLogger } from '../bridge/kernel_bridge';
 import {
   CameraQueryInput,
   DecodedPointCloudPacket,
-  GPU_POINT_VERTEX_STRIDE,
   SlotId,
 } from '../types/geo_protocol';
 
-interface CachedOctreeNodeGpu {
+interface CachedOctreeNode {
   nodeId: number;
-  pointCount: number;
   pointsObj: THREE.Points;
-  geometry: THREE.BufferGeometry;
+  pointCount: number;
   lastUsedFrame: number;
 }
+
+const MAX_CONCURRENT_NODE_FETCHES = 6;
+const MAX_CACHED_OCTREE_NODES = 512;
+const MIN_QUERY_INTERVAL_MS = 85;
+const DEFAULT_SSE_THRESHOLD_PX = 2.2;
 
 export class OctreeLodManager {
   private readonly bridge: IGeoKernelBridge;
   private readonly slot: SlotId;
-  private readonly parentContainer: THREE.Object3D;
-  private readonly group: THREE.Group;
+  private readonly parentGroup: THREE.Group;
+  private readonly rootGroup: THREE.Group;
   private readonly material: THREE.ShaderMaterial;
-  private readonly cache = new Map<number, CachedOctreeNodeGpu>();
-  private readonly pendingLoads = new Set<number>();
 
-  private activeNodeIds = new Set<number>();
-  private frameCounter = 0;
-  private maxCacheNodes = 512;
-  private maxConcurrentFetches = 8;
-  private pointBudget = 8_000_000;
-  private sseThresholdPx = 2.5;
-  private zExaggeration = 1.0;
-  private isEnabled = true;
-  private isBuilt = false;
-  private isQueryInFlight = false;
+  // 节点缓存池与并发调度状态
+  private readonly nodeCache = new Map<number, CachedOctreeNode>();
+  private readonly inflightNodeIds = new Set<number>();
+  private readonly pendingFetchQueue: number[] = [];
+  private activeVisibleNodeIds = new Set<number>();
+
+  // 生命周期、渲染参数与查询防抖状态
+  private octreeBuilt = false;
+  private totalOctreePoints = 0;
+  private layerVisible = true;
   private disposed = false;
+  private generation = 0;
+
+  private pointBudget = 8_000_000;
+  private viewportHeightPx = 900;
+  private zExaggeration = 1.0;
+
+  private frameCounter = 0;
+  private visiblePointCount = 0;
+  private queryInFlight = false;
+  private forceQueryNextFrame = false;
+  private lastQueryTimeMs = 0;
   private lastCameraSignature = '';
-  private currentVisiblePoints = 0;
+
+  // 复用临时数学对象，避免渲染主循环产生每帧 GC 抖动
+  private readonly projScreenMatrix = new THREE.Matrix4();
+  private readonly frustum = new THREE.Frustum();
 
   constructor(
     bridge: IGeoKernelBridge,
     slot: SlotId,
-    parentContainer: THREE.Object3D,
+    parentGroup: THREE.Group,
     material: THREE.ShaderMaterial
   ) {
     this.bridge = bridge;
     this.slot = slot;
-    this.parentContainer = parentContainer;
+    this.parentGroup = parentGroup;
     this.material = material;
 
-    this.group = new THREE.Group();
-    this.group.name = `PointCloudOctree_Slot_${slot}`;
-    this.parentContainer.add(this.group);
-
-    frontendLogger.debug('OCTREE', () => `初始化点云八叉树渲染管理器 (槽位 ${slot})`);
-  }
-
-  getSlot(): SlotId {
-    return this.slot;
-  }
-
-  setBuilt(built: boolean): void {
-    this.isBuilt = built;
-    this.lastCameraSignature = '';
-    frontendLogger.info(
-      'OCTREE',
-      () => `槽位 ${this.slot} 八叉树状态更新为: ${built ? '已就绪' : '未构建'}`
-    );
-  }
-
-  isOctreeBuilt(): boolean {
-    return this.isBuilt;
-  }
-
-  setVisible(visible: boolean): void {
-    this.isEnabled = visible;
-    this.group.visible = visible;
-    if (visible) {
-      this.lastCameraSignature = '';
-    }
-    frontendLogger.debug('OCTREE', () => `槽位 ${this.slot} 点云可见性设为: ${visible}`);
-  }
-
-  isLayerVisible(): boolean {
-    return this.isEnabled;
-  }
-
-  setPointBudget(budget: number): void {
-    const normalized = Math.max(250_000, Math.floor(budget));
-    if (this.pointBudget !== normalized) {
-      this.pointBudget = normalized;
-      this.lastCameraSignature = '';
-    }
+    this.rootGroup = new THREE.Group();
+    this.rootGroup.name = `OctreeSlot_${slot}`;
+    this.rootGroup.visible = true;
+    this.parentGroup.add(this.rootGroup);
   }
 
   /**
-   * 同步当前视口三维高程夸张倍率，立即刷新下一帧视锥体逆变换与 LOD 查询
+   * 标记当前期数槽位的后端八叉树已构建就绪，并立即触发首帧可见节点流式加载
    */
-  setZExaggeration(factor: number): void {
-    const safe = Math.max(0.5, Math.min(10.0, factor));
-    if (Math.abs(safe - this.zExaggeration) > 1e-4) {
-      this.zExaggeration = safe;
-      this.lastCameraSignature = '';
+  public markOctreeReady(totalPoints = 0): void {
+    this.setOctreeReady(true, totalPoints);
+  }
+
+  /**
+   * 显式设置八叉树就绪状态（重建或清空时调用，自动隔离旧代际在途请求）
+   */
+  public setOctreeReady(ready: boolean, totalPoints = 0): void {
+    if (this.disposed) return;
+    this.clearAll();
+    this.octreeBuilt = ready;
+    this.totalOctreePoints =
+      ready && Number.isFinite(totalPoints) && totalPoints > 0 ? Math.floor(totalPoints) : 0;
+    this.forceQueryNextFrame = ready;
+    this.lastCameraSignature = '';
+
+    if (ready) {
+      frontendLogger.info(
+        'OCTREE',
+        () => `槽位 ${this.slot} 八叉树 LOD 管理器已就绪 (总点数: ${this.totalOctreePoints.toLocaleString()})`
+      );
     }
   }
 
-  setTintColor(colorHex: string | number): void {
+  public isOctreeBuilt(): boolean {
+    return this.octreeBuilt && !this.disposed;
+  }
+
+  public getTotalOctreePointCount(): number {
+    return this.totalOctreePoints;
+  }
+
+  public setVisible(visible: boolean): void {
+    this.layerVisible = visible;
+    this.rootGroup.visible = visible;
+    if (visible && this.octreeBuilt) {
+      this.forceQueryNextFrame = true;
+    }
+  }
+
+  public isLayerVisible(): boolean {
+    return this.layerVisible;
+  }
+
+  public setPointBudget(budget: number): void {
+    const safeBudget = Math.max(100_000, Math.floor(budget));
+    if (safeBudget !== this.pointBudget) {
+      this.pointBudget = safeBudget;
+      if (this.octreeBuilt && this.layerVisible) {
+        this.forceQueryNextFrame = true;
+      }
+    }
+  }
+
+  public updateViewportHeight(heightPx: number): void {
+    const safeH = Math.max(1, Math.floor(heightPx));
+    this.viewportHeightPx = safeH;
+    if (this.material.uniforms.uViewportHeight) {
+      this.material.uniforms.uViewportHeight.value = safeH;
+    }
+  }
+
+  public updateElevationRange(minZ: number, maxZ: number): void {
+    if (this.material.uniforms.uMinZ && Number.isFinite(minZ)) {
+      this.material.uniforms.uMinZ.value = minZ;
+    }
+    if (this.material.uniforms.uMaxZ && Number.isFinite(maxZ)) {
+      this.material.uniforms.uMaxZ.value = maxZ;
+    }
+  }
+
+  public setTintColor(colorHex: string): void {
     if (this.material.uniforms.uTintColor) {
       (this.material.uniforms.uTintColor.value as THREE.Color).set(colorHex);
     }
   }
 
-  setTintMix(mix: number): void {
+  public setTintMix(mix: number): void {
     if (this.material.uniforms.uTintMix) {
       this.material.uniforms.uTintMix.value = Math.max(0.0, Math.min(1.0, mix));
     }
   }
 
-  updateElevationRange(minZ: number, maxZ: number): void {
-    if (this.material.uniforms.uMinZ) {
-      this.material.uniforms.uMinZ.value = minZ;
+  public setZExaggeration(factor: number): void {
+    const safe = Math.max(0.5, Math.min(10.0, factor));
+    if (Math.abs(safe - this.zExaggeration) < 1e-4) return;
+    this.zExaggeration = safe;
+    if (this.material.uniforms.uZExaggeration) {
+      this.material.uniforms.uZExaggeration.value = safe;
     }
-    if (this.material.uniforms.uMaxZ) {
-      this.material.uniforms.uMaxZ.value = maxZ;
-    }
-  }
-
-  updateViewportHeight(rtHeightPx: number): void {
-    if (this.material.uniforms.uViewportHeight) {
-      this.material.uniforms.uViewportHeight.value = Math.max(1.0, rtHeightPx);
+    if (this.octreeBuilt && this.layerVisible) {
+      this.forceQueryNextFrame = true;
     }
   }
 
-  getVisiblePointCount(): number {
-    return this.isEnabled && this.isBuilt ? this.currentVisiblePoints : 0;
+  public getVisiblePointCount(): number {
+    return this.layerVisible && this.octreeBuilt ? this.visiblePointCount : 0;
   }
 
-  getCachedTileCount(): number {
-    return this.cache.size;
+  public getCachedTileCount(): number {
+    return this.nodeCache.size;
   }
 
   /**
-   * 清空本槽位已上传的全部八叉树节点显存几何体（重新导入同槽位数据时调用）
+   * 渲染主循环逐帧入口：依据相机变化节流触发 C++20 视锥体 LOD 查询并刷新节点显隐
    */
-  clearAll(): void {
-    const prevCount = this.cache.size;
-    for (const entry of this.cache.values()) {
-      this.group.remove(entry.pointsObj);
-      entry.geometry.dispose();
+  public update(camera: THREE.PerspectiveCamera, viewportHeightPx: number): void {
+    if (this.disposed || !this.octreeBuilt || !this.layerVisible) {
+      return;
     }
-    this.cache.clear();
-    this.pendingLoads.clear();
-    this.activeNodeIds.clear();
-    this.currentVisiblePoints = 0;
-    this.lastCameraSignature = '';
-    this.isBuilt = false;
-    frontendLogger.debug(
-      'OCTREE',
-      () => `已清理槽位 ${this.slot} 显存缓存节点 (${prevCount} 个)`
+
+    ++this.frameCounter;
+    if (Math.abs(viewportHeightPx - this.viewportHeightPx) >= 1) {
+      this.updateViewportHeight(viewportHeightPx);
+    }
+
+    if (this.queryInFlight) {
+      return;
+    }
+
+    const now = performance.now();
+    const camSig = this.computeCameraSignature(camera);
+    const cameraMoved = camSig !== this.lastCameraSignature;
+
+    if (!this.forceQueryNextFrame && !cameraMoved) {
+      return;
+    }
+    if (!this.forceQueryNextFrame && now - this.lastQueryTimeMs < MIN_QUERY_INTERVAL_MS) {
+      return;
+    }
+
+    this.lastCameraSignature = camSig;
+    this.lastQueryTimeMs = now;
+    this.forceQueryNextFrame = false;
+
+    const query = this.buildUnscaledCameraQuery(camera);
+    const reqGen = this.generation;
+    this.queryInFlight = true;
+
+    void this.bridge
+      .queryVisibleOctreeNodes(this.slot, query)
+      .then((res) => {
+        if (this.disposed || reqGen !== this.generation) return;
+        this.applyVisibleNodeSet(res.nodeIds);
+      })
+      .catch((err) => {
+        if (!this.disposed && reqGen === this.generation) {
+          frontendLogger.warn(
+            'OCTREE',
+            () => `槽位 ${this.slot} 八叉树视锥体 LOD 查询异常`,
+            err
+          );
+        }
+      })
+      .finally(() => {
+        this.queryInFlight = false;
+      });
+  }
+
+  /**
+   * 清空当前槽位全部已缓存的八叉树节点 GPU 显存并使在途异步拉取失效
+   */
+  public clearAll(): void {
+    ++this.generation;
+    this.pendingFetchQueue.length = 0;
+    this.inflightNodeIds.clear();
+    this.activeVisibleNodeIds.clear();
+    this.visiblePointCount = 0;
+    this.queryInFlight = false;
+
+    for (const entry of this.nodeCache.values()) {
+      this.rootGroup.remove(entry.pointsObj);
+      entry.pointsObj.geometry.dispose();
+    }
+    this.nodeCache.clear();
+  }
+
+  /**
+   * 彻底销毁该期点云八叉树管理器及共享着色器材质
+   */
+  public dispose(): void {
+    if (this.disposed) return;
+    this.clearAll();
+    this.disposed = true;
+    this.octreeBuilt = false;
+    this.parentGroup.remove(this.rootGroup);
+    this.material.dispose();
+  }
+
+  // ============================================================================
+  // 内部核心算法：高程逆缩放视锥平面构造、节点调度与 LRU 显存回收
+  // ============================================================================
+
+  private computeCameraSignature(camera: THREE.PerspectiveCamera): string {
+    const e = camera.matrixWorld.elements;
+    return (
+      `${e[0].toFixed(3)},${e[1].toFixed(3)},${e[2].toFixed(3)},` +
+      `${e[4].toFixed(3)},${e[5].toFixed(3)},${e[6].toFixed(3)},` +
+      `${e[12].toFixed(2)},${e[13].toFixed(2)},${e[14].toFixed(2)},` +
+      `${camera.fov.toFixed(1)},${this.viewportHeightPx},${this.pointBudget},${this.zExaggeration.toFixed(2)}`
     );
   }
 
   /**
-   * 销毁本槽位八叉树管理器并彻底释放显存几何体、着色器材质与场景图节点
+   * 将当前相机位置与 6 个视锥体裁剪平面换算至未夸张的原始局部坐标系，确保高程拉伸时零误裁
    */
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.clearAll();
-    this.parentContainer.remove(this.group);
-    this.material.dispose();
-    frontendLogger.debug('OCTREE', () => `已彻底销毁槽位 ${this.slot} 八叉树管理器`);
-  }
-
-  /**
-   * 每帧渲染前调用：检测相机姿态与夸张倍率变化并触发异步 LOD 调度与 LRU 显存回收
-   */
-  update(camera: THREE.PerspectiveCamera, viewportHeightPx: number): void {
-    if (this.disposed) return;
-    ++this.frameCounter;
-    if (!this.isEnabled || !this.isBuilt) {
-      return;
-    }
-    const sig = this.computeCameraSignature(camera, viewportHeightPx);
-    if (sig !== this.lastCameraSignature && !this.isQueryInFlight) {
-      this.lastCameraSignature = sig;
-      void this.scheduleLodQuery(camera, viewportHeightPx);
-    }
-    this.evictStaleCacheEntries();
-  }
-
-  private computeCameraSignature(
-    camera: THREE.PerspectiveCamera,
-    viewportH: number
-  ): string {
-    const p = camera.position;
-    const q = camera.quaternion;
-    return [
-      p.x.toFixed(2),
-      p.y.toFixed(2),
-      p.z.toFixed(2),
-      q.x.toFixed(4),
-      q.y.toFixed(4),
-      q.z.toFixed(4),
-      q.w.toFixed(4),
-      viewportH.toFixed(0),
-      this.pointBudget,
-      this.zExaggeration.toFixed(2),
-    ].join('|');
-  }
-
-  /**
-   * 提取 Three.js 相机六裁剪平面并逆变换至 C++ 内核的未夸张真实局部空间，
-   * 严格按 [Left, Right, Bottom, Top, Near, Far] 顺序输出单位化平面方程 (a, b, c, d)。
-   */
-  private extractUnscaledFrustumPlanes(camera: THREE.PerspectiveCamera): number[][] {
+  private buildUnscaledCameraQuery(camera: THREE.PerspectiveCamera): CameraQueryInput {
     camera.updateMatrixWorld();
-    const projView = new THREE.Matrix4().multiplyMatrices(
+    this.projScreenMatrix.multiplyMatrices(
       camera.projectionMatrix,
       camera.matrixWorldInverse
     );
-    const frustum = new THREE.Frustum().setFromProjectionMatrix(projView);
-
-    const orderedPlanes = [
-      frustum.planes[1], // Left
-      frustum.planes[0], // Right
-      frustum.planes[2], // Bottom
-      frustum.planes[3], // Top
-      frustum.planes[5], // Near
-      frustum.planes[4], // Far
-    ];
+    this.frustum.setFromProjectionMatrix(this.projScreenMatrix);
 
     const zScale = this.zExaggeration;
-    return orderedPlanes.map((pl) => {
-      const a = pl.normal.x;
-      const b = pl.normal.y;
-      const c = pl.normal.z * zScale;
-      const d = pl.constant;
+    const invZ = 1.0 / zScale;
+    const frustumPlanes: number[][] = [];
+
+    for (const plane of this.frustum.planes) {
+      // 屏幕渲染点为 (x, y, z * zScale)，代入平面方程 a*x + b*y + (c*zScale)*z + d >= 0
+      const a = plane.normal.x;
+      const b = plane.normal.y;
+      const c = plane.normal.z * zScale;
+      const d = plane.constant;
       const len = Math.hypot(a, b, c);
       if (len > 1e-12) {
         const inv = 1.0 / len;
-        return [a * inv, b * inv, c * inv, d * inv];
+        frustumPlanes.push([a * inv, b * inv, c * inv, d * inv]);
+      } else {
+        frustumPlanes.push([0, 0, 1, 0]);
       }
-      return [pl.normal.x, pl.normal.y, pl.normal.z, pl.constant];
-    });
+    }
+
+    return {
+      cameraLocalPos: [camera.position.x, camera.position.y, camera.position.z * invZ],
+      frustumPlanes,
+      viewportHeightPx: this.viewportHeightPx,
+      fovYRadians: THREE.MathUtils.degToRad(camera.fov),
+      sseThresholdPx: DEFAULT_SSE_THRESHOLD_PX,
+      maxPointBudget: this.pointBudget,
+      enableFrustumCulling: true,
+    };
   }
 
-  private async scheduleLodQuery(
-    camera: THREE.PerspectiveCamera,
-    viewportHeightPx: number
-  ): Promise<void> {
-    this.isQueryInFlight = true;
-    try {
-      const invZ = 1.0 / this.zExaggeration;
-      const query: CameraQueryInput = {
-        cameraLocalPos: [camera.position.x, camera.position.y, camera.position.z * invZ],
-        frustumPlanes: this.extractUnscaledFrustumPlanes(camera),
-        viewportHeightPx,
-        fovYRadians: THREE.MathUtils.degToRad(camera.fov),
-        sseThresholdPx: this.sseThresholdPx,
-        maxPointBudget: this.pointBudget,
-        enableFrustumCulling: true,
-      };
+  private applyVisibleNodeSet(visibleIds: readonly number[]): void {
+    const nextVisible = new Set<number>(visibleIds);
+    this.activeVisibleNodeIds = nextVisible;
 
-      const res = await this.bridge.queryVisibleOctreeNodes(this.slot, query);
-      if (this.disposed || !this.isBuilt) return;
+    // 1. 切换已缓存节点的显隐并刷新最近使用帧号
+    let visPts = 0;
+    for (const [nodeId, cached] of this.nodeCache.entries()) {
+      const show = nextVisible.has(nodeId);
+      cached.pointsObj.visible = show;
+      if (show) {
+        cached.lastUsedFrame = this.frameCounter;
+        visPts += cached.pointCount;
+      }
+    }
+    this.visiblePointCount = visPts;
 
-      const targetIds = new Set<number>(res.nodeIds);
-      this.activeNodeIds = targetIds;
+    // 2. 重置待拉取队列，仅保留仍处于当前视锥内且尚未缓存/在途的节点
+    this.pendingFetchQueue.length = 0;
+    for (const nodeId of visibleIds) {
+      if (!this.nodeCache.has(nodeId) && !this.inflightNodeIds.has(nodeId)) {
+        this.pendingFetchQueue.push(nodeId);
+      }
+    }
 
-      let readyPoints = 0;
-      const missingIds: number[] = [];
-      for (const nid of res.nodeIds) {
-        const cached = this.cache.get(nid);
-        if (cached) {
-          cached.lastUsedFrame = this.frameCounter;
-          cached.pointsObj.visible = true;
-          readyPoints += cached.pointCount;
-        } else if (!this.pendingLoads.has(nid)) {
-          missingIds.push(nid);
-        }
+    this.pumpFetchQueue();
+    this.evictLruNodesIfNeeded();
+  }
+
+  private pumpFetchQueue(): void {
+    if (this.disposed || !this.octreeBuilt) return;
+
+    while (
+      this.inflightNodeIds.size < MAX_CONCURRENT_NODE_FETCHES &&
+      this.pendingFetchQueue.length > 0
+    ) {
+      const nodeId = this.pendingFetchQueue.shift();
+      if (nodeId === undefined) break;
+      if (this.nodeCache.has(nodeId) || this.inflightNodeIds.has(nodeId)) {
+        continue;
+      }
+      if (!this.activeVisibleNodeIds.has(nodeId)) {
+        continue;
       }
 
-      // 防闪烁双缓冲策略：仅当新可视节点集合已有至少半数点数就绪或无缺失节点时隐藏旧节点
-      if (missingIds.length === 0 || readyPoints >= res.estimatedPoints * 0.5) {
-        for (const [nid, entry] of this.cache.entries()) {
-          if (!targetIds.has(nid)) {
-            entry.pointsObj.visible = false;
+      const reqGen = this.generation;
+      this.inflightNodeIds.add(nodeId);
+
+      void this.bridge
+        .fetchOctreeNodePacket(this.slot, nodeId)
+        .then((packet) => {
+          if (this.disposed || reqGen !== this.generation) return;
+          this.mountDecodedOctreeNode(nodeId, packet);
+        })
+        .catch((err) => {
+          if (!this.disposed && reqGen === this.generation) {
+            frontendLogger.warn(
+              'OCTREE',
+              () => `拉取八叉树节点 #${nodeId} (槽位 ${this.slot}) 失败`,
+              err
+            );
           }
-        }
-      }
-
-      this.currentVisiblePoints = readyPoints;
-
-      const availableSlots = Math.max(0, this.maxConcurrentFetches - this.pendingLoads.size);
-      const batchToFetch = missingIds.slice(0, availableSlots);
-      for (const nid of batchToFetch) {
-        this.pendingLoads.add(nid);
-        void this.fetchAndUploadNode(nid);
-      }
-    } catch (err) {
-      if (!this.disposed) {
-        frontendLogger.error(
-          'OCTREE',
-          () => `八叉树可视节点 LOD 调度查询失败 (槽位 ${this.slot})`,
-          err
-        );
-      }
-    } finally {
-      this.isQueryInFlight = false;
+        })
+        .finally(() => {
+          this.inflightNodeIds.delete(nodeId);
+          if (!this.disposed && reqGen === this.generation) {
+            this.pumpFetchQueue();
+          }
+        });
     }
   }
 
-  private async fetchAndUploadNode(nodeId: number): Promise<void> {
-    try {
-      const pkt: DecodedPointCloudPacket = await this.bridge.fetchOctreeNodePacket(
-        this.slot,
-        nodeId
-      );
-      if (this.disposed || !this.isBuilt) return;
+  private mountDecodedOctreeNode(
+    nodeId: number,
+    packet: DecodedPointCloudPacket
+  ): void {
+    const vCount = packet.header.vertexCount;
+    if (vCount === 0) return;
 
-      const geometry = new THREE.BufferGeometry();
-      if (pkt.header.vertexCount > 0) {
-        // 16 字节紧凑交错缓冲（4 个 float32 或 8 个 uint16）零拷贝绑定
-        const floatInterleaved = new THREE.InterleavedBuffer(
-          pkt.floatView,
-          GPU_POINT_VERTEX_STRIDE / 4
-        );
-        const attrUint16Interleaved = new THREE.InterleavedBuffer(
-          pkt.uint16View,
-          GPU_POINT_VERTEX_STRIDE / 2
-        );
+    // 从 16 字节紧排顶点流解包 XYZ 浮点坐标与 flags 标志位（[x,y,z, code_id|flags]）
+    const positions = new Float32Array(vCount * 3);
+    const flagsAttr = new Float32Array(vCount);
+    const srcFloat = packet.floatView;
+    const srcUint16 = packet.uint16View;
 
-        geometry.setAttribute(
-          'position',
-          new THREE.InterleavedBufferAttribute(floatInterleaved, 3, 0, false)
-        );
-        // 字节偏移 12 = uint16 偏移 6，2 个 UNSIGNED_SHORT 分别为 code_id 与 flags
-        geometry.setAttribute(
-          'aAttrPair',
-          new THREE.InterleavedBufferAttribute(attrUint16Interleaved, 2, 6, false)
-        );
-
-        geometry.boundingBox = new THREE.Box3(
-          new THREE.Vector3(...pkt.header.bboxMin),
-          new THREE.Vector3(...pkt.header.bboxMax)
-        );
-        geometry.boundingSphere = new THREE.Sphere();
-        geometry.boundingBox.getBoundingSphere(geometry.boundingSphere);
-      }
-
-      const pointsObj = new THREE.Points(geometry, this.material);
-      pointsObj.frustumCulled = false; // 精确视锥剔除已由内核八叉树完成
-      pointsObj.visible = this.activeNodeIds.has(nodeId);
-      this.group.add(pointsObj);
-
-      this.cache.set(nodeId, {
-        nodeId,
-        pointCount: pkt.header.vertexCount,
-        pointsObj,
-        geometry,
-        lastUsedFrame: this.frameCounter,
-      });
-
-      if (pointsObj.visible) {
-        this.currentVisiblePoints += pkt.header.vertexCount;
-        this.lastCameraSignature = '';
-      }
-    } catch (err) {
-      if (!this.disposed) {
-        frontendLogger.error(
-          'OCTREE',
-          () => `加载并上传八叉树节点 #${nodeId} (槽位 ${this.slot}) 失败`,
-          err
-        );
-      }
-    } finally {
-      this.pendingLoads.delete(nodeId);
+    for (let i = 0; i < vCount; ++i) {
+      const fBase = i * 4;
+      const pBase = i * 3;
+      positions[pBase] = srcFloat[fBase];
+      positions[pBase + 1] = srcFloat[fBase + 1];
+      positions[pBase + 2] = srcFloat[fBase + 2];
+      // 每个顶点 16 字节 = 8 个 uint16，索引 6 为 code_id，索引 7 为 flags
+      flagsAttr[i] = srcUint16[i * 8 + 7];
     }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('aFlags', new THREE.BufferAttribute(flagsAttr, 1));
+    geometry.boundingBox = new THREE.Box3(
+      new THREE.Vector3(
+        packet.header.bboxMin[0],
+        packet.header.bboxMin[1],
+        packet.header.bboxMin[2]
+      ),
+      new THREE.Vector3(
+        packet.header.bboxMax[0],
+        packet.header.bboxMax[1],
+        packet.header.bboxMax[2]
+      )
+    );
+    geometry.boundingSphere = new THREE.Sphere();
+    geometry.boundingBox.getBoundingSphere(geometry.boundingSphere);
+
+    const pointsObj = new THREE.Points(geometry, this.material);
+    pointsObj.frustumCulled = false; // 视锥裁剪已由 C++20 精确完成，避免 Three.js 重复粗检
+    const isNowVisible = this.activeVisibleNodeIds.has(nodeId);
+    pointsObj.visible = isNowVisible;
+
+    const existing = this.nodeCache.get(nodeId);
+    if (existing) {
+      this.rootGroup.remove(existing.pointsObj);
+      existing.pointsObj.geometry.dispose();
+    }
+
+    this.rootGroup.add(pointsObj);
+    this.nodeCache.set(nodeId, {
+      nodeId,
+      pointsObj,
+      pointCount: vCount,
+      lastUsedFrame: this.frameCounter,
+    });
+
+    if (isNowVisible) {
+      this.recomputeVisiblePointCount();
+    }
+    this.evictLruNodesIfNeeded();
   }
 
-  private evictStaleCacheEntries(): void {
-    if (this.cache.size <= this.maxCacheNodes) {
-      return;
-    }
-    const inactive: CachedOctreeNodeGpu[] = [];
-    for (const entry of this.cache.values()) {
-      if (!this.activeNodeIds.has(entry.nodeId)) {
-        inactive.push(entry);
+  private recomputeVisiblePointCount(): void {
+    let total = 0;
+    for (const entry of this.nodeCache.values()) {
+      if (entry.pointsObj.visible) {
+        total += entry.pointCount;
       }
     }
-    inactive.sort((a, b) => a.lastUsedFrame - b.lastUsedFrame);
+    this.visiblePointCount = total;
+  }
 
-    let toRemove = this.cache.size - this.maxCacheNodes;
-    let removedCount = 0;
-    for (const item of inactive) {
-      if (toRemove <= 0) break;
-      this.group.remove(item.pointsObj);
-      item.geometry.dispose();
-      this.cache.delete(item.nodeId);
-      --toRemove;
-      ++removedCount;
+  private evictLruNodesIfNeeded(): void {
+    if (this.nodeCache.size <= MAX_CACHED_OCTREE_NODES) return;
+
+    const candidates: CachedOctreeNode[] = [];
+    for (const entry of this.nodeCache.values()) {
+      if (!entry.pointsObj.visible) {
+        candidates.push(entry);
+      }
     }
+    if (candidates.length === 0) return;
 
-    if (removedCount > 0) {
-      frontendLogger.debug(
-        'OCTREE',
-        () =>
-          `槽位 ${this.slot} LRU 显存淘汰完成: 释放 ${removedCount} 个非活跃节点, 剩余缓存 ${this.cache.size}`
-      );
+    candidates.sort((a, b) => a.lastUsedFrame - b.lastUsedFrame);
+    const toRemove = Math.min(candidates.length, this.nodeCache.size - MAX_CACHED_OCTREE_NODES);
+    for (let i = 0; i < toRemove; ++i) {
+      const victim = candidates[i];
+      this.rootGroup.remove(victim.pointsObj);
+      victim.pointsObj.geometry.dispose();
+      this.nodeCache.delete(victim.nodeId);
     }
   }
 }

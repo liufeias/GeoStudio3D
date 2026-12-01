@@ -5,10 +5,15 @@
  * @file geo_kernel_c_api.h
  * @brief 空间几何内核跨语言扁平 C ABI 接口契约 (Flat C ABI)
  *
- * 版本：2.6.0（第二阶段：新增方格网法算量、横断面法算量与土方零填挖平衡标高自动试算完整 C ABI）
+ * 版本：2.7.0（第三阶段：新增多期实时高程剖面对比、填挖高差 3D 红蓝热力网格与 AutoCAD 分层 DXF 导出）
  *
- * 完整向后兼容 v2.5.0 全部已有接口与结构体字段布局，所有新增变长明细读取（方格网逐格明细、
- * 零填挖线、横断面逐桩号明细与三维断面折线）均采用安全的两段式缓冲区大小探测协议。
+ * 兼容性与安全性设计规范：
+ *   1. 【100% 向下兼容】：完整保留 v2.6.0 及更早版本的全部枚举、结构体字段顺序与导出符号；
+ *   2. 【零内存越界两段式读取协议】：所有变长结果（多期剖面高程序列、3D 热力图顶点/索引缓冲、
+ *      方格网逐格明细与零填挖线、横断面逐桩号三维折线）均支持“先传空指针探测所需容量，
+ *      再由调用方分配精确缓冲区读取”，跨 Rust / C# / Python / WASM 边界零指针悬垂风险；
+ *   3. 【扁平零嵌套数组输入】：用户 CAD 矢量导出至 DXF 时，通过 `GeoDxfCadEntityDesc` 索引描述表
+ *      配合单一连续 `cad_points_xyz3` 坐标池传入，避免二级指针数组跨语言封送复杂性。
  */
 
 #include <stdbool.h>
@@ -192,26 +197,20 @@ typedef struct GeoEarthworkSummary {
 } GeoEarthworkSummary;
 
 // ------------------------------------------------------------------------------
-// 第二阶段新增：方格网法、横断面法与土方平衡标高试算 C ABI 数据契约
+// 第二阶段：方格网法、横断面法与土方平衡标高试算 C ABI 数据契约
 // ------------------------------------------------------------------------------
 
-/**
- * @brief 方格网法土方算量配置参数结构体
- */
 typedef struct GeoGridEarthworkParams {
-    double cell_size;                       /**< 方格边长（米，默认 10.0） */
-    double rotation_deg;                    /**< 逆时针旋转方位角（度，默认 0.0） */
-    bool use_custom_origin;                 /**< 是否采用自定义起算原点 */
-    double origin_local_x;                  /**< 自定义原点局部 X */
-    double origin_local_y;                  /**< 自定义原点局部 Y */
-    bool use_uniform_design_elevation;      /**< true=按统一平场标高算量，false=对比 period2_slot */
-    double design_elevation_local_z;        /**< 统一平场设计标高（局部 Z，米） */
-    uint32_t thread_count;                  /**< 并行线程数（0=自动） */
+    double cell_size;
+    double rotation_deg;
+    bool use_custom_origin;
+    double origin_local_x;
+    double origin_local_y;
+    bool use_uniform_design_elevation;
+    double design_elevation_local_z;
+    uint32_t thread_count;
 } GeoGridEarthworkParams;
 
-/**
- * @brief 单个方格网单元格工程明细结构体
- */
 typedef struct GeoGridCellDetail {
     int32_t col;
     int32_t row;
@@ -230,9 +229,6 @@ typedef struct GeoGridCellDetail {
     double fill_area_m2;
 } GeoGridCellDetail;
 
-/**
- * @brief 方格网法土方算量汇总报告结构体
- */
 typedef struct GeoGridEarthworkSummary {
     double cut_volume_m3;
     double fill_volume_m3;
@@ -256,25 +252,19 @@ typedef struct GeoGridEarthworkSummary {
     double elapsed_seconds;
 } GeoGridEarthworkSummary;
 
-/**
- * @brief 横断面法土方算量配置参数结构体
- */
 typedef struct GeoSectionEarthworkParams {
-    double start_mileage;                   /**< 起算里程桩号（米，默认 0.0） */
-    double station_interval;                /**< 断面桩号间距（米，默认 20.0） */
-    bool include_alignment_vertices;        /**< 是否在中心线转折角点处自动加桩 */
-    double left_width;                      /**< 断面左侧采集宽度（米，默认 30.0） */
-    double right_width;                     /**< 断面右侧采集宽度（米，默认 30.0） */
-    double sample_step;                     /**< 断面横向高程采样间距（米，默认 1.0） */
-    bool use_uniform_design_elevation;      /**< true=按统一设计标高算量，false=对比 period2_slot */
-    double design_elevation_local_z;        /**< 统一设计标高（局部 Z，米） */
-    int32_t volume_method;                  /**< 0=平均断面法, 1=棱台体积法 */
-    uint32_t thread_count;                  /**< 并行线程数（0=自动） */
+    double start_mileage;
+    double station_interval;
+    bool include_alignment_vertices;
+    double left_width;
+    double right_width;
+    double sample_step;
+    bool use_uniform_design_elevation;
+    double design_elevation_local_z;
+    int32_t volume_method;
+    uint32_t thread_count;
 } GeoSectionEarthworkParams;
 
-/**
- * @brief 单个里程桩号横断面摘要结构体
- */
 typedef struct GeoSectionStationSummary {
     uint32_t station_index;
     double mileage_m;
@@ -289,12 +279,9 @@ typedef struct GeoSectionStationSummary {
     double segment_cut_volume_m3;
     double segment_fill_volume_m3;
     double valid_width_m;
-    uint32_t profile_point_count;           /**< 本桩号三维断面折线的采样点数 */
+    uint32_t profile_point_count;
 } GeoSectionStationSummary;
 
-/**
- * @brief 横断面法土方算量总报告结构体
- */
 typedef struct GeoSectionEarthworkSummary {
     double cut_volume_m3;
     double fill_volume_m3;
@@ -305,38 +292,146 @@ typedef struct GeoSectionEarthworkSummary {
     double elapsed_seconds;
 } GeoSectionEarthworkSummary;
 
-/**
- * @brief 土方零填挖平衡标高试算配置参数结构体
- */
 typedef struct GeoBalanceElevationParams {
-    double cut_to_fill_ratio;               /**< 挖填压实折算系数 ks（默认 1.0） */
-    double target_net_volume_m3;            /**< 目标净土方量（默认 0.0 表示严格零填挖平衡） */
-    double elevation_tolerance_m;           /**< 标高收敛容差（米，默认 1e-4） */
-    uint32_t max_iterations;                /**< 最大迭代次数（默认 64） */
-    uint32_t thread_count;                  /**< 并行线程数（0=自动） */
+    double cut_to_fill_ratio;
+    double target_net_volume_m3;
+    double elevation_tolerance_m;
+    uint32_t max_iterations;
+    uint32_t thread_count;
 } GeoBalanceElevationParams;
 
-/**
- * @brief 土方零填挖平衡标高试算结果摘要结构体
- */
 typedef struct GeoBalanceElevationSummary {
-    double balanced_local_z;                /**< 最优平衡局部高程 Z（米） */
-    double balanced_global_z;               /**< 最优平衡大地高程 H（米，已自动加上 RTC_Z） */
-    double cut_volume_m3;                   /**< 天然挖方量（立方米） */
-    double fill_volume_m3;                  /**< 压实填方量（立方米） */
-    double effective_fill_from_cut_m3;      /**< 折算可用填方量 = ks * cut_volume_m3 */
-    double residual_volume_m3;              /**< 最终残差（立方米） */
-    double total_area_m2;                   /**< 有效场地总投影面积（平方米） */
-    double cut_area_m2;                     /**< 挖方区面积（平方米） */
-    double fill_area_m2;                    /**< 填方区面积（平方米） */
-    double zero_area_m2;                    /**< 零填挖区面积（平方米） */
-    double min_terrain_global_z;            /**< 场地内原地面最低大地高程（米） */
-    double max_terrain_global_z;            /**< 场地内原地面最高大地高程（米） */
-    double mean_terrain_global_z;           /**< 场地内原地面面积加权平均大地高程（米） */
-    uint32_t iterations;                    /**< 实际迭代次数 */
-    bool converged;                         /**< 是否收敛 */
-    double elapsed_seconds;                 /**< 耗时（秒） */
+    double balanced_local_z;
+    double balanced_global_z;
+    double cut_volume_m3;
+    double fill_volume_m3;
+    double effective_fill_from_cut_m3;
+    double residual_volume_m3;
+    double total_area_m2;
+    double cut_area_m2;
+    double fill_area_m2;
+    double zero_area_m2;
+    double min_terrain_global_z;
+    double max_terrain_global_z;
+    double mean_terrain_global_z;
+    uint32_t iterations;
+    bool converged;
+    double elapsed_seconds;
 } GeoBalanceElevationSummary;
+
+// ------------------------------------------------------------------------------
+// 第三阶段新增：多期实时剖面对比、3D 填挖热力图与分层 DXF 施工图导出 C ABI 契约
+// ------------------------------------------------------------------------------
+
+/**
+ * @brief 多期实时高程剖面采样配置参数
+ */
+typedef struct GeoProfileSampleParams {
+    double sample_step_m;                   /**< 期望沿切线的平面采样步长（米，默认 0.5m） */
+    bool include_polyline_vertices;         /**< 是否强制保留剖面折线的所有转折顶点 */
+    uint32_t max_samples;                   /**< 最大允许采样点数上限（默认 4096） */
+    uint32_t thread_count;                  /**< 并行线程数（0=自动） */
+} GeoProfileSampleParams;
+
+/**
+ * @brief 多期实时高程剖面采样总摘要（含首两期截面积与极值高差核验统计）
+ */
+typedef struct GeoProfileSummary {
+    double total_length_m;                  /**< 剖面切线平面总长度（米） */
+    double effective_sample_step_m;         /**< 实际生效的采样步长（米） */
+    uint32_t sample_count;                  /**< 实际总采样点数 */
+    uint32_t series_count;                  /**< 参与采样的有效曲面期数数量 */
+    bool has_pair_comparison;               /**< 首两期是否存在有效重叠对比 */
+    double pair_cut_area_m2;                /**< 首两期剖面挖方截面积（平方米） */
+    double pair_fill_area_m2;               /**< 首两期剖面填方截面积（平方米） */
+    double pair_max_cut_depth_m;            /**< 首两期剖面最大挖深（正值，米） */
+    double pair_max_fill_height_m;          /**< 首两期剖面最大填高（正值，米） */
+    double elapsed_seconds;                 /**< 采样总耗时（秒） */
+} GeoProfileSummary;
+
+/**
+ * @brief 单期曲面在剖面采样结果中的元数据摘要
+ */
+typedef struct GeoProfileSeriesMeta {
+    int32_t slot_id;                        /**< 对应工程槽位编号 */
+    uint32_t valid_count;                   /**< 有效命中三角网的采样点数 */
+    double min_global_z;                    /**< 本期剖面最低大地高程 H（米） */
+    double max_global_z;                    /**< 本期剖面最高大地高程 H（米） */
+} GeoProfileSeriesMeta;
+
+/**
+ * @brief 填挖高差 3D 红蓝热力网格生成参数
+ */
+typedef struct GeoHeatmapParams {
+    double grid_step_m;                     /**< 采样网格步长（米，<=0 自动按面积推算） */
+    uint32_t max_grid_cells;                /**< 最大允许网格单元数上限（默认 90000） */
+    double zero_band_threshold_m;           /**< 零填挖平衡带宽阈值（米，默认 0.05m） */
+    double z_lift_m;                        /**< 防穿模微抬升偏移（米，默认 0.08m） */
+    bool use_uniform_design_elevation;      /**< true=对比统一平场标高，false=对比 period2_slot */
+    double design_elevation_local_z;        /**< 统一平场设计标高（局部 Z，米） */
+    uint32_t thread_count;                  /**< 并行线程数（0=自动） */
+} GeoHeatmapParams;
+
+/**
+ * @brief 填挖高差 3D 热力网格统计摘要（含抗离群点 P05/P95 分位数推荐色标范围）
+ */
+typedef struct GeoHeatmapSummary {
+    uint32_t vertex_count;                  /**< 压缩后的有效热力顶点总数 */
+    uint32_t triangle_count;                /**< 有效热力三角形总数 */
+    uint32_t grid_cols;                     /**< 实际采样网格列数 */
+    uint32_t grid_rows;                     /**< 实际采样网格行数 */
+    double effective_grid_step_m;           /**< 实际生效的网格步长（米） */
+    double min_delta_z_m;                   /**< 最小高差（最大挖深为负值，米） */
+    double max_delta_z_m;                   /**< 最大高差（最大填高为正值，米） */
+    double p05_delta_z_m;                   /**< 5% 分位高差（推荐色标挖方下限） */
+    double p95_delta_z_m;                   /**< 95% 分位高差（推荐色标填方上限） */
+    double mean_delta_z_m;                  /**< 全部有效顶点平均高差（米） */
+    double cut_area_m2;                     /**< 挖方区估算面积（平方米） */
+    double fill_area_m2;                    /**< 填方区估算面积（平方米） */
+    double zero_area_m2;                    /**< 平衡区估算面积（平方米） */
+    double elapsed_seconds;                 /**< 生成耗时（秒） */
+} GeoHeatmapSummary;
+
+/**
+ * @brief 扁平化用户 CAD 矢量实体描述符（配合连续 `cad_points_xyz3` 坐标池传入 DXF 导出器）
+ */
+typedef struct GeoDxfCadEntityDesc {
+    int32_t kind;                           /**< 0=POINT 高程点, 1=PLINE 二维多段线, 2=3DPOLY 三维多段线 */
+    bool closed;                            /**< 是否闭合多段线 */
+    const char* utf8_name;                  /**< 可选 UTF-8 实体名称（可为空指针） */
+    uint32_t point_offset;                  /**< 在 `cad_points_xyz3` 中的起始顶点索引（以点计，非 double 计） */
+    uint32_t point_count;                   /**< 该实体包含的顶点数 */
+} GeoDxfCadEntityDesc;
+
+/**
+ * @brief 分层 AutoCAD DXF 图纸导出配置参数
+ */
+typedef struct GeoDxfExportParams {
+    bool export_tin_3dface;                 /**< 导出基准三角网 3DFACE (GEO_TIN_3DFACE) */
+    bool export_contours;                   /**< 导出自动提取的首/计曲线等高线 */
+    double contour_interval_m;              /**< 基本等高距（米，默认 1.0m） */
+    uint32_t contour_major_every;           /**< 首曲线倍距（默认每 5 条一条计曲线） */
+    bool export_grid_earthwork;             /**< 导出最近一次方格网法边线、零填挖线与注记 */
+    bool export_grid_annotations;           /**< 导出方格网共享角点标高与格心挖填方注记 */
+    bool export_section_earthwork;          /**< 导出最近一次横断面路线平面与 2D 断面大样图集 */
+    bool export_grading_surface;            /**< 导出多级放坡设计三角网 (GEO_GRADING_TIN) */
+    bool export_cad_vectors;                /**< 导出用户绘制的 CAD 高程点与多段线矢量 */
+    double text_height_m;                   /**< 注记文字高度（米，<=0 自动按图幅比例适配） */
+} GeoDxfExportParams;
+
+/**
+ * @brief 分层 AutoCAD DXF 图纸导出结果统计摘要
+ */
+typedef struct GeoDxfExportSummary {
+    uint64_t total_entities_written;
+    uint64_t tin_faces_written;
+    uint64_t contour_segments_written;
+    uint64_t grid_cells_written;
+    uint64_t section_sheets_written;
+    uint64_t cad_entities_written;
+    uint64_t bytes_written;
+    double elapsed_seconds;
+} GeoDxfExportSummary;
 
 typedef struct GeoSlopeStageSpec {
     double stage_height;
@@ -608,9 +703,6 @@ GEO_C_API GeoStatus geo_project_compute_earthwork_grid(
     uint32_t thread_count,
     GeoEarthworkSummary* out_summary);
 
-/**
- * @brief 执行标准方格网法土方算量（支持任意旋转角、ROI 裁剪、逐格明细与零填挖线缓存）
- */
 GEO_C_API GeoGridEarthworkParams geo_default_grid_earthwork_params(void);
 
 GEO_C_API GeoStatus geo_project_compute_earthwork_grid_cells(
@@ -622,27 +714,18 @@ GEO_C_API GeoStatus geo_project_compute_earthwork_grid_cells(
     const GeoGridEarthworkParams* params,
     GeoGridEarthworkSummary* out_summary);
 
-/**
- * @brief 两段式读取最近一次方格网法算量的逐格明细数组
- */
 GEO_C_API GeoStatus geo_project_get_last_grid_earthwork_cells(
     GeoProjectHandle handle,
     GeoGridCellDetail* out_cells,
     uint32_t capacity,
     uint32_t* out_count);
 
-/**
- * @brief 两段式读取最近一次方格网法算量的零填挖分界线（每线段 6 个 double: x0,y0,z0,x1,y1,z1）
- */
 GEO_C_API GeoStatus geo_project_get_last_grid_earthwork_zero_contours(
     GeoProjectHandle handle,
     double* out_xyz6_flat,
     uint32_t segment_capacity,
     uint32_t* out_segment_count);
 
-/**
- * @brief 执行线性工程横断面法土方算量（缓存逐桩号明细与三维断面折线）
- */
 GEO_C_API GeoSectionEarthworkParams geo_default_section_earthwork_params(void);
 
 GEO_C_API GeoStatus geo_project_compute_earthwork_sections(
@@ -654,18 +737,12 @@ GEO_C_API GeoStatus geo_project_compute_earthwork_sections(
     const GeoSectionEarthworkParams* params,
     GeoSectionEarthworkSummary* out_summary);
 
-/**
- * @brief 两段式读取最近一次横断面法算量的逐桩号明细列表
- */
 GEO_C_API GeoStatus geo_project_get_last_section_stations(
     GeoProjectHandle handle,
     GeoSectionStationSummary* out_stations,
     uint32_t capacity,
     uint32_t* out_count);
 
-/**
- * @brief 两段式读取指定桩号的原地面与设计面三维横断面折线（每点 3 个 double）
- */
 GEO_C_API GeoStatus geo_project_get_last_section_profile_xyz(
     GeoProjectHandle handle,
     uint32_t station_index,
@@ -674,9 +751,6 @@ GEO_C_API GeoStatus geo_project_get_last_section_profile_xyz(
     uint32_t point_capacity,
     uint32_t* out_point_count);
 
-/**
- * @brief 土方零填挖平衡标高自动试算（支持任意凹凸 ROI、压实系数与目标净方量）
- */
 GEO_C_API GeoBalanceElevationParams geo_default_balance_elevation_params(void);
 
 GEO_C_API GeoStatus geo_project_solve_balance_elevation(
@@ -705,6 +779,91 @@ GEO_C_API GeoStatus geo_project_compute_slope_grading(
     double* out_daylight_xyz,
     uint32_t daylight_xyz_capacity,
     GeoGradingSummary* out_summary);
+
+// ==============================================================================
+// 7. 第三阶段核验与交付接口（实时多期剖面对比 / 3D 填挖热力图 / 分层 DXF 出图）
+// ==============================================================================
+
+GEO_C_API GeoProfileSampleParams geo_default_profile_sample_params(void);
+
+/**
+ * @brief 沿指定折线对多个工程槽位曲面执行并发高程剖面采样，并缓存结果供两段式读取
+ */
+GEO_C_API GeoStatus geo_project_sample_multi_period_profile(
+    GeoProjectHandle handle,
+    const int32_t* slot_ids,
+    uint32_t slot_count,
+    const double* polyline_xyz_array,
+    uint32_t polyline_point_count,
+    const GeoProfileSampleParams* params,
+    GeoProfileSummary* out_summary);
+
+/**
+ * @brief 读取最近一次多期剖面的里程序列与局部三维采样点轨迹（out_plan_xyz3 长度 = sample_capacity * 3）
+ */
+GEO_C_API GeoStatus geo_project_get_last_profile_geometry(
+    GeoProjectHandle handle,
+    double* out_distances_m,
+    double* out_plan_xyz3,
+    uint32_t sample_capacity,
+    uint32_t* out_sample_count);
+
+/**
+ * @brief 按序读取最近一次多期剖面中第 series_index 期曲面的元数据及高程序列
+ */
+GEO_C_API GeoStatus geo_project_get_last_profile_series(
+    GeoProjectHandle handle,
+    uint32_t series_index,
+    GeoProfileSeriesMeta* out_meta,
+    double* out_local_z,
+    double* out_global_z,
+    uint8_t* out_valid_mask,
+    uint32_t sample_capacity,
+    uint32_t* out_sample_count);
+
+GEO_C_API GeoHeatmapParams geo_default_heatmap_params(void);
+
+/**
+ * @brief 生成两期（或原地面至平场标高）的 3D 填挖高差红蓝热力网格并缓存
+ */
+GEO_C_API GeoStatus geo_project_generate_cutfill_heatmap(
+    GeoProjectHandle handle,
+    int32_t period1_slot,
+    int32_t period2_slot,
+    const double* roi_xyz_array,
+    uint32_t roi_point_count,
+    const GeoHeatmapParams* params,
+    GeoHeatmapSummary* out_summary);
+
+/**
+ * @brief 读取最近一次生成的 3D 热力图紧凑顶点坐标、高差标量与三角形索引缓冲
+ */
+GEO_C_API GeoStatus geo_project_get_last_heatmap_buffers(
+    GeoProjectHandle handle,
+    float* out_positions_xyz3,
+    float* out_delta_z,
+    uint32_t vertex_capacity,
+    uint32_t* out_vertex_count,
+    uint32_t* out_indices,
+    uint32_t index_capacity,
+    uint32_t* out_index_count);
+
+GEO_C_API GeoDxfExportParams geo_default_dxf_export_params(void);
+
+/**
+ * @brief 原子流式导出分层 AutoCAD R12 (.dxf) 施工图纸（自动集成最近一次方格网、横断面与放坡成果）
+ * @param base_tin_slot 用于导出 3DFACE 与自动提取等高线的基准曲面槽位（< 0 表示不绑定基准 TIN）
+ */
+GEO_C_API GeoStatus geo_project_export_dxf(
+    GeoProjectHandle handle,
+    const char* utf8_file_path,
+    int32_t base_tin_slot,
+    const GeoDxfExportParams* params,
+    const GeoDxfCadEntityDesc* cad_entities,
+    uint32_t cad_entity_count,
+    const double* cad_points_xyz3,
+    uint32_t total_cad_points,
+    GeoDxfExportSummary* out_summary);
 
 #ifdef __cplusplus
 }

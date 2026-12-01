@@ -1,14 +1,15 @@
 /**
  * @file kernel_bridge.ts
- * @brief 多平台解耦几何内核通信抽象层与前端高精度调试日志器 (v3.1.0)
+ * @brief 多平台解耦几何内核通信抽象层与前端高精度调试日志器 (v3.2.0)
  *
- * 本次第二阶段扩展能力：
- *   1. `computeEarthworkGridCells`：调用 C++20 国标方格网法土方算量引擎，返回汇总指标、
- *      逐格工程明细与全部零填挖分界线段；
- *   2. `computeEarthworkSections`：调用 C++20 道路/河道/管沟横断面法算量引擎，返回按里程
- *      升序排列的逐桩号明细与原地面/设计面三维断面折线；
- *   3. `solveBalanceElevation`：调用 C++20 土方零填挖平衡标高自动试算引擎，支持任意凹凸 ROI、
- *      松散/压实折算系数与目标净方量，毫秒级输出亚毫米级精度平衡大地标高。
+ * 第三阶段核心通信能力扩展：
+ *   1. 原生保存对话框扩展：`pickSaveDxfFileDialog`（自动补齐 `.dxf` 后缀）与 `pickSaveXlsxFileDialog`
+ *      （自动补齐 `.xlsx` 后缀）；
+ *   2. 核验分析接口：`sampleMultiPeriodProfile`（多期实时 2D 剖面对比采样）、`generateCutFillHeatmap`
+ *      （后台并行生成 3D 填挖高差热力网格）与 `fetchLastHeatmapBinary`（经 `geotile://heatmap/latest`
+ *      零拷贝二进制拉取 `GHTM` 热力网格包）；
+ *   3. 行业交付接口：`exportDxfFile`（AutoCAD R12 分层施工图导出）与 `exportXlsxReport`
+ *      （原生 OOXML 多工作表审计级土方工程计算书导出）。
  */
 
 import {
@@ -16,15 +17,25 @@ import {
   BalanceElevationSummary,
   CameraQueryInput,
   DatSummary,
+  DecodedHeatmapMeshPacket,
   DecodedPointCloudPacket,
   DecodedTinMeshPacket,
+  DxfCadEntityInput,
+  DxfExportParams,
+  DxfExportSummary,
   EarthworkSummary,
   ElevationQueryResult,
+  ExcelExportRequest,
+  ExcelExportSummary,
   GradingParams,
   GradingSummary,
   GridEarthworkParams,
   GridEarthworkResult,
+  HeatmapParams,
+  HeatmapSummary,
+  MultiPeriodProfileResult,
   OctreeSummary,
+  ProfileSampleParams,
   RayHitResult,
   SectionEarthworkParams,
   SectionEarthworkResult,
@@ -34,6 +45,7 @@ import {
   SlotId,
   TinSummary,
   VisibleOctreeNodesResult,
+  decodeHeatmapBinaryPacket,
   decodePointCloudPacket,
   decodeTinMeshPacket,
 } from '../types/geo_protocol';
@@ -225,7 +237,7 @@ export class FrontendDebugLogger {
 export const frontendLogger = new FrontendDebugLogger();
 
 /**
- * 空间几何内核与工程文件系统跨平台异步通信契约接口
+ * 空间几何内核与工程文件系统跨平台异步通信契约接口 (v3.2.0)
  */
 export interface IGeoKernelBridge {
   readonly backendName: string;
@@ -239,11 +251,13 @@ export interface IGeoKernelBridge {
   saveProjectFile(filePath: string, content: string): Promise<number>;
   readProjectFile(filePath: string): Promise<string>;
 
-  /** 测绘数据文件打开与保存对话框 */
+  /** 测绘数据与成果图纸/计算书保存对话框 */
   pickDatFilesDialog(title: string, allowMultiple?: boolean): Promise<string[]>;
   pickDatFileDialog(title: string): Promise<string | null>;
   pickSjwFilesDialog(title: string, allowMultiple?: boolean): Promise<string[]>;
   pickSaveSjwFileDialog(title: string, defaultFileName?: string): Promise<string | null>;
+  pickSaveDxfFileDialog(title: string, defaultFileName?: string): Promise<string | null>;
+  pickSaveXlsxFileDialog(title: string, defaultFileName?: string): Promise<string | null>;
 
   /** 动态期数槽位生命周期管理 */
   createPeriodSlot(): Promise<SlotId>;
@@ -330,7 +344,7 @@ export interface IGeoKernelBridge {
   redoTin(slot: SlotId): Promise<void>;
   getHistoryState(slot: SlotId): Promise<{ canUndo: boolean; canRedo: boolean }>;
 
-  /** 四大土方算量引擎（三棱柱 / 快速微分 / 方格网法 / 横断面法 / 平衡标高试算）与多级放坡 */
+  /** 四大土方算量引擎与多级放坡 */
   computeEarthworkExact(
     period1Slot: SlotId,
     period2Slot: SlotId,
@@ -367,13 +381,37 @@ export interface IGeoKernelBridge {
     params: GradingParams,
     generateMergedTerrain: boolean
   ): Promise<GradingSummary>;
+
+  /** 第三阶段：多期实时剖面对比、3D 红蓝热力图、AutoCAD 分层 DXF 与审计级 Excel 计算书 */
+  sampleMultiPeriodProfile(
+    slotIds: SlotId[],
+    polyline: Array<[number, number, number]>,
+    params: ProfileSampleParams
+  ): Promise<MultiPeriodProfileResult>;
+  generateCutFillHeatmap(
+    period1Slot: SlotId,
+    period2Slot: SlotId,
+    params: HeatmapParams,
+    roiPolygon?: Array<[number, number, number]>
+  ): Promise<HeatmapSummary>;
+  fetchLastHeatmapBinary(): Promise<DecodedHeatmapMeshPacket>;
+  exportDxfFile(
+    filePath: string,
+    baseTinSlot: number,
+    params: DxfExportParams,
+    cadEntities: DxfCadEntityInput[]
+  ): Promise<DxfExportSummary>;
+  exportXlsxReport(
+    filePath: string,
+    request: ExcelExportRequest
+  ): Promise<ExcelExportSummary>;
 }
 
 // ==============================================================================
-// 实现 1：Tauri v2 原生桌面桥接器
+// 实现 1：Tauri v2 原生桌面桥接器 (v3.2.0)
 // ==============================================================================
 export class TauriNativeKernelBridge implements IGeoKernelBridge {
-  readonly backendName = 'Tauri v2 Native C++20 Kernel v3.1';
+  readonly backendName = 'Tauri v2 Native C++20 Kernel v3.2';
   private fetchSeq = 0;
 
   private buildGeoTileUrl(path: string, queryParams?: Record<string, string | number>): string {
@@ -555,6 +593,50 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
       return null;
     } catch (err) {
       frontendLogger.error('DIALOG', () => `SJW 导出保存对话框异常 (${title})`, err);
+      throw err;
+    }
+  }
+
+  async pickSaveDxfFileDialog(
+    title: string,
+    defaultFileName = '土方工程成果图.dxf'
+  ): Promise<string | null> {
+    try {
+      const { save } = await import('@tauri-apps/plugin-dialog');
+      const selected = await save({
+        title,
+        defaultPath: defaultFileName,
+        filters: [{ name: 'AutoCAD 分层图纸 (*.dxf)', extensions: ['dxf', 'DXF'] }],
+      });
+      if (typeof selected === 'string' && selected.trim().length > 0) {
+        const trimmed = selected.trim();
+        return trimmed.toLowerCase().endsWith('.dxf') ? trimmed : `${trimmed}.dxf`;
+      }
+      return null;
+    } catch (err) {
+      frontendLogger.error('DIALOG', () => `DXF 导出保存对话框异常 (${title})`, err);
+      throw err;
+    }
+  }
+
+  async pickSaveXlsxFileDialog(
+    title: string,
+    defaultFileName = '土方工程计算书.xlsx'
+  ): Promise<string | null> {
+    try {
+      const { save } = await import('@tauri-apps/plugin-dialog');
+      const selected = await save({
+        title,
+        defaultPath: defaultFileName,
+        filters: [{ name: 'Microsoft Excel 工作簿 (*.xlsx)', extensions: ['xlsx'] }],
+      });
+      if (typeof selected === 'string' && selected.trim().length > 0) {
+        const trimmed = selected.trim();
+        return trimmed.toLowerCase().endsWith('.xlsx') ? trimmed : `${trimmed}.xlsx`;
+      }
+      return null;
+    } catch (err) {
+      frontendLogger.error('DIALOG', () => `Excel 导出保存对话框异常 (${title})`, err);
       throw err;
     }
   }
@@ -889,13 +971,86 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
       generateMergedTerrain,
     });
   }
+
+  async sampleMultiPeriodProfile(
+    slotIds: SlotId[],
+    polyline: Array<[number, number, number]>,
+    params: ProfileSampleParams
+  ): Promise<MultiPeriodProfileResult> {
+    return this.invokeCmd<MultiPeriodProfileResult>('cmd_sample_multi_period_profile', {
+      slotIds,
+      polyline,
+      params: {
+        sampleStepM: params.sampleStepM,
+        includePolylineVertices: params.includePolylineVertices,
+        maxSamples: params.maxSamples ?? 4096,
+        threadCount: params.threadCount ?? 0,
+      },
+    });
+  }
+
+  async generateCutFillHeatmap(
+    period1Slot: SlotId,
+    period2Slot: SlotId,
+    params: HeatmapParams,
+    roiPolygon?: Array<[number, number, number]>
+  ): Promise<HeatmapSummary> {
+    return this.invokeCmd<HeatmapSummary>('cmd_generate_cutfill_heatmap', {
+      period1Slot,
+      period2Slot,
+      roiPolygon: roiPolygon ?? [],
+      params: {
+        gridStepM: params.gridStepM,
+        maxGridCells: params.maxGridCells ?? 90000,
+        zeroBandThresholdM: params.zeroBandThresholdM,
+        zLiftM: params.zLiftM ?? 0.08,
+        useUniformDesignElevation: params.useUniformDesignElevation,
+        designElevationLocalZ: params.designElevationLocalZ,
+        threadCount: params.threadCount ?? 0,
+      },
+    });
+  }
+
+  async fetchLastHeatmapBinary(): Promise<DecodedHeatmapMeshPacket> {
+    const url = this.buildGeoTileUrl('/heatmap/latest');
+    const response = await fetch(url, { cache: 'no-store' });
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`拉取 3D 填挖高差热力图二进制包失败 (HTTP ${response.status}): ${errText}`);
+    }
+    return decodeHeatmapBinaryPacket(await response.arrayBuffer());
+  }
+
+  async exportDxfFile(
+    filePath: string,
+    baseTinSlot: number,
+    params: DxfExportParams,
+    cadEntities: DxfCadEntityInput[]
+  ): Promise<DxfExportSummary> {
+    return this.invokeCmd<DxfExportSummary>('cmd_export_dxf', {
+      filePath,
+      baseTinSlot,
+      params,
+      cadEntities,
+    });
+  }
+
+  async exportXlsxReport(
+    filePath: string,
+    request: ExcelExportRequest
+  ): Promise<ExcelExportSummary> {
+    return this.invokeCmd<ExcelExportSummary>('cmd_export_xlsx_report', {
+      filePath,
+      request,
+    });
+  }
 }
 
 // ==============================================================================
-// 实现 2：Web HTTP/Binary 远程计算服务器桥接器（兼容纯浏览器离线存档）
+// 实现 2：Web HTTP/Binary 远程计算服务器桥接器 (v3.2.0)
 // ==============================================================================
 export class HttpBinaryKernelBridge implements IGeoKernelBridge {
-  readonly backendName = 'Web Remote C++20 Compute Server v3.1';
+  readonly backendName = 'Web Remote C++20 Compute Server v3.2';
   private readonly baseUrl: string;
   private readonly browserStoragePrefix = 'geostudio3d_project_';
 
@@ -981,6 +1136,22 @@ export class HttpBinaryKernelBridge implements IGeoKernelBridge {
     defaultFileName = '导出三角网.sjw'
   ): Promise<string | null> {
     const raw = window.prompt(`${title} — 请输入服务器侧导出 .sjw 路径:`, defaultFileName);
+    return raw && raw.trim().length > 0 ? raw.trim() : null;
+  }
+
+  async pickSaveDxfFileDialog(
+    title: string,
+    defaultFileName = '土方工程成果图.dxf'
+  ): Promise<string | null> {
+    const raw = window.prompt(`${title} — 请输入服务器侧导出 .dxf 路径:`, defaultFileName);
+    return raw && raw.trim().length > 0 ? raw.trim() : null;
+  }
+
+  async pickSaveXlsxFileDialog(
+    title: string,
+    defaultFileName = '土方工程计算书.xlsx'
+  ): Promise<string | null> {
+    const raw = window.prompt(`${title} — 请输入服务器侧导出 .xlsx 路径:`, defaultFileName);
     return raw && raw.trim().length > 0 ? raw.trim() : null;
   }
 
@@ -1264,6 +1435,64 @@ export class HttpBinaryKernelBridge implements IGeoKernelBridge {
       stages,
       params,
       generateMergedTerrain,
+    });
+  }
+
+  async sampleMultiPeriodProfile(
+    slotIds: SlotId[],
+    polyline: Array<[number, number, number]>,
+    params: ProfileSampleParams
+  ): Promise<MultiPeriodProfileResult> {
+    return this.postJson<MultiPeriodProfileResult>('/verification/profile', {
+      slotIds,
+      polyline,
+      params,
+    });
+  }
+
+  async generateCutFillHeatmap(
+    period1Slot: SlotId,
+    period2Slot: SlotId,
+    params: HeatmapParams,
+    roiPolygon?: Array<[number, number, number]>
+  ): Promise<HeatmapSummary> {
+    return this.postJson<HeatmapSummary>('/verification/heatmap', {
+      period1Slot,
+      period2Slot,
+      roiPolygon: roiPolygon ?? [],
+      params,
+    });
+  }
+
+  async fetchLastHeatmapBinary(): Promise<DecodedHeatmapMeshPacket> {
+    const resp = await fetch(`${this.baseUrl}/verification/heatmap/binary`, {
+      cache: 'no-store',
+    });
+    if (!resp.ok) throw new Error(await resp.text());
+    return decodeHeatmapBinaryPacket(await resp.arrayBuffer());
+  }
+
+  async exportDxfFile(
+    filePath: string,
+    baseTinSlot: number,
+    params: DxfExportParams,
+    cadEntities: DxfCadEntityInput[]
+  ): Promise<DxfExportSummary> {
+    return this.postJson<DxfExportSummary>('/export/dxf', {
+      filePath,
+      baseTinSlot,
+      params,
+      cadEntities,
+    });
+  }
+
+  async exportXlsxReport(
+    filePath: string,
+    request: ExcelExportRequest
+  ): Promise<ExcelExportSummary> {
+    return this.postJson<ExcelExportSummary>('/export/xlsx', {
+      filePath,
+      request,
     });
   }
 }

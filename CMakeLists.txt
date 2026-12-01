@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 # ==============================================================================
-# 项目名称：GeoKernelCore（三维测绘点云、多期三角网、四大土方算量与多级放坡空间几何内核）
-# 版本：2.6.0（第二阶段：新增方格网法、横断面法与土方零填挖平衡标高自动试算引擎）
+# 项目名称：GeoKernelCore（三维测绘点云、多期三角网、四大土方算量、核验出图与多级放坡空间几何内核）
+# 版本：2.7.0（第三阶段：新增多期实时剖面对比、3D 填挖高差热力图与 AutoCAD 分层 DXF 导出引擎）
 # ==============================================================================
 project(GeoKernelCore
-    VERSION 2.6.0
-    DESCRIPTION "Enterprise C++20 Geospatial Point Cloud, SJW TIN, Multi-Method Earthwork & Grading Kernel"
+    VERSION 2.7.0
+    DESCRIPTION "Enterprise C++20 Geospatial Point Cloud, SJW TIN, Multi-Method Earthwork, Verification & DXF Kernel"
     LANGUAGES CXX C
 )
 
@@ -68,7 +68,7 @@ endif()
 find_package(Threads REQUIRED)
 
 # ------------------------------------------------------------------------------
-# 严格声明模块化核心几何内核头文件与实现源文件路径
+# 严格声明模块化核心几何内核头文件与实现源文件路径（含第三阶段核验与 DXF 出图模块）
 # ------------------------------------------------------------------------------
 set(GEO_KERNEL_HEADERS
     include/geo_kernel/core_types.hpp
@@ -85,6 +85,8 @@ set(GEO_KERNEL_HEADERS
     include/geo_kernel/grid_earthwork.hpp
     include/geo_kernel/section_earthwork.hpp
     include/geo_kernel/balance_elevation.hpp
+    include/geo_kernel/verification_analysis.hpp
+    include/geo_kernel/dxf_exporter.hpp
     include/geo_kernel/slope_grading.hpp
     include/geo_kernel/geo_kernel_c_api.h
     src/slope_grading_internal.hpp
@@ -104,6 +106,8 @@ set(GEO_KERNEL_SOURCES
     src/grid_earthwork.cpp
     src/section_earthwork.cpp
     src/balance_elevation.cpp
+    src/verification_analysis.cpp
+    src/dxf_exporter.cpp
     src/slope_grading_geometry.cpp
     src/slope_grading_daylight.cpp
     src/slope_grading.cpp

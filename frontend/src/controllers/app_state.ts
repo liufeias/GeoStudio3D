@@ -1,21 +1,19 @@
 /**
  * @file app_state.ts
- * @brief GeoStudio 3D 工程级单一真相状态中心 (Single Source of Truth) 与全链路错误诊断总线 (v3.1.0)
+ * @brief GeoStudio 3D 工程级单一真相状态中心 (Single Source of Truth) 与全链路错误诊断总线 (v3.2.0)
  *
- * 第二阶段核心状态扩展：
- *   1. 【四大土方算量工作台统一状态】：
- *      - 新增 `activeEarthworkSubMode`（`'tin' | 'grid_cells' | 'section' | 'balance'`），
- *        统一协调顶部 5 步 Ribbon、左侧工程资源树算量台账与右侧算量工作台子选项卡联动；
- *      - 新增 `activeAlignmentEntityId`（横断面法中心线 CAD 矢量绑定），与 `activeRoiEntityId`
- *        （算量范围线）、`activeGradingEntityId`（放坡轮廓线）共同构成工程矢量角色绑定体系；
- *   2. 【算量明细与三维叠加层内存缓存池】：
- *      - `gridResultCache` 与 `sectionResultCache` 按算量方案 ID (`taskId`) 缓存完整逐格明细、
- *        零填挖分界线与三维断面折线；点击左侧资源树历史算量方案时可毫秒级恢复明细表与 3D 叠加层，
- *        且不把海量逐格坐标写入 `.geoproj` 防止工程文件臃肿；
- *      - `lastBalanceResult` 保存最新一次零填挖平衡标高试算结果，供一键回填放坡/方格网设计标高。
- *   3. 【全链路控制台错误诊断上报】：
- *      - 无论 Debug 还是 Release 编译，`reportError(...)` 始终将详细时间戳、模块、业务入参快照与
- *        异常堆栈同步输出至浏览器 DevTools 控制台、原生终端、持久化日志文件与状态栏。
+ * 第三阶段核心状态扩展：
+ *   1. 【实时剖面核验与 3D 填挖热力图状态纳管】：
+ *      - `EditorToolMode` 新增 `'profile-line'`（三维视口直接拉线剖切多期高程对比工具）；
+ *      - 新增 `lastProfileResult`、`lastProfileLineLocal` 与 `lastHeatmapSummary` 缓存字段，
+ *        同时支撑实时 2D 剖面对比窗渲染、3D 热力图色标图例联动及审计级 `.xlsx` 计算书一键附带剖面数据；
+ *   2. 【核验与交付模块槽位选择自动兜底同步】：
+ *      - 新增 `selectedHmBaseSlot`、`selectedHmTargetSlot` 与 `selectedDxfBaseSlot`，
+ *        在 `syncAllPeriodSelectors()` 中自动与已导入期数列表保活同步，若尚未手动指定则智能继承
+ *        当前算量对比两期或当前编辑目标期，确保零配置即可开箱使用；
+ *   3. 【全链路错误诊断与清理闭环】：
+ *      - `clearEarthworkAnalysisCaches()` 统一释放方格网明细、横断面折线、平衡标高、实时剖面
+ *        及 3D 填挖热力图全部内存与 GPU 显存叠加层，彻底杜绝切换工程时的跨工程视觉残留。
  */
 
 import {
@@ -28,6 +26,8 @@ import { GeoViewport3D } from '../renderer/geo_viewport';
 import {
   BalanceElevationSummary,
   GridEarthworkResult,
+  HeatmapSummary,
+  MultiPeriodProfileResult,
   PeriodRecord,
   SectionEarthworkResult,
   SlotId,
@@ -49,7 +49,8 @@ export type EditorToolMode =
   | 'delete-pt'
   | 'breakline'
   | 'clip-poly'
-  | 'grading-poly';
+  | 'grading-poly'
+  | 'profile-line';
 
 /**
  * 提取跨平台文件路径中的短文件名
@@ -84,7 +85,7 @@ export class AppSharedContext {
   public projectFilePath: string | null = null;
   public isProjectDirty = false;
 
-  // 四区 CAD/BIM 界面导航状态
+  // 六步工程流水线与四区 CAD/BIM 界面导航状态
   public activeRibbonTab: RibbonTabId = 'project';
   public inspectorTarget: InspectorTarget = { kind: 'overview' };
   public activeEarthworkSubMode: EarthworkSubMode = 'tin';
@@ -104,12 +105,15 @@ export class AppSharedContext {
   public showGradingDesignLayer = true;
   public showGradingMergedLayer = false;
 
-  // 土方算量方案台账与第二阶段专项明细内存缓存（按 taskId 索引，支持多方案秒切核验）
+  // 土方算量方案台账、第二阶段专项明细缓存与第三阶段核验缓存
   public readonly earthworkTasks: EarthworkTaskRecord[] = [];
   public nextEarthworkTaskSeq = 1;
   public readonly gridResultCache = new Map<string, GridEarthworkResult>();
   public readonly sectionResultCache = new Map<string, SectionEarthworkResult>();
   public lastBalanceResult: BalanceElevationSummary | null = null;
+  public lastProfileResult: MultiPeriodProfileResult | null = null;
+  public lastProfileLineLocal: Array<[number, number, number]> = [];
+  public lastHeatmapSummary: HeatmapSummary | null = null;
 
   // 各业务功能当前选中的期数槽位
   public activeEditSlot: SlotId | null = null;
@@ -117,6 +121,9 @@ export class AppSharedContext {
   public selectedEwTargetSlot: SlotId | null = null;
   public selectedGradingBaseSlot: SlotId | null = null;
   public selectedCadTinSlot: SlotId | null = null;
+  public selectedHmBaseSlot: SlotId | null = null;
+  public selectedHmTargetSlot: SlotId | null = null;
+  public selectedDxfBaseSlot: SlotId | null = null;
 
   // 绑定至土方算量 ROI、横断面中心线与多级放坡轮廓的 CAD 矢量实体 ID
   public activeRoiEntityId: string | null = null;
@@ -169,7 +176,7 @@ export class AppSharedContext {
   }
 
   /**
-   * 切换顶部 5 步流程标签页
+   * 切换顶部 6 步流程标签页
    */
   public setActiveRibbonTab(tab: RibbonTabId): void {
     this.activeRibbonTab = tab;
@@ -294,13 +301,23 @@ export class AppSharedContext {
   }
 
   /**
-   * 清空全部第二阶段算量内存缓存与三维视口叠加层（新建/打开/清空工程时调用）
+   * 清空全部第二、三阶段算量/核验内存缓存与三维视口叠加层（新建/打开/清空工程时调用）
    */
   public clearEarthworkAnalysisCaches(): void {
     this.gridResultCache.clear();
     this.sectionResultCache.clear();
     this.lastBalanceResult = null;
+    this.lastProfileResult = null;
+    this.lastProfileLineLocal = [];
+    this.lastHeatmapSummary = null;
     this.viewport.clearAllEarthworkAnalysisOverlays();
+    this.viewport.clearCutFillHeatmapMesh();
+    this.viewport.clearProfileOverlay();
+
+    const profDock = document.getElementById('profile-compare-dock');
+    if (profDock) profDock.style.display = 'none';
+    const hmLegend = document.getElementById('hud-heatmap-legend');
+    if (hmLegend) hmLegend.style.display = 'none';
   }
 
   public recomputeGlobalBounds(): {
@@ -342,9 +359,30 @@ export class AppSharedContext {
   }
 
   /**
-   * 同步刷新全界面中所有期数下拉选择框（包含第二阶段四大算量面板共享与专用下拉框）
+   * 同步刷新全界面中所有期数下拉选择框（包含热力图与 DXF 导出基准期自动保活回退）
    */
   public syncAllPeriodSelectors(): void {
+    const hasSlot = (s: SlotId | null): boolean =>
+      s !== null && this.periods.some((p) => p.slot === s);
+
+    if (this.periods.length === 0) {
+      this.selectedHmBaseSlot = null;
+      this.selectedHmTargetSlot = null;
+      this.selectedDxfBaseSlot = null;
+    } else {
+      if (!hasSlot(this.selectedHmBaseSlot)) {
+        this.selectedHmBaseSlot = this.selectedEwBaseSlot ?? this.periods[0].slot;
+      }
+      if (!hasSlot(this.selectedHmTargetSlot)) {
+        this.selectedHmTargetSlot =
+          this.selectedEwTargetSlot ??
+          (this.periods.length > 1 ? this.periods[1].slot : this.periods[0].slot);
+      }
+      if (!hasSlot(this.selectedDxfBaseSlot)) {
+        this.selectedDxfBaseSlot = this.activeEditSlot ?? this.periods[0].slot;
+      }
+    }
+
     const populateSelect = (
       id: string,
       selectedSlot: SlotId | null,
@@ -382,6 +420,9 @@ export class AppSharedContext {
     populateSelect('sel-cad-tin-slot', this.selectedCadTinSlot, '无可用三角网');
     populateSelect('sel-conv-tin-slot', this.selectedCadTinSlot, '无可用三角网');
     populateSelect('sel-step-tin-slot', this.selectedCadTinSlot, '无可用三角网');
+    populateSelect('sel-hm-base-period', this.selectedHmBaseSlot, '请先导入原地面数据');
+    populateSelect('sel-hm-target-period', this.selectedHmTargetSlot, '请先导入对比期数据');
+    populateSelect('sel-dxf-base-tin', this.selectedDxfBaseSlot, '无可用三角网');
   }
 }
 

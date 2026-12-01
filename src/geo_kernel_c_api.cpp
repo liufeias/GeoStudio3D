@@ -1,26 +1,28 @@
 /**
  * @file geo_kernel_c_api.cpp
- * @brief 空间几何内核跨语言扁平 C ABI 生产级完整实现 (v2.6.0)
+ * @brief 空间几何内核跨语言扁平 C ABI 生产级完整实现 (v2.7.0)
  *
  * 企业级核心能力与并发架构规范：
  *   1. 【多期动态槽位与工程统一主 RTC 原点自动对齐】：
  *      - 支持任意数量的用户测绘期数槽位 (0, 1, 10, 11, ...) 与系统放坡派生槽位 (2, 3)；
  *      - 无论通过 `.dat` 点云还是 `.sjw` 三角网导入，均自动归算至工程级全局统一主 RTC 原点。
- *   2. 【第二阶段三大新增工程算量引擎全量接入】：
- *      - 方格网法算量（`geo_project_compute_earthwork_grid_cells`）：支持任意旋转方位角、
- *        自定义原点、统一平场标高/两期对比、任意凹凸 ROI 裁剪，并线程安全缓存最近一次
- *        逐格明细与 Marching Squares 零填挖分界线段供两段式无溢读取；
- *      - 横断面法算量（`geo_project_compute_earthwork_sections`）：支持自定义起算里程、桩距、
- *        自动加桩、左右宽度、平均断面法/棱台法积分，缓存逐桩号明细与原地面/设计面三维断面折线；
- *      - 土方零填挖平衡标高自动试算（`geo_project_solve_balance_elevation`）：支持任意凹凸 ROI、
- *        压实/松散折算系数与目标净方量，自动换算并输出局部与大地平衡高程。
- *   3. 【细粒度读写锁并发优化】：
- *      - 所有重型只读算量计算（三棱柱、方格网、横断面、平衡标高）在 `std::shared_lock` 下并行执行，
+ *   2. 【第二阶段四大工程土方算量引擎全量接入】：
+ *      - 精确三棱柱叠加法、并行快速网格微分法、国标方格网法（含任意旋转角与 Marching Squares
+ *        零填挖线缓存）、线性工程横断面法（含三维断面折线缓存）及零填挖平衡标高自动试算。
+ *   3. 【第三阶段核验分析与行业交付闭环引擎全量接入】：
+ *      - 多期实时高程剖面对比（`geo_project_sample_multi_period_profile` + 两段式几何/高程序列读取）：
+ *        在共享读锁下对任意多期曲面并发采样，并瞬时写入会话缓存，支持前端 2D 剖面对比窗实时联动；
+ *      - 填挖高差 3D 红蓝热力网格（`geo_project_generate_cutfill_heatmap` + 两段式顶点/索引读取）：
+ *        并行生成紧凑贴地热力网格与 P05/P95 抗飞点色标统计区间，零冗余上传 GPU 显存；
+ *      - 分层 AutoCAD R12 `.dxf` 施工图导出（`geo_project_export_dxf`）：
+ *        在共享读锁下原子流式写出原地面 3DFACE、首/计曲线等高线、去重方格网与零填挖线、
+ *        路线平面与自动多列排版 2D 横断面大样图集、多级放坡面及用户 CAD 矢量（内置无符号整型
+ *        防溢出边界检查，彻底杜绝恶意或损坏索引导致的越界读取）。
+ *   4. 【细粒度读写锁并发优化 & 零异常泄漏边界防护】：
+ *      - 所有重型只读算量、剖面采样、热力图生成与 DXF 导出均在 `std::shared_lock` 下并发执行，
  *        完全不阻塞三维视口的高频八叉树视锥查询、瓦片读取与鼠标射线拾取；仅在结果落入缓存的
- *        微秒级瞬间短时获取 `std::unique_lock` 移动写入，兼顾极致吞吐与绝对线程安全。
- *   4. 【混合型统一撤销/重做时间线 & 零异常泄漏边界防护】：
- *      - 统一管理局部拓扑微编辑差分与全网删面/清网快照；全部 C ABI 入口均有 `try / catch`
- *        兜底并将详尽中文诊断信息与原生调用栈输出至控制台与宿主日志文件。
+ *        微秒级瞬间短时获取 `std::unique_lock` 移动写入；
+ *      - 全部 C ABI 边界均有 `try / catch` 全面兜底并将详尽中文诊断信息输出至控制台与宿主日志。
  */
 
 #include "geo_kernel/geo_kernel_c_api.h"
@@ -30,6 +32,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -45,6 +48,7 @@
 #include "geo_kernel/core_types.hpp"
 #include "geo_kernel/dat_parser.hpp"
 #include "geo_kernel/diagnostics.hpp"
+#include "geo_kernel/dxf_exporter.hpp"
 #include "geo_kernel/earthwork_calculator.hpp"
 #include "geo_kernel/exact_predicates.hpp"
 #include "geo_kernel/grid_earthwork.hpp"
@@ -55,13 +59,14 @@
 #include "geo_kernel/tiled_tin.hpp"
 #include "geo_kernel/tin_editor.hpp"
 #include "geo_kernel/tin_selection_ops.hpp"
+#include "geo_kernel/verification_analysis.hpp"
 
 namespace {
 
 using namespace geo_kernel;
 
 constexpr const char* kGeoKernelVersionString =
-    "GeoKernelCore 2.6.0 (C++20 Multi-Period + SJW + Grid/Section/Balance Earthwork)";
+    "GeoKernelCore 2.7.0 (C++20 Multi-Period + SJW + Earthwork + Verification & DXF)";
 
 // 单个槽位允许保存的最大全网快照 Undo 层数（防止超大三角网反复整网删面耗尽内存）
 constexpr size_t kMaxMeshSnapshotUndoLevels = 16;
@@ -391,7 +396,7 @@ struct SurfaceSlotData {
 }  // namespace
 
 // ==============================================================================
-// 0. 工程上下文不透明结构体完整定义（含第二阶段方格网与横断面成果缓存）
+// 0. 工程上下文不透明结构体完整定义（含第二、三阶段全量分析与出图缓存）
 // ==============================================================================
 struct GeoProjectOpaque {
     mutable std::shared_mutex rw_mutex;
@@ -399,9 +404,13 @@ struct GeoProjectOpaque {
     int32_t next_dynamic_slot_id = GEO_SURFACE_USER_PERIOD_START;
     std::unordered_map<int32_t, std::unique_ptr<SurfaceSlotData>> slots;
 
-    // 第二阶段：最近一次方格网法与横断面法算量明细缓存（供两段式 C ABI 无溢读取）
+    // 第二阶段：最近一次方格网法与横断面法算量明细缓存（兼供第三阶段 DXF 与 Excel 导出直读）
     geo_kernel::GridEarthworkReport last_grid_earthwork_report;
     geo_kernel::SectionEarthworkReport last_section_earthwork_report;
+
+    // 第三阶段：最近一次多期实时剖面对比报告与填挖高差 3D 红蓝热力网格缓存
+    geo_kernel::MultiPeriodProfileReport last_profile_report;
+    geo_kernel::CutFillHeatmapMesh last_heatmap_mesh;
 
     const SurfaceSlotData* FindSlot(int32_t slot_id) const noexcept {
         auto it = slots.find(slot_id);
@@ -432,6 +441,13 @@ struct GeoProjectOpaque {
             }
         }
         return false;
+    }
+
+    void ClearAllAnalysisCaches() noexcept {
+        last_grid_earthwork_report = geo_kernel::GridEarthworkReport{};
+        last_section_earthwork_report = geo_kernel::SectionEarthworkReport{};
+        last_profile_report = geo_kernel::MultiPeriodProfileReport{};
+        last_heatmap_mesh = geo_kernel::CutFillHeatmapMesh{};
     }
 };
 
@@ -485,7 +501,7 @@ void WriteKernelLog(
 }  // namespace geo_kernel::detail
 
 // ==============================================================================
-// 2. 扁平 C ABI 全量接口实现
+// 2. 扁平 C ABI 全量接口实现 (v2.7.0)
 // ==============================================================================
 extern "C" {
 
@@ -513,7 +529,7 @@ GEO_C_API GeoProjectHandle geo_project_create(void) {
         ExactPredicates::Initialize();
         auto* project = new GeoProjectOpaque();
         SetLastError(GEO_STATUS_OK, "工程上下文创建成功");
-        GEO_LOG_INFO("已创建 GeoProjectOpaque 多期工程会话上下文 (v2.6.0)");
+        GEO_LOG_INFO("已创建 GeoProjectOpaque 多期工程会话上下文 (v2.7.0)");
         return project;
     } catch (const std::bad_alloc&) {
         GEO_REPORT_DETAILED_ERROR("C_API", "创建工程会话失败：内存不足");
@@ -608,9 +624,8 @@ GEO_C_API GeoStatus geo_project_remove_slot(
             handle->master_rtc = RtcTransform{};
             handle->slots.erase(GEO_SURFACE_GRADING_DESIGN_ONLY);
             handle->slots.erase(GEO_SURFACE_GRADING_MERGED_TERRAIN);
-            handle->last_grid_earthwork_report = GridEarthworkReport{};
-            handle->last_section_earthwork_report = SectionEarthworkReport{};
-            GEO_LOG_INFO("所有用户测绘期数已清空，已重置工程主 RTC 原点");
+            handle->ClearAllAnalysisCaches();
+            GEO_LOG_INFO("所有用户测绘期数已清空，已重置工程主 RTC 原点及分析缓存");
         } else {
             GEO_LOG_INFO("已安全卸载并释放槽位内存: slot=%d", surface_slot);
         }
@@ -630,9 +645,8 @@ GEO_C_API GeoStatus geo_project_clear_all_periods(GeoProjectHandle handle) {
         handle->slots.clear();
         handle->master_rtc = RtcTransform{};
         handle->next_dynamic_slot_id = GEO_SURFACE_USER_PERIOD_START;
-        handle->last_grid_earthwork_report = GridEarthworkReport{};
-        handle->last_section_earthwork_report = SectionEarthworkReport{};
-        GEO_LOG_INFO("已清空全部工程期数、算量缓存与派生数据并重置主 RTC 原点");
+        handle->ClearAllAnalysisCaches();
+        GEO_LOG_INFO("已清空全部工程期数、算量/核验缓存与派生数据并重置主 RTC 原点");
         return SetLastError(GEO_STATUS_OK, "清空全部期数成功");
     } catch (const std::exception& ex) {
         GEO_REPORT_DETAILED_ERROR("C_API", std::string("清空工程期数异常: ") + ex.what());
@@ -1966,7 +1980,6 @@ GEO_C_API GeoStatus geo_project_compute_earthwork_grid_cells(
 
         GridEarthworkReport report;
         {
-            // 仅在共享读锁下读取三角网并行计算，完全不阻塞三维视口渲染与交互拾取
             std::shared_lock<std::shared_mutex> read_lock(handle->rw_mutex);
             const SurfaceSlotData* slot1 = handle->FindSlot(period1_slot);
             if (slot1 == nullptr || !slot1->tin.IsValid()) {
@@ -1990,7 +2003,6 @@ GEO_C_API GeoStatus geo_project_compute_earthwork_grid_cells(
             }
         }
 
-        // 填充汇总报告（先取标量再移动缓存，避免悬空读取）
         out_summary->cut_volume_m3 = report.cut_volume_m3;
         out_summary->fill_volume_m3 = report.fill_volume_m3;
         out_summary->net_volume_m3 = report.net_volume_m3;
@@ -2012,7 +2024,6 @@ GEO_C_API GeoStatus geo_project_compute_earthwork_grid_cells(
         out_summary->zero_contour_segment_count = static_cast<uint32_t>(report.zero_contours.size());
         out_summary->elapsed_seconds = report.elapsed_seconds;
 
-        // 微秒级独占锁移动缓存明细与零填挖线供两段式 C ABI 读取
         {
             std::unique_lock<std::shared_mutex> write_lock(handle->rw_mutex);
             handle->last_grid_earthwork_report = std::move(report);
@@ -2535,6 +2546,549 @@ GEO_C_API GeoStatus geo_project_compute_slope_grading(
     } catch (const std::exception& ex) {
         GEO_REPORT_DETAILED_ERROR("C_API", std::string("多级放坡建模异常: ") + ex.what());
         return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("多级放坡建模异常: ") + ex.what());
+    }
+}
+
+// ==============================================================================
+// 5. 第三阶段核验分析与行业交付闭环 C ABI 实现（实时剖面 / 3D 热力图 / 分层 DXF）
+// ==============================================================================
+
+GEO_C_API GeoProfileSampleParams geo_default_profile_sample_params(void) {
+    GeoProfileSampleParams p{};
+    p.sample_step_m = 0.5;
+    p.include_polyline_vertices = true;
+    p.max_samples = 4096;
+    p.thread_count = 0;
+    return p;
+}
+
+GEO_C_API GeoStatus geo_project_sample_multi_period_profile(
+    GeoProjectHandle handle,
+    const int32_t* slot_ids,
+    uint32_t slot_count,
+    const double* polyline_xyz_array,
+    uint32_t polyline_point_count,
+    const GeoProfileSampleParams* params,
+    GeoProfileSummary* out_summary) {
+    if (handle == nullptr || out_summary == nullptr) {
+        return SetLastError(
+            GEO_STATUS_INVALID_ARGUMENT,
+            "参数非法：工程句柄或剖面汇总输出指针为空",
+            true,
+            __func__);
+    }
+    if (slot_ids == nullptr || slot_count == 0) {
+        return SetLastError(
+            GEO_STATUS_INVALID_ARGUMENT,
+            "参数非法：至少需要指定 1 个参与剖面对比的曲面槽位",
+            true,
+            __func__);
+    }
+    if (polyline_xyz_array == nullptr || polyline_point_count < 2) {
+        return SetLastError(
+            GEO_STATUS_INVALID_ARGUMENT,
+            "参数非法：剖面切线至少需要 2 个坐标顶点",
+            true,
+            __func__);
+    }
+
+    try {
+        const GeoProfileSampleParams eff =
+            (params != nullptr) ? *params : geo_default_profile_sample_params();
+
+        ProfileSampleOptions opts;
+        opts.polyline = UnpackVec3Array(polyline_xyz_array, polyline_point_count);
+        opts.sample_step_m = eff.sample_step_m;
+        opts.include_polyline_vertices = eff.include_polyline_vertices;
+        opts.max_samples = eff.max_samples;
+        opts.thread_count = eff.thread_count;
+
+        MultiPeriodProfileReport report;
+        {
+            // 在共享读锁下并发采样任意多期三角网，完全不阻塞三维视口渲染与交互
+            std::shared_lock<std::shared_mutex> read_lock(handle->rw_mutex);
+            std::vector<ProfileSurfaceInput> inputs;
+            inputs.reserve(slot_count);
+
+            for (uint32_t i = 0; i < slot_count; ++i) {
+                const int32_t sid = slot_ids[i];
+                const SurfaceSlotData* sd = handle->FindSlot(sid);
+                if (sd != nullptr && sd->tin.IsValid()) {
+                    ProfileSurfaceInput item{};
+                    item.slot_id = sid;
+                    item.surface = &sd->tin;
+                    item.rtc_origin_z = sd->rtc_transform.initialized
+                                            ? sd->rtc_transform.origin.z
+                                            : handle->master_rtc.origin.z;
+                    inputs.push_back(item);
+                }
+            }
+
+            if (inputs.empty()) {
+                return SetLastError(
+                    GEO_STATUS_EMPTY_DATASET,
+                    "指定的期数槽位均尚未构建有效三角网，无法采样高程剖面",
+                    true,
+                    __func__);
+            }
+
+            ProfileComparisonSampler sampler;
+            const OperationResult res = sampler.Sample(inputs, opts, report);
+            if (!res.IsOk()) {
+                return SetLastErrorFromResult(res, __func__);
+            }
+        }
+
+        out_summary->total_length_m = report.total_length_m;
+        out_summary->effective_sample_step_m = report.effective_sample_step_m;
+        out_summary->sample_count = report.sample_count;
+        out_summary->series_count = static_cast<uint32_t>(report.series.size());
+        out_summary->has_pair_comparison = report.has_pair_comparison;
+        out_summary->pair_cut_area_m2 = report.pair_cut_area_m2;
+        out_summary->pair_fill_area_m2 = report.pair_fill_area_m2;
+        out_summary->pair_max_cut_depth_m = report.pair_max_cut_depth_m;
+        out_summary->pair_max_fill_height_m = report.pair_max_fill_height_m;
+        out_summary->elapsed_seconds = report.elapsed_seconds;
+
+        {
+            std::unique_lock<std::shared_mutex> write_lock(handle->rw_mutex);
+            handle->last_profile_report = std::move(report);
+        }
+
+        return SetLastError(GEO_STATUS_OK, "多期实时高程剖面对比采样完成");
+    } catch (const std::bad_alloc&) {
+        GEO_REPORT_DETAILED_ERROR("C_API", "多期剖面采样失败：内存分配不足");
+        return SetLastError(GEO_STATUS_OUT_OF_MEMORY, "多期剖面采样失败：内存分配不足");
+    } catch (const std::exception& ex) {
+        GEO_REPORT_DETAILED_ERROR("C_API", std::string("多期剖面采样异常: ") + ex.what());
+        return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("多期剖面采样异常: ") + ex.what());
+    }
+}
+
+GEO_C_API GeoStatus geo_project_get_last_profile_geometry(
+    GeoProjectHandle handle,
+    double* out_distances_m,
+    double* out_plan_xyz3,
+    uint32_t sample_capacity,
+    uint32_t* out_sample_count) {
+    if (handle == nullptr || out_sample_count == nullptr) {
+        return SetLastError(
+            GEO_STATUS_INVALID_ARGUMENT,
+            "参数非法：句柄或采样点数输出指针为空",
+            true,
+            __func__);
+    }
+    try {
+        std::shared_lock<std::shared_mutex> lock(handle->rw_mutex);
+        const auto& rep = handle->last_profile_report;
+        const uint32_t total = static_cast<uint32_t>(
+            (std::min)(rep.distances_m.size(), rep.plan_points.size()));
+        *out_sample_count = total;
+
+        if ((out_distances_m == nullptr && out_plan_xyz3 == nullptr) ||
+            sample_capacity == 0 || total == 0) {
+            return SetLastError(GEO_STATUS_OK, "已返回最近一次剖面采样总点数");
+        }
+
+        const uint32_t copy_n = (std::min)(sample_capacity, total);
+        if (out_distances_m != nullptr) {
+            std::memcpy(
+                out_distances_m,
+                rep.distances_m.data(),
+                static_cast<size_t>(copy_n) * sizeof(double));
+        }
+        if (out_plan_xyz3 != nullptr) {
+            for (uint32_t i = 0; i < copy_n; ++i) {
+                const size_t base = static_cast<size_t>(i) * 3u;
+                out_plan_xyz3[base + 0] = rep.plan_points[i].x;
+                out_plan_xyz3[base + 1] = rep.plan_points[i].y;
+                out_plan_xyz3[base + 2] = rep.plan_points[i].z;
+            }
+        }
+        *out_sample_count = copy_n;
+        return SetLastError(GEO_STATUS_OK, "读取多期剖面轨迹与里程成功");
+    } catch (const std::exception& ex) {
+        GEO_REPORT_DETAILED_ERROR("C_API", std::string("读取剖面轨迹异常: ") + ex.what());
+        return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("读取剖面轨迹异常: ") + ex.what());
+    }
+}
+
+GEO_C_API GeoStatus geo_project_get_last_profile_series(
+    GeoProjectHandle handle,
+    uint32_t series_index,
+    GeoProfileSeriesMeta* out_meta,
+    double* out_local_z,
+    double* out_global_z,
+    uint8_t* out_valid_mask,
+    uint32_t sample_capacity,
+    uint32_t* out_sample_count) {
+    if (handle == nullptr || out_sample_count == nullptr) {
+        return SetLastError(
+            GEO_STATUS_INVALID_ARGUMENT,
+            "参数非法：句柄或点数输出指针为空",
+            true,
+            __func__);
+    }
+    try {
+        std::shared_lock<std::shared_mutex> lock(handle->rw_mutex);
+        const auto& all_series = handle->last_profile_report.series;
+        if (series_index >= all_series.size()) {
+            *out_sample_count = 0;
+            return SetLastError(GEO_STATUS_TILE_NOT_FOUND, "请求的剖面期数索引超出范围");
+        }
+
+        const ProfileSeriesData& sd = all_series[series_index];
+        if (out_meta != nullptr) {
+            out_meta->slot_id = sd.slot_id;
+            out_meta->valid_count = sd.valid_count;
+            out_meta->min_global_z = sd.min_global_z;
+            out_meta->max_global_z = sd.max_global_z;
+        }
+
+        const uint32_t total = static_cast<uint32_t>(
+            (std::min)({sd.local_z.size(), sd.global_z.size(), sd.valid_mask.size()}));
+        *out_sample_count = total;
+
+        const bool no_arrays =
+            (out_local_z == nullptr && out_global_z == nullptr && out_valid_mask == nullptr);
+        if (no_arrays || sample_capacity == 0 || total == 0) {
+            return SetLastError(GEO_STATUS_OK, "已返回单期剖面元数据与采样点数");
+        }
+
+        const uint32_t copy_n = (std::min)(sample_capacity, total);
+        if (out_local_z != nullptr) {
+            std::memcpy(out_local_z, sd.local_z.data(), static_cast<size_t>(copy_n) * sizeof(double));
+        }
+        if (out_global_z != nullptr) {
+            std::memcpy(out_global_z, sd.global_z.data(), static_cast<size_t>(copy_n) * sizeof(double));
+        }
+        if (out_valid_mask != nullptr) {
+            std::memcpy(
+                out_valid_mask, sd.valid_mask.data(), static_cast<size_t>(copy_n) * sizeof(uint8_t));
+        }
+        *out_sample_count = copy_n;
+        return SetLastError(GEO_STATUS_OK, "读取单期剖面高程序列成功");
+    } catch (const std::exception& ex) {
+        GEO_REPORT_DETAILED_ERROR("C_API", std::string("读取单期剖面序列异常: ") + ex.what());
+        return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("读取单期剖面序列异常: ") + ex.what());
+    }
+}
+
+GEO_C_API GeoHeatmapParams geo_default_heatmap_params(void) {
+    GeoHeatmapParams p{};
+    p.grid_step_m = 0.0;
+    p.max_grid_cells = 90000;
+    p.zero_band_threshold_m = 0.05;
+    p.z_lift_m = 0.08;
+    p.use_uniform_design_elevation = false;
+    p.design_elevation_local_z = 0.0;
+    p.thread_count = 0;
+    return p;
+}
+
+GEO_C_API GeoStatus geo_project_generate_cutfill_heatmap(
+    GeoProjectHandle handle,
+    int32_t period1_slot,
+    int32_t period2_slot,
+    const double* roi_xyz_array,
+    uint32_t roi_point_count,
+    const GeoHeatmapParams* params,
+    GeoHeatmapSummary* out_summary) {
+    if (handle == nullptr || out_summary == nullptr) {
+        return SetLastError(
+            GEO_STATUS_INVALID_ARGUMENT,
+            "参数非法：句柄或热力图摘要输出指针为空",
+            true,
+            __func__);
+    }
+    try {
+        const GeoHeatmapParams eff = (params != nullptr) ? *params : geo_default_heatmap_params();
+        if (!eff.use_uniform_design_elevation && period1_slot == period2_slot) {
+            return SetLastError(
+                GEO_STATUS_INVALID_ARGUMENT,
+                "两期填挖高差热力图模式下，基准期与对比期不能选择同一槽位",
+                true,
+                __func__);
+        }
+
+        CutFillHeatmapOptions opts;
+        opts.grid_step_m = eff.grid_step_m;
+        opts.max_grid_cells = eff.max_grid_cells;
+        opts.zero_band_threshold_m = eff.zero_band_threshold_m;
+        opts.z_lift_m = eff.z_lift_m;
+        opts.use_uniform_design_elevation = eff.use_uniform_design_elevation;
+        opts.design_elevation_local_z = eff.design_elevation_local_z;
+        opts.thread_count = eff.thread_count;
+        if (roi_xyz_array != nullptr && roi_point_count >= 3) {
+            opts.roi_polygon = UnpackVec3Array(roi_xyz_array, roi_point_count);
+        }
+
+        CutFillHeatmapMesh mesh;
+        {
+            std::shared_lock<std::shared_mutex> read_lock(handle->rw_mutex);
+            const SurfaceSlotData* slot1 = handle->FindSlot(period1_slot);
+            if (slot1 == nullptr || !slot1->tin.IsValid()) {
+                return SetLastError(
+                    GEO_STATUS_EMPTY_DATASET,
+                    "选定的基准原地面期数尚未构建有效三角网",
+                    true,
+                    __func__);
+            }
+            const TiledTinSurface* tin2_ptr = nullptr;
+            if (!eff.use_uniform_design_elevation) {
+                const SurfaceSlotData* slot2 = handle->FindSlot(period2_slot);
+                if (slot2 == nullptr || !slot2->tin.IsValid()) {
+                    return SetLastError(
+                        GEO_STATUS_EMPTY_DATASET,
+                        "选定的对比期目标面尚未构建有效三角网",
+                        true,
+                        __func__);
+                }
+                tin2_ptr = &slot2->tin;
+            }
+
+            CutFillHeatmapGenerator gen;
+            const OperationResult res = gen.Generate(slot1->tin, tin2_ptr, opts, mesh);
+            if (!res.IsOk()) {
+                return SetLastErrorFromResult(res, __func__);
+            }
+        }
+
+        out_summary->vertex_count = mesh.vertex_count;
+        out_summary->triangle_count = mesh.triangle_count;
+        out_summary->grid_cols = mesh.grid_cols;
+        out_summary->grid_rows = mesh.grid_rows;
+        out_summary->effective_grid_step_m = mesh.effective_grid_step_m;
+        out_summary->min_delta_z_m = mesh.min_delta_z_m;
+        out_summary->max_delta_z_m = mesh.max_delta_z_m;
+        out_summary->p05_delta_z_m = mesh.p05_delta_z_m;
+        out_summary->p95_delta_z_m = mesh.p95_delta_z_m;
+        out_summary->mean_delta_z_m = mesh.mean_delta_z_m;
+        out_summary->cut_area_m2 = mesh.cut_area_m2;
+        out_summary->fill_area_m2 = mesh.fill_area_m2;
+        out_summary->zero_area_m2 = mesh.zero_area_m2;
+        out_summary->elapsed_seconds = mesh.elapsed_seconds;
+
+        {
+            std::unique_lock<std::shared_mutex> write_lock(handle->rw_mutex);
+            handle->last_heatmap_mesh = std::move(mesh);
+        }
+
+        return SetLastError(GEO_STATUS_OK, "填挖高差 3D 热力网格生成完成");
+    } catch (const std::bad_alloc&) {
+        GEO_REPORT_DETAILED_ERROR("C_API", "生成 3D 填挖热力图失败：内存分配不足");
+        return SetLastError(GEO_STATUS_OUT_OF_MEMORY, "生成 3D 填挖热力图失败：内存分配不足");
+    } catch (const std::exception& ex) {
+        GEO_REPORT_DETAILED_ERROR("C_API", std::string("生成 3D 填挖热力图异常: ") + ex.what());
+        return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("生成 3D 填挖热力图异常: ") + ex.what());
+    }
+}
+
+GEO_C_API GeoStatus geo_project_get_last_heatmap_buffers(
+    GeoProjectHandle handle,
+    float* out_positions_xyz3,
+    float* out_delta_z,
+    uint32_t vertex_capacity,
+    uint32_t* out_vertex_count,
+    uint32_t* out_indices,
+    uint32_t index_capacity,
+    uint32_t* out_index_count) {
+    if (handle == nullptr || out_vertex_count == nullptr || out_index_count == nullptr) {
+        return SetLastError(
+            GEO_STATUS_INVALID_ARGUMENT,
+            "参数非法：句柄或热力图缓冲长度输出指针为空",
+            true,
+            __func__);
+    }
+    try {
+        std::shared_lock<std::shared_mutex> lock(handle->rw_mutex);
+        const auto& mesh = handle->last_heatmap_mesh;
+        const uint32_t v_total = static_cast<uint32_t>(mesh.delta_z.size());
+        const uint32_t i_total = static_cast<uint32_t>(mesh.indices.size());
+
+        *out_vertex_count = v_total;
+        *out_index_count = i_total;
+
+        if ((out_positions_xyz3 != nullptr || out_delta_z != nullptr) &&
+            vertex_capacity > 0 && v_total > 0) {
+            const uint32_t copy_v = (std::min)(vertex_capacity, v_total);
+            if (out_positions_xyz3 != nullptr) {
+                std::memcpy(
+                    out_positions_xyz3,
+                    mesh.positions_xyz.data(),
+                    static_cast<size_t>(copy_v) * 3u * sizeof(float));
+            }
+            if (out_delta_z != nullptr) {
+                std::memcpy(
+                    out_delta_z,
+                    mesh.delta_z.data(),
+                    static_cast<size_t>(copy_v) * sizeof(float));
+            }
+            *out_vertex_count = copy_v;
+        }
+
+        if (out_indices != nullptr && index_capacity > 0 && i_total > 0) {
+            const uint32_t copy_i = (std::min)(index_capacity, i_total);
+            std::memcpy(
+                out_indices,
+                mesh.indices.data(),
+                static_cast<size_t>(copy_i) * sizeof(uint32_t));
+            *out_index_count = copy_i;
+        }
+
+        return SetLastError(GEO_STATUS_OK, "读取 3D 热力网格缓冲成功");
+    } catch (const std::exception& ex) {
+        GEO_REPORT_DETAILED_ERROR("C_API", std::string("读取热力图缓冲异常: ") + ex.what());
+        return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("读取热力图缓冲异常: ") + ex.what());
+    }
+}
+
+GEO_C_API GeoDxfExportParams geo_default_dxf_export_params(void) {
+    GeoDxfExportParams p{};
+    p.export_tin_3dface = true;
+    p.export_contours = true;
+    p.contour_interval_m = 1.0;
+    p.contour_major_every = 5;
+    p.export_grid_earthwork = true;
+    p.export_grid_annotations = true;
+    p.export_section_earthwork = true;
+    p.export_grading_surface = true;
+    p.export_cad_vectors = true;
+    p.text_height_m = 0.0;
+    return p;
+}
+
+GEO_C_API GeoStatus geo_project_export_dxf(
+    GeoProjectHandle handle,
+    const char* utf8_file_path,
+    int32_t base_tin_slot,
+    const GeoDxfExportParams* params,
+    const GeoDxfCadEntityDesc* cad_entities,
+    uint32_t cad_entity_count,
+    const double* cad_points_xyz3,
+    uint32_t total_cad_points,
+    GeoDxfExportSummary* out_summary) {
+    if (handle == nullptr || utf8_file_path == nullptr || utf8_file_path[0] == '\0') {
+        return SetLastError(
+            GEO_STATUS_INVALID_ARGUMENT,
+            "参数非法：工程句柄或 DXF 导出文件路径为空",
+            true,
+            __func__);
+    }
+    try {
+        const GeoDxfExportParams eff =
+            (params != nullptr) ? *params : geo_default_dxf_export_params();
+
+        DxfExportOptions opts;
+        opts.export_tin_3dface = eff.export_tin_3dface;
+        opts.export_contours = eff.export_contours;
+        opts.contour_interval_m = eff.contour_interval_m;
+        opts.contour_major_every = eff.contour_major_every;
+        opts.export_grid_earthwork = eff.export_grid_earthwork;
+        opts.export_grid_annotations = eff.export_grid_annotations;
+        opts.export_section_earthwork = eff.export_section_earthwork;
+        opts.export_grading_surface = eff.export_grading_surface;
+        opts.export_cad_vectors = eff.export_cad_vectors;
+        opts.text_height_m = eff.text_height_m;
+
+        // 解包扁平化的用户 CAD 矢量描述表（带无符号防溢出安全越界检查）
+        std::vector<DxfCadEntityInput> unpacked_cad;
+        if (cad_entities != nullptr && cad_entity_count > 0 &&
+            cad_points_xyz3 != nullptr && total_cad_points > 0) {
+            unpacked_cad.reserve(cad_entity_count);
+            for (uint32_t i = 0; i < cad_entity_count; ++i) {
+                const GeoDxfCadEntityDesc& desc = cad_entities[i];
+                if (desc.point_count == 0) continue;
+                if (desc.point_offset > total_cad_points ||
+                    desc.point_count > total_cad_points - desc.point_offset) {
+                    return SetLastError(
+                        GEO_STATUS_INVALID_ARGUMENT,
+                        "DXF 导出参数非法：CAD 矢量顶点偏移超出坐标池边界",
+                        true,
+                        __func__);
+                }
+
+                DxfCadEntityInput ent;
+                ent.kind = desc.kind;
+                ent.closed = desc.closed;
+                if (desc.utf8_name != nullptr) {
+                    ent.name = desc.utf8_name;
+                }
+                ent.local_points.reserve(desc.point_count);
+                for (uint32_t k = 0; k < desc.point_count; ++k) {
+                    const size_t base = static_cast<size_t>(desc.point_offset + k) * 3u;
+                    ent.local_points.emplace_back(
+                        cad_points_xyz3[base + 0],
+                        cad_points_xyz3[base + 1],
+                        cad_points_xyz3[base + 2]);
+                }
+                unpacked_cad.push_back(std::move(ent));
+            }
+        }
+
+        DxfExportStats stats;
+        const std::filesystem::path fs_path = Utf8ToFilesystemPath(utf8_file_path);
+
+        {
+            // 全程仅持共享读锁，安全读取原地面、放坡面与已缓存的方格网/横断面成果
+            std::shared_lock<std::shared_mutex> read_lock(handle->rw_mutex);
+            const TiledTinSurface* base_tin_ptr = nullptr;
+            if (base_tin_slot >= 0) {
+                const SurfaceSlotData* sd = handle->FindSlot(base_tin_slot);
+                if (sd != nullptr && sd->tin.IsValid()) {
+                    base_tin_ptr = &sd->tin;
+                }
+            }
+
+            const TiledTinSurface* grading_tin_ptr = nullptr;
+            const SurfaceSlotData* gr_sd = handle->FindSlot(GEO_SURFACE_GRADING_DESIGN_ONLY);
+            if (gr_sd != nullptr && gr_sd->tin.IsValid()) {
+                grading_tin_ptr = &gr_sd->tin;
+            }
+
+            const GridEarthworkReport* grid_ptr =
+                !handle->last_grid_earthwork_report.cells.empty()
+                    ? &handle->last_grid_earthwork_report
+                    : nullptr;
+            const SectionEarthworkReport* section_ptr =
+                !handle->last_section_earthwork_report.stations.empty()
+                    ? &handle->last_section_earthwork_report
+                    : nullptr;
+
+            DxfExporter exporter;
+            const OperationResult res = exporter.ExportLayeredDrawing(
+                fs_path,
+                handle->master_rtc,
+                base_tin_ptr,
+                grading_tin_ptr,
+                grid_ptr,
+                section_ptr,
+                unpacked_cad,
+                opts,
+                stats);
+            if (!res.IsOk()) {
+                return SetLastErrorFromResult(res, __func__);
+            }
+        }
+
+        if (out_summary != nullptr) {
+            out_summary->total_entities_written = stats.total_entities_written;
+            out_summary->tin_faces_written = stats.tin_faces_written;
+            out_summary->contour_segments_written = stats.contour_segments_written;
+            out_summary->grid_cells_written = stats.grid_cells_written;
+            out_summary->section_sheets_written = stats.section_sheets_written;
+            out_summary->cad_entities_written = stats.cad_entities_written;
+            out_summary->bytes_written = stats.bytes_written;
+            out_summary->elapsed_seconds = stats.elapsed_seconds;
+        }
+
+        return SetLastError(GEO_STATUS_OK, "AutoCAD 分层 DXF 图纸导出成功");
+    } catch (const std::bad_alloc&) {
+        GEO_REPORT_DETAILED_ERROR("C_API", "DXF 导出失败：内存分配不足");
+        return SetLastError(GEO_STATUS_OUT_OF_MEMORY, "DXF 导出失败：内存分配不足");
+    } catch (const std::exception& ex) {
+        GEO_REPORT_DETAILED_ERROR("C_API", std::string("DXF 导出异常: ") + ex.what());
+        return SetLastError(GEO_STATUS_INTERNAL_ERROR, std::string("DXF 导出异常: ") + ex.what());
     }
 }
 

@@ -1,20 +1,24 @@
 # ==============================================================================
 # 文件路径：.github/workflows/manual-cross-platform-build.yml
-# 工作流名称：GeoStudio 3D 跨平台手动构建与全链路诊断流水线 (v3.1.2 高可用容错版)
+# 工作流名称：GeoStudio 3D 跨平台手动构建与全链路诊断流水线 (v3.2.0 第三阶段全量闭环版)
 #
-# 本次企业级容错与防抖加固：
-#   1. 【Tauri 打包工具离线持久化缓存】：
-#      - 缓存 Windows (`~/AppData/Local/tauri`)、Linux (`~/.cache/tauri`) 与
-#        macOS (`~/Library/Caches/tauri`) 中的 WiX / NSIS / AppImageTool 二进制工具，
-#        大幅缩短构建耗时并消除反复下载外部资源带来的网络抖动风险；
-#   2. 【3 次指数退避重试 + 精准网络异常降级】：
-#      - `tauri build` 遭遇 GitHub Release Assets 瞬态错误（如 HTTP 618 / 502 / 503 / 429）时
-#        自动执行最多 3 次指数退避重试（5s → 15s）；
-#      - 在 Windows 上若主程序 `geo-studio-3d.exe` 已成功编译，且日志明确表明仅外部下载
-#        `nsis-3.zip` 连续 3 次被 CDN 拦截，则自动精准降级为 `--bundles msi` 交付完整
-#        `.exe` 绿色包与 `.msi` 安装包；若属于代码编译错误则立即失败，绝不掩盖缺陷；
-#   3. 【默认参数配置】：
-#      - 仅默认勾选 Windows x86_64、`full-app`、`Debug`、`run_kernel_benchmark: false`。
+# 核心工程规范与企业级容错设计：
+#   1. 【默认触发配置（严格对齐当前开发调试习惯）】：
+#      - 默认仅勾选 Windows x86_64、构建范围 `full-app`、优化级别 `Debug`、关闭内核自检，
+#        Linux / macOS / WebAssembly 均可按需手动勾选并行构建；
+#   2. 【第三阶段全链路文件完整性强校验与 v2.7.0 WASM 符号表全量导出】：
+#      - 严格校验第三阶段新增的 6 个核心模块文件：
+#        `include/geo_kernel/verification_analysis.hpp`、`src/verification_analysis.cpp`、
+#        `include/geo_kernel/dxf_exporter.hpp`、`src/dxf_exporter.cpp`、
+#        `src-tauri/src/xlsx_exporter.rs`、`frontend/src/controllers/verification_delivery_controller.ts`；
+#      - WebAssembly 构建目标同步导出全部 58 个 C ABI 符号（含多期实时剖面对比、3D 红蓝热力网格
+#        与 AutoCAD R12 分层 DXF 导出接口）；
+#   3. 【Tauri 打包工具离线缓存 + 3 次指数退避重试 + Windows CDN 618 精准降级】：
+#      - 持久化缓存各平台 Tauri 打包器工具目录（WiX / NSIS / AppImageTool），消除反复联网；
+#      - `tauri build` 遇外部 CDN 瞬态故障（如 HTTP 618 / 502 / 503 / 429）自动退避重试（5s → 15s）；
+#      - Windows 下若主程序已编译通过但 NSIS 外部包连续 3 次下载失败，精准降级执行 `--bundles msi`
+#        稳定交付绿色主程序与 `.msi` 安装包；若属代码编译/链接错误则立即失败，绝不掩盖真实缺陷；
+#   4. 【三大独立规范化 ZIP 产物 + 强制上传全链路诊断日志包 (`if: always()`)】。
 # ==============================================================================
 name: Manual Cross-Platform Build & Diagnostics
 
@@ -114,7 +118,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "=================================================================="
-          echo "  GeoStudio 3D v3.1 (GeoKernelCore 2.6.0) 手动构建任务参数总览"
+          echo "  GeoStudio 3D v3.2 (GeoKernelCore 2.7.0) 手动构建任务参数总览"
           echo "  - Windows 桌面端 : ${IN_WIN}"
           echo "  - Linux 桌面端   : ${IN_LINUX}"
           echo "  - macOS 桌面端   : ${IN_MACOS}"
@@ -132,6 +136,7 @@ jobs:
           if hasattr(sys.stdout, "reconfigure"):
               sys.stdout.reconfigure(encoding="utf-8")
 
+          # 严格校验全部 C++20 空间几何内核文件（含第一、二、三阶段全量模块）
           required_paths = [
               "CMakeLists.txt",
               "include/geo_kernel/core_types.hpp",
@@ -148,6 +153,8 @@ jobs:
               "include/geo_kernel/grid_earthwork.hpp",
               "include/geo_kernel/section_earthwork.hpp",
               "include/geo_kernel/balance_elevation.hpp",
+              "include/geo_kernel/verification_analysis.hpp",
+              "include/geo_kernel/dxf_exporter.hpp",
               "include/geo_kernel/slope_grading.hpp",
               "include/geo_kernel/geo_kernel_c_api.h",
               "src/diagnostics.cpp",
@@ -163,6 +170,8 @@ jobs:
               "src/grid_earthwork.cpp",
               "src/section_earthwork.cpp",
               "src/balance_elevation.cpp",
+              "src/verification_analysis.cpp",
+              "src/dxf_exporter.cpp",
               "src/slope_grading_internal.hpp",
               "src/slope_grading_geometry.cpp",
               "src/slope_grading_daylight.cpp",
@@ -185,6 +194,7 @@ jobs:
                   "frontend/src/controllers/period_controller.ts",
                   "frontend/src/controllers/cad_controller.ts",
                   "frontend/src/controllers/earthwork_grading_controller.ts",
+                  "frontend/src/controllers/verification_delivery_controller.ts",
                   "frontend/src/controllers/project_explorer_controller.ts",
                   "frontend/src/controllers/inspector_controller.ts",
                   "frontend/src/controllers/project_io_controller.ts",
@@ -197,6 +207,7 @@ jobs:
                   "frontend/src/main.ts",
                   "src-tauri/Cargo.toml",
                   "src-tauri/src/kernel_ffi.rs",
+                  "src-tauri/src/xlsx_exporter.rs",
                   "src-tauri/src/main.rs",
               ])
           missing = [p for p in required_paths if not os.path.isfile(p)]
@@ -210,6 +221,7 @@ jobs:
               raise SystemExit(1)
           print(f"[严格路径校验通过] 全部 {len(required_paths)} 个项目文件均位于标准路径下。")
 
+          # 打包纯净源码压缩包（附带全文件 SHA-256 校验清单）
           os.makedirs("release-zips", exist_ok=True)
           source_zip_path = "release-zips/GeoStudio3D-source.zip"
           exclude_dirs = {
@@ -238,6 +250,7 @@ jobs:
               zf.writestr("GeoStudio3D-source/SHA256SUMS.txt", "\n".join(sha_lines) + "\n")
           print(f"[源码打包完成] 已生成 {source_zip_path} (共包含 {file_count} 个源码文件)")
 
+          # 动态构造原生多平台并行矩阵（含 Tauri 打包工具离线缓存路径）
           targets = []
           if os.environ.get("IN_WIN") == "true":
               targets.append({
@@ -773,14 +786,14 @@ jobs:
               conf = {
                   "$schema": "https://schema.tauri.app/config/2",
                   "productName": "GeoStudio3D",
-                  "version": "3.1.0",
+                  "version": "3.2.0",
                   "identifier": "com.geokernel.geostudio3d",
                   "build": {"frontendDist": "../frontend/dist"},
                   "app": {
                       "withGlobalTauri": True,
                       "windows": [{
                           "label": "main",
-                          "title": "GeoStudio 3D v3.1 — 四大土方算量与三维场地放坡设计系统",
+                          "title": "GeoStudio 3D v3.2 — 土方算量、三维放坡、实时核验与行业交付系统",
                           "width": 1440,
                           "height": 900,
                           "resizable": True
@@ -922,7 +935,7 @@ jobs:
             fi
           } > "${LOG_DIR}/98_binary_diagnostics.log" 2>&1
           {
-            echo "# GeoStudio 3D v3.1 构建与诊断汇总报告 (${PLATFORM_ID})"
+            echo "# GeoStudio 3D v3.2 构建与诊断汇总报告 (${PLATFORM_ID})"
             echo ""
             echo "- **任务最终状态**: \`${JOB_STATUS}\`"
             echo "- **目标运行环境**: \`${{ matrix.os }}\`"
@@ -1010,12 +1023,13 @@ jobs:
 
           exe_readme = (
               "======================================================================\n"
-              f"  GeoStudio 3D ({plat}) 可执行程序绿色发行包 (v3.1 / 内核 v2.6.0)\n"
+              f"  GeoStudio 3D ({plat}) 可执行程序绿色发行包 (v3.2 / 内核 v2.7.0)\n"
               "======================================================================\n"
               f"1. 桌面三维主程序：直接双击运行 {app_exe}（核心动态库 {shared_lib} 已置于同级目录）。\n"
-              "   核心功能：五步工程流水线 Ribbon + 工程资源树 + 上下文属性面板 + .geoproj 原子存档，\n"
-              "   内置四大土方算量引擎（两期三角网三棱柱法、国标方格网法与零填挖线、线性工程横断面法、\n"
-              "   零填挖平衡标高自动试算）、.sjw 双向无损读写与 AutoCAD SELECT/ERASE/PLINE/3DPOLY。\n"
+              "   核心能力：六步工程流水线 Ribbon + 工程资源树 + 上下文属性面板 + .geoproj 原子存档；\n"
+              "   内置四大土方算量引擎（三棱柱法 / 国标方格网法 / 横断面法 / 零填挖平衡标高自动试算）、\n"
+              "   多级放坡建模、实时 2D 多期高程剖面对比窗、3D 填挖高差红蓝热力图、\n"
+              "   AutoCAD 分层 .dxf 施工图纸导出及原生多工作表审计级 .xlsx 土方计算书导出。\n"
               "   鼠标导航：滚轮缩放 | 中键拖拽平移 | 右键拖拽或 Shift+中键旋转 | 左键选择/执行命令。\n"
               f"2. 命令行压测工具：在终端运行 {bench_exe} --points 1000000 --grid 0.5。\n"
               "3. 详细运行日志与异常堆栈自动保存在同级 logs/geostudio3d.log 中。\n"
@@ -1025,7 +1039,7 @@ jobs:
               f.write(exe_readme)
 
           cmake_config = "\n".join([
-              f"# GeoKernelCore CMake 导入库配置文件 ({plat}, v2.6.0)",
+              f"# GeoKernelCore CMake 导入库配置文件 ({plat}, v2.7.0)",
               'get_filename_component(_GEO_SDK_PREFIX "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)',
               "",
               "if(NOT TARGET GeoKernelCore::GeoKernelCore)",
@@ -1043,9 +1057,9 @@ jobs:
 
           sdk_readme = (
               "======================================================================\n"
-              f"  GeoKernelCore ({plat}) 二次开发导入库与头文件 SDK 包 (v2.6.0)\n"
+              f"  GeoKernelCore ({plat}) 二次开发导入库与头文件 SDK 包 (v2.7.0)\n"
               "======================================================================\n"
-              "  - include/geo_kernel/geo_kernel_c_api.h : 跨语言标准扁平 C ABI 接口 (含方格网/横断面/平衡标高)\n"
+              "  - include/geo_kernel/geo_kernel_c_api.h : 跨语言标准扁平 C ABI 接口 (含剖面/热力图/DXF)\n"
               "  - include/geo_kernel/*.hpp              : C++20 空间几何内核类头文件\n"
               f"  - lib/{import_lib:<31} : 链接期导入库\n"
               f"  - bin/{shared_lib:<31} : 运行期动态链接库\n"
@@ -1172,7 +1186,7 @@ jobs:
               -sEXPORT_ES6=1 \
               -sALLOW_MEMORY_GROWTH=1 \
               -sMAXIMUM_MEMORY=2GB \
-              -sEXPORTED_FUNCTIONS='["_malloc","_free","_geo_get_version","_geo_get_last_error","_geo_set_log_callback","_geo_install_crash_diagnostics","_geo_project_create","_geo_project_destroy","_geo_project_create_period_slot","_geo_project_remove_slot","_geo_project_clear_all_periods","_geo_project_list_slots","_geo_project_get_master_rtc","_geo_default_dat_load_params","_geo_project_load_dat","_geo_project_load_sjw","_geo_project_export_sjw","_geo_default_octree_params","_geo_project_build_octree","_geo_project_query_visible_octree_nodes","_geo_project_fetch_octree_node_gpu_packet","_geo_default_tin_params","_geo_project_build_tin","_geo_project_query_elevation","_geo_project_get_dirty_tin_tiles","_geo_project_fetch_tin_tile_gpu_packet","_geo_project_select_tin_triangles_frustum","_geo_project_get_tin_triangles_xyz","_geo_project_pick_tin_ray","_geo_project_tin_flip_edge","_geo_project_tin_modify_vertex_z","_geo_project_tin_insert_vertex","_geo_project_tin_insert_breakline","_geo_project_tin_delete_vertex","_geo_project_tin_delete_triangles","_geo_project_tin_clear","_geo_project_tin_clip_polygon","_geo_project_tin_undo","_geo_project_tin_redo","_geo_project_tin_get_history_state","_geo_project_compute_earthwork_exact","_geo_project_compute_earthwork_grid","_geo_default_grid_earthwork_params","_geo_project_compute_earthwork_grid_cells","_geo_project_get_last_grid_earthwork_cells","_geo_project_get_last_grid_earthwork_zero_contours","_geo_default_section_earthwork_params","_geo_project_compute_earthwork_sections","_geo_project_get_last_section_stations","_geo_project_get_last_section_profile_xyz","_geo_default_balance_elevation_params","_geo_project_solve_balance_elevation","_geo_default_grading_params","_geo_project_compute_slope_grading"]' \
+              -sEXPORTED_FUNCTIONS='["_malloc","_free","_geo_get_version","_geo_get_last_error","_geo_set_log_callback","_geo_install_crash_diagnostics","_geo_project_create","_geo_project_destroy","_geo_project_create_period_slot","_geo_project_remove_slot","_geo_project_clear_all_periods","_geo_project_list_slots","_geo_project_get_master_rtc","_geo_default_dat_load_params","_geo_project_load_dat","_geo_project_load_sjw","_geo_project_export_sjw","_geo_default_octree_params","_geo_project_build_octree","_geo_project_query_visible_octree_nodes","_geo_project_fetch_octree_node_gpu_packet","_geo_default_tin_params","_geo_project_build_tin","_geo_project_query_elevation","_geo_project_get_dirty_tin_tiles","_geo_project_fetch_tin_tile_gpu_packet","_geo_project_select_tin_triangles_frustum","_geo_project_get_tin_triangles_xyz","_geo_project_pick_tin_ray","_geo_project_tin_flip_edge","_geo_project_tin_modify_vertex_z","_geo_project_tin_insert_vertex","_geo_project_tin_insert_breakline","_geo_project_tin_delete_vertex","_geo_project_tin_delete_triangles","_geo_project_tin_clear","_geo_project_tin_clip_polygon","_geo_project_tin_undo","_geo_project_tin_redo","_geo_project_tin_get_history_state","_geo_project_compute_earthwork_exact","_geo_project_compute_earthwork_grid","_geo_default_grid_earthwork_params","_geo_project_compute_earthwork_grid_cells","_geo_project_get_last_grid_earthwork_cells","_geo_project_get_last_grid_earthwork_zero_contours","_geo_default_section_earthwork_params","_geo_project_compute_earthwork_sections","_geo_project_get_last_section_stations","_geo_project_get_last_section_profile_xyz","_geo_default_balance_elevation_params","_geo_project_solve_balance_elevation","_geo_default_grading_params","_geo_project_compute_slope_grading","_geo_default_profile_sample_params","_geo_project_sample_multi_period_profile","_geo_project_get_last_profile_geometry","_geo_project_get_last_profile_series","_geo_default_heatmap_params","_geo_project_generate_cutfill_heatmap","_geo_project_get_last_heatmap_buffers","_geo_default_dxf_export_params","_geo_project_export_dxf"]' \
               -sEXPORTED_RUNTIME_METHODS='["ccall","cwrap","UTF8ToString","stringToUTF8","HEAPU8","HEAPF64","HEAPU32"]' \
               -o "release-staging/wasm/executable/GeoStudio3D-wasm-emscripten/geo_kernel_wasm.js"
             cp "release-staging/wasm/executable/GeoStudio3D-wasm-emscripten/geo_kernel_wasm."* \

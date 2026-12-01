@@ -1,16 +1,14 @@
 /**
  * @file project_schema.ts
- * @brief GeoStudio 3D `.geoproj` 工程持久化契约、流程式 Ribbon / 检查器模型与运行时强校验器 (v3.1.0)
+ * @brief GeoStudio 3D `.geoproj` 工程持久化契约、流程式 Ribbon / 检查器模型与运行时强校验器 (v3.2.0)
  *
  * 企业级工程数据规范与向下兼容保障：
- *   1. `.geoproj` 采用可读、可版本演进的 UTF-8 JSON 格式（`schemaVersion: '1.1'`），
- *      完整保存多期测绘数据路径与显示配置、全部 CAD 矢量实体（高程点/PLINE/3DPOLY）、
- *      放坡设计参数、四大土方算量引擎（三棱柱 / 方格网法 / 横断面法 / 平衡标高试算）的
- *      配置参数与历史算量方案台账，以及三维视口渲染配置；
- *   2. 严格向下兼容 v1.0 历史 `.geoproj` 工程文件：通过 `parseAndValidateProjectFile`
- *      对缺失字段自动安全补齐默认配置，对损坏、截断或非法字段输出精准中文诊断，杜绝运行时崩溃；
- *   3. 为避免工程文件过度膨胀，`.geoproj` 持久化保存各算量方案的完整汇总指标与参数说明，
- *      而万级逐格明细与三维断面折线保存在前端内存态缓存中供三维视口即时切换高亮。
+ *   1. `.geoproj` 保持兼容 `schemaVersion: '1.1'`（100% 向下兼容 v1.0 历史存档），
+ *      完整持久化多期测绘数据、CAD 矢量实体、多级放坡参数、四大土方算量引擎配置与归档方案报告；
+ *   2. 顶部工程作业流水线正式升级为完整的六步生产闭环：
+ *      `1. 工程与数据 → 2. 地形曲面 → 3. CAD 绘测 → 4. 场地与放坡 → 5. 土方算量 → 6. 核验与交付`；
+ *   3. 右侧上下文检查器新增 `{ kind: 'delivery_task' }` 专属视图，集中承载实时多期 2D 剖面对比、
+ *      3D 填挖高差红蓝热力图、分层 AutoCAD `.dxf` 施工图纸导出与审计级 `.xlsx` 土方计算书导出。
  */
 
 import { CadElevationMode, CadPolylineEntity } from '../cad/cad_types';
@@ -26,24 +24,27 @@ import {
 } from './geo_protocol';
 
 export const GEOPROJ_SCHEMA_VERSION = '1.1';
-export const GEOPROJ_APP_VERSION = '3.1.0';
+export const GEOPROJ_APP_VERSION = '3.2.0';
 
 /**
- * 顶部 5 步工程作业流水线标签页枚举
- *   - project   ：1. 工程与数据（新建/打开/保存工程、导入 .dat/.sjw、导出成果）
+ * 顶部 6 步工程作业流水线标签页枚举
+ *   - project   ：1. 工程与数据（新建/打开/保存工程、导入 .dat/.sjw、导出 .sjw）
  *   - surface   ：2. 地形曲面（构网/抽稀/长边裁剪、7 大三角网拓扑修编工具）
  *   - cad       ：3. CAD 绘测（SELECT / ERASE / OOPS / POINT / PLINE / 3DPOLY / 转三维线）
  *   - grading   ：4. 场地与放坡（向内/向外多级放坡、最后一级自动延长求交、缝合原地面）
  *   - earthwork ：5. 土方算量（三棱柱法 / 方格网法 / 横断面法 / 平衡标高试算 + 方案台账）
+ *   - delivery  ：6. 核验与交付（实时多期 2D 剖面窗 / 3D 红蓝热力图 / 分层 DXF / 审计 Excel）
  */
-export type RibbonTabId = 'project' | 'surface' | 'cad' | 'grading' | 'earthwork';
+export type RibbonTabId =
+  | 'project'
+  | 'surface'
+  | 'cad'
+  | 'grading'
+  | 'earthwork'
+  | 'delivery';
 
 /**
  * 右侧土方算量工作台子模式选项卡枚举
- *   - tin        ：两期三角网法（精确三棱柱布尔叠加 / 快速微分估算）
- *   - grid_cells ：国标方格网法（任意旋转角、零填挖线追踪与逐格明细表）
- *   - section    ：线性工程横断面法（沿中心线自动切断面、平均断面/棱台法与三维断面线）
- *   - balance    ：土方零填挖平衡标高自动试算（含压实系数与目标净方量）
  */
 export type EarthworkSubMode = 'tin' | 'grid_cells' | 'section' | 'balance';
 
@@ -67,7 +68,8 @@ export type InspectorTarget =
   | { kind: 'cad_entity'; entityId: string }
   | { kind: 'tin_edit_task' }
   | { kind: 'grading_task' }
-  | { kind: 'earthwork_task'; taskId: string | null; subMode?: EarthworkSubMode };
+  | { kind: 'earthwork_task'; taskId: string | null; subMode?: EarthworkSubMode }
+  | { kind: 'delivery_task' };
 
 /**
  * 视口悬浮工具条共享三维渲染显示配置
@@ -91,11 +93,6 @@ export interface ViewportDisplaySettings {
 
 /**
  * 持久化保存在工程资源树中的单个土方算量方案与成果报告记录
- *
- * 设计说明：
- *   - `summary` 字段为统一归一化挖/填/净方量与面积摘要，确保工程资源树列表统一展示；
- *   - `gridSummary` / `sectionSummary` / `balanceSummary` 分别保存对应专项引擎的完整扩展指标，
- *     点击历史方案即可自动切回对应子选项卡并完整还原报告读数。
  */
 export interface EarthworkTaskRecord {
   id: string;
@@ -217,9 +214,6 @@ export interface GeoProjectFileData {
   displaySettings: ViewportDisplaySettings;
 }
 
-/**
- * 创建标准默认三维视口显示配置
- */
 export function createDefaultDisplaySettings(): ViewportDisplaySettings {
   return {
     viewMode: '3d',
@@ -239,9 +233,6 @@ export function createDefaultDisplaySettings(): ViewportDisplaySettings {
   };
 }
 
-/**
- * 创建标准默认三级放坡配置
- */
 export function createDefaultGradingConfig(): SavedGradingConfig {
   return {
     direction: 0,
@@ -261,9 +252,6 @@ export function createDefaultGradingConfig(): SavedGradingConfig {
   };
 }
 
-/**
- * 创建标准默认方格网法配置
- */
 export function createDefaultGridEarthworkConfig(): SavedGridEarthworkConfig {
   return {
     cellSize: 10.0,
@@ -275,9 +263,6 @@ export function createDefaultGridEarthworkConfig(): SavedGridEarthworkConfig {
   };
 }
 
-/**
- * 创建标准默认横断面法配置
- */
 export function createDefaultSectionEarthworkConfig(): SavedSectionEarthworkConfig {
   return {
     startMileage: 0.0,
@@ -293,9 +278,6 @@ export function createDefaultSectionEarthworkConfig(): SavedSectionEarthworkConf
   };
 }
 
-/**
- * 创建标准默认土方零填挖平衡标高试算配置
- */
 export function createDefaultBalanceElevationConfig(): SavedBalanceElevationConfig {
   return {
     cutToFillRatio: 1.0,
@@ -331,7 +313,7 @@ function parseTaskMethod(val: unknown): EarthworkTaskMethod {
 }
 
 /**
- * 解析并严格校验 `.geoproj` JSON 字符串，完整兼容 v1.0 与 v1.1，对缺失的非关键字段做安全默认补齐
+ * 解析并严格校验 `.geoproj` JSON 字符串，完整兼容 v1.0 与 v1.1，对缺失字段做安全默认补齐
  */
 export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileData {
   let raw: unknown;
@@ -371,7 +353,6 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
     ];
   }
 
-  // 1. 校验多期测绘数据清单
   const periods: SavedPeriodEntry[] = [];
   if (Array.isArray(obj.periods)) {
     for (const item of obj.periods) {
@@ -396,7 +377,6 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
     }
   }
 
-  // 2. 校验 CAD 矢量实体列表（POINT / PLINE / 3DPOLY）
   const cadEntities: CadPolylineEntity[] = [];
   if (Array.isArray(obj.cadEntities)) {
     for (const item of obj.cadEntities) {
@@ -452,7 +432,6 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
     }
   }
 
-  // 3. 校验绘制高程采集默认配置与业务绑定
   const rawCadCfg =
     typeof obj.cadDrawConfig === 'object' && obj.cadDrawConfig !== null
       ? (obj.cadDrawConfig as Record<string, unknown>)
@@ -467,7 +446,6 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
       ? (obj.bindings as Record<string, unknown>)
       : {};
 
-  // 4. 校验多级放坡配置
   const defGrad = createDefaultGradingConfig();
   const rawGrad =
     typeof obj.gradingConfig === 'object' && obj.gradingConfig !== null
@@ -487,7 +465,6 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
     }
   }
 
-  // 5. 校验第二阶段三大算量配置（v1.0 工程自动回退至安全默认值）
   const defGridEw = createDefaultGridEarthworkConfig();
   const rawGridEw =
     typeof obj.gridEarthworkConfig === 'object' && obj.gridEarthworkConfig !== null
@@ -506,7 +483,6 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
       ? (obj.balanceElevationConfig as Record<string, unknown>)
       : {};
 
-  // 6. 校验历史土方算量方案记录
   const earthworkTasks: EarthworkTaskRecord[] = [];
   if (Array.isArray(obj.earthworkTasks)) {
     for (const tRaw of obj.earthworkTasks) {
@@ -541,7 +517,6 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
     }
   }
 
-  // 7. 校验视口显示设置
   const defView = createDefaultDisplaySettings();
   const rawView =
     typeof obj.displaySettings === 'object' && obj.displaySettings !== null
@@ -592,7 +567,10 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
       stages: stages.length > 0 ? stages : defGrad.stages,
     },
     gridEarthworkConfig: {
-      cellSize: Math.max(0.5, Math.min(500.0, asFiniteNumber(rawGridEw.cellSize, defGridEw.cellSize))),
+      cellSize: Math.max(
+        0.5,
+        Math.min(500.0, asFiniteNumber(rawGridEw.cellSize, defGridEw.cellSize))
+      ),
       rotationDeg: asFiniteNumber(rawGridEw.rotationDeg, defGridEw.rotationDeg),
       useUniformDesignElevation: asBoolean(
         rawGridEw.useUniformDesignElevation,

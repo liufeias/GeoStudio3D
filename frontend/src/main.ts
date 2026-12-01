@@ -1,15 +1,16 @@
 /**
  * @file main.ts
- * @brief GeoStudio 3D v3.1 工程化四区架构总控装配与启动容错入口（第二阶段四大土方算量全量集成）
+ * @brief GeoStudio 3D v3.2 工程化六步闭环总控装配与启动容错入口（第三阶段核验分析与行业交付完整版）
  *
  * 模块化架构总览（高内聚、低耦合、严格三阶段零重入装配）：
- *   1. `AppSharedContext` (`controllers/app_state.ts`)：工程级单一真相状态中心、算量缓存与全链路错误诊断总线；
+ *   1. `AppSharedContext` (`controllers/app_state.ts`)：工程级单一真相状态中心、算量/核验缓存与全链路错误诊断总线；
  *   2. `ProjectExplorerController` (`controllers/project_explorer_controller.ts`)：左侧唯一工程资源树；
- *   3. `InspectorController` (`controllers/inspector_controller.ts`)：5 步流程 Ribbon、视口悬浮视图条与右侧上下文属性面板；
+ *   3. `InspectorController` (`controllers/inspector_controller.ts`)：6 步工程流水线 Ribbon、视口悬浮条与右侧上下文属性面板；
  *   4. `ProjectIoController` (`controllers/project_io_controller.ts`)：`.geoproj` v1.1 工程原子防损读写引擎；
- *   5. `PeriodController` (`controllers/period_controller.ts`)：多期 `.dat`/`.sjw` 读写与曲面拓扑修编；
+ *   5. `PeriodController` (`controllers/period_controller.ts`)：多期 `.dat`/`.sjw` 读写、曲面拓扑修编与实时剖面拉线；
  *   6. `CadController` (`controllers/cad_controller.ts`)：AutoCAD `SELECT`/`ERASE`/`OOPS`/`POINT`/`PLINE`/`3DPOLY` 与工程角色绑定；
- *   7. `EarthworkGradingController` (`controllers/earthwork_grading_controller.ts`)：四大土方算量（三棱柱 / 方格网 / 横断面 / 平衡标高）与多级放坡建模。
+ *   7. `EarthworkGradingController` (`controllers/earthwork_grading_controller.ts`)：四大土方算量（三棱柱 / 方格网 / 横断面 / 平衡标高）与多级放坡建模；
+ *   8. `VerificationDeliveryController` (`controllers/verification_delivery_controller.ts`)：第三阶段多期实时 2D 剖面对比窗、3D 红蓝热力图、分层 AutoCAD `.dxf` 导出与审计级 `.xlsx` 计算书导出。
  */
 
 import {
@@ -24,6 +25,7 @@ import { InspectorController } from './controllers/inspector_controller';
 import { PeriodController } from './controllers/period_controller';
 import { ProjectExplorerController } from './controllers/project_explorer_controller';
 import { ProjectIoController } from './controllers/project_io_controller';
+import { VerificationDeliveryController } from './controllers/verification_delivery_controller';
 import { GeoViewport3D } from './renderer/geo_viewport';
 
 /**
@@ -64,6 +66,7 @@ class GeoStudioApplication {
   private readonly periodCtrl: PeriodController;
   private readonly cadCtrl: CadController;
   private readonly ewGradingCtrl: EarthworkGradingController;
+  private readonly verifDelivCtrl: VerificationDeliveryController;
   private readonly explorerCtrl: ProjectExplorerController;
   private readonly inspectorCtrl: InspectorController;
   private readonly projectIoCtrl: ProjectIoController;
@@ -94,10 +97,24 @@ class GeoStudioApplication {
       onTinMutatedFullRebuild: (slot) => this.periodCtrl.refreshSlotTinAfterFullRebuild(slot),
     });
 
+    this.verifDelivCtrl = new VerificationDeliveryController(this.ctx, {
+      getActiveRoiPolygon: () => this.cadCtrl.getActiveRoiPolygon(),
+      getCadEntities: () => this.cadCtrl.getEngine().getEntities(),
+      getSelectedCadEntityId: () => this.cadCtrl.getEngine().getSelectedEntityId(),
+      onStartDrawProfileLine: () => {
+        this.cadCtrl.cancelDrawingOrSelectIfActive(true);
+        this.periodCtrl.switchTool('profile-line');
+      },
+    });
+
     this.periodCtrl = new PeriodController(this.ctx, {
       onMasterRtcInitialized: (midGlobalZ) => {
         this.cadCtrl.setUniformGlobalElevation(midGlobalZ);
         this.ewGradingCtrl.syncSuggestedDesignElevation(midGlobalZ);
+        const hmDesignInp = document.getElementById('num-hm-design-z') as HTMLInputElement | null;
+        if (hmDesignInp && Number.isFinite(midGlobalZ)) {
+          hmDesignInp.value = midGlobalZ.toFixed(2);
+        }
       },
       onCadTinSlotUpdated: (slot) => {
         this.cadCtrl.setTinSampleSlot(slot);
@@ -110,6 +127,9 @@ class GeoStudioApplication {
       },
       onClearTinSelectionAfterMutation: () => {
         this.cadCtrl.clearTinSelectionAfterMutation();
+      },
+      onCommitProfileLine: (polyline) => {
+        void this.verifDelivCtrl.runProfileComparison(polyline);
       },
     });
 
@@ -270,6 +290,7 @@ class GeoStudioApplication {
     this.periodCtrl.bindEvents();
     this.cadCtrl.bindEvents();
     this.ewGradingCtrl.bindEvents();
+    this.verifDelivCtrl.bindEvents();
     this.explorerCtrl.bindEvents();
     this.inspectorCtrl.bindEvents();
 
@@ -291,11 +312,11 @@ class GeoStudioApplication {
     });
 
     this.ctx.setStatus(
-      `系统就绪 (${bridge.backendName}) — 支持三棱柱 / 方格网 / 横断面 / 零填挖平衡标高四大土方算量引擎`
+      `系统就绪 (${bridge.backendName}) — 完整支持四大土方算量、实时 2D 剖面对比、3D 红蓝热力图及 DXF/Excel 行业交付`
     );
     frontendLogger.info(
       'APP',
-      () => `GeoStudio 3D v3.1 四大算量引擎架构启动完毕 | 后端: ${bridge.backendName}`
+      () => `GeoStudio 3D v3.2 六步工程闭环系统启动完毕 | 后端: ${bridge.backendName}`
     );
   }
 

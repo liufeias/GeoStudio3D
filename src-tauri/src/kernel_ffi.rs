@@ -1,18 +1,23 @@
-//! 空间几何内核 `GeoKernelCore` 动态库 FFI 安全封装层 (v2.6.1)
+//! 空间几何内核 `GeoKernelCore` 动态库 FFI 安全封装层 (v2.7.0 — 第三阶段核验与交付闭环版)
 //!
 //! 企业级健壮性与架构规范：
 //!   1. 【逐字节严格 ABI 对齐与零警告编译】：
 //!      - 全部 `#[repr(C)]` 结构体字段顺序、类型及内存对齐方式与 `include/geo_kernel/geo_kernel_c_api.h`
-//!        (v2.6.0) 100% 严格一致，完整覆盖第二阶段三大算量引擎（方格网法、横断面法、平衡标高试算）；
-//!      - 对由 C++20 跨语言 FFI 构造的 `GeoStatus` 变体及用于启动期 ABI 完整性校验的预留符号指针
-//!        标注精确的 `#[allow(dead_code)]`，并实现标准 `fmt::Display` 人类可读中文状态说明，
-//!        实现 Rust 宿主工程零编译警告。
-//!   2. 【同级目录精确装载策略】：
-//!      - 仅从当前主程序可执行文件所在的同级目录加载核心动态链接库（Windows: `GeoKernelCore.dll`，
-//!        macOS: `libGeoKernelCore.dylib`，Linux: `libGeoKernelCore.so`），杜绝误载旧版系统库。
-//!   3. 【安全两段式缓冲区探测与内存保护】：
-//!      - 对方格网逐格明细、零填挖分界线、横断面逐桩号明细与三维断面折线统一采用两段式容量探测协议，
-//!        在确保汇总数值 100% 为全量精确值的前提下防止超大规模网格引起 IPC 序列化卡顿。
+//!        (v2.7.0) 100% 严格一致，完整覆盖第一、二、三阶段全部 49 个导出 C ABI 符号；
+//!      - 对跨语言 FFI 构造的 `GeoStatus` 枚举变体与预留契约符号标注精确的 `#[allow(dead_code)]`，
+//!        并提供 `fmt::Display` 人类可读中文状态说明，确保 Rust 宿主零警告编译。
+//!   2. 【第三阶段高性能核验与出图封装】：
+//!      - `sample_multi_period_profile`：安全两段式读取多期实时剖面采样结果，将越界/无效高程
+//!        显式转换为 `Option<f64>` (`None` -> JSON `null`)，彻底避免 `NaN` 在 JSON 序列化中引发异常；
+//!      - `generate_cutfill_heatmap` + `fetch_last_heatmap_binary`：将 3D 填挖高差热力网格的
+//!        数十万浮点顶点与索引打包为小端序 `GHTM` 二进制数据包（16 字节包头 + `positions_xyz` +
+//!        `delta_z` + `indices`），经自定义协议 `geotile://heatmap/latest` 毫秒级零拷贝送入 WebGL2；
+//!      - `export_dxf`：将前端 CAD 高程点与多段线展平为连续坐标池并托管 `CString` 生命周期，
+//!        跨 FFI 零悬垂指针、零越界地写出分层 AutoCAD R12 `.dxf` 施工图纸；
+//!      - `get_last_grid_cells_all` / `get_last_section_stations_all`：供 Rust `.xlsx` 审计计算书
+//!        引擎直接从 C++20 内存无截断读取全量方格网与横断面明细，确保审计表与汇总值 100% 严丝合缝。
+//!   3. 【同级目录精确装载策略】：
+//!      - 仅从当前主程序可执行文件所在的同级目录加载核心动态链接库，杜绝误载旧版系统库。
 
 use libloading::{Library, Symbol};
 use serde::{Deserialize, Serialize};
@@ -21,6 +26,11 @@ use std::fmt;
 use std::os::raw::{c_char, c_void};
 use std::ptr;
 use std::sync::Arc;
+
+/// 3D 填挖高差热力网格紧凑二进制协议魔数（小端序 ASCII "GHTM"）
+pub const HEATMAP_BINARY_MAGIC: u32 = 0x4D54_4847;
+/// 3D 热力网格二进制协议版本号
+pub const HEATMAP_BINARY_VERSION: u32 = 1;
 
 /// 内核执行状态码枚举（与 C ABI `GeoStatus` 数值严格一一对应；变体由 C++20 动态库通过 FFI 构造）
 #[repr(C)]
@@ -200,7 +210,7 @@ pub struct GeoEarthworkSummary {
 }
 
 // ------------------------------------------------------------------------------
-// 第二阶段新增：方格网法、横断面法与土方平衡标高试算 FFI 结构体
+// Serde 缺省值辅助函数集
 // ------------------------------------------------------------------------------
 
 fn default_zero_u32() -> u32 {
@@ -239,7 +249,46 @@ fn default_balance_max_iter() -> u32 {
     64
 }
 
-/// 方格网法土方算量参数（与 C ABI `GeoGridEarthworkParams` 逐字节对齐）
+fn default_extend_last_stage() -> bool {
+    true
+}
+
+fn default_max_extension_height() -> f64 {
+    500.0
+}
+
+fn default_profile_step() -> f64 {
+    0.5
+}
+
+fn default_profile_max_samples() -> u32 {
+    4096
+}
+
+fn default_heatmap_max_cells() -> u32 {
+    90_000
+}
+
+fn default_heatmap_zero_band() -> f64 {
+    0.05
+}
+
+fn default_heatmap_z_lift() -> f64 {
+    0.08
+}
+
+fn default_contour_interval() -> f64 {
+    1.0
+}
+
+fn default_contour_major_every() -> u32 {
+    5
+}
+
+// ------------------------------------------------------------------------------
+// 第二阶段：方格网法、横断面法与土方平衡标高试算 FFI 结构体
+// ------------------------------------------------------------------------------
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -262,7 +311,6 @@ pub struct GeoGridEarthworkParams {
     pub thread_count: u32,
 }
 
-/// 单个方格网单元格工程明细（与 C ABI `GeoGridCellDetail` 逐字节对齐）
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -284,7 +332,6 @@ pub struct GeoGridCellDetail {
     pub fill_area_m2: f64,
 }
 
-/// 方格网法土方算量汇总摘要（与 C ABI `GeoGridEarthworkSummary` 逐字节对齐）
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -311,7 +358,6 @@ pub struct GeoGridEarthworkSummary {
     pub elapsed_seconds: f64,
 }
 
-/// 横断面法土方算量参数（与 C ABI `GeoSectionEarthworkParams` 逐字节对齐）
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -338,7 +384,6 @@ pub struct GeoSectionEarthworkParams {
     pub thread_count: u32,
 }
 
-/// 单个里程桩号横断面摘要（与 C ABI `GeoSectionStationSummary` 逐字节对齐）
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -359,7 +404,6 @@ pub struct GeoSectionStationSummary {
     pub profile_point_count: u32,
 }
 
-/// 横断面法土方算量总摘要（与 C ABI `GeoSectionEarthworkSummary` 逐字节对齐）
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -373,7 +417,6 @@ pub struct GeoSectionEarthworkSummary {
     pub elapsed_seconds: f64,
 }
 
-/// 土方零填挖平衡标高试算参数（与 C ABI `GeoBalanceElevationParams` 逐字节对齐）
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -390,7 +433,6 @@ pub struct GeoBalanceElevationParams {
     pub thread_count: u32,
 }
 
-/// 土方零填挖平衡标高试算结果摘要（与 C ABI `GeoBalanceElevationSummary` 逐字节对齐）
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -413,6 +455,148 @@ pub struct GeoBalanceElevationSummary {
     pub elapsed_seconds: f64,
 }
 
+// ------------------------------------------------------------------------------
+// 第三阶段新增：多期实时剖面对比、3D 填挖热力图与分层 DXF 导出 FFI 结构体
+// ------------------------------------------------------------------------------
+
+/// 多期实时高程剖面采样参数（与 C ABI `GeoProfileSampleParams` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoProfileSampleParams {
+    #[serde(default = "default_profile_step")]
+    pub sample_step_m: f64,
+    #[serde(default = "default_true_bool")]
+    pub include_polyline_vertices: bool,
+    #[serde(default = "default_profile_max_samples")]
+    pub max_samples: u32,
+    #[serde(default = "default_zero_u32")]
+    pub thread_count: u32,
+}
+
+/// 多期实时高程剖面汇总报告（与 C ABI `GeoProfileSummary` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoProfileSummary {
+    pub total_length_m: f64,
+    pub effective_sample_step_m: f64,
+    pub sample_count: u32,
+    pub series_count: u32,
+    pub has_pair_comparison: bool,
+    pub pair_cut_area_m2: f64,
+    pub pair_fill_area_m2: f64,
+    pub pair_max_cut_depth_m: f64,
+    pub pair_max_fill_height_m: f64,
+    pub elapsed_seconds: f64,
+}
+
+/// 单期曲面剖面元数据（与 C ABI `GeoProfileSeriesMeta` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoProfileSeriesMeta {
+    pub slot_id: i32,
+    pub valid_count: u32,
+    pub min_global_z: f64,
+    pub max_global_z: f64,
+}
+
+/// 填挖高差 3D 红蓝热力网格生成参数（与 C ABI `GeoHeatmapParams` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoHeatmapParams {
+    #[serde(default)]
+    pub grid_step_m: f64,
+    #[serde(default = "default_heatmap_max_cells")]
+    pub max_grid_cells: u32,
+    #[serde(default = "default_heatmap_zero_band")]
+    pub zero_band_threshold_m: f64,
+    #[serde(default = "default_heatmap_z_lift")]
+    pub z_lift_m: f64,
+    #[serde(default)]
+    pub use_uniform_design_elevation: bool,
+    #[serde(default)]
+    pub design_elevation_local_z: f64,
+    #[serde(default = "default_zero_u32")]
+    pub thread_count: u32,
+}
+
+/// 填挖高差 3D 热力网格统计摘要（与 C ABI `GeoHeatmapSummary` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoHeatmapSummary {
+    pub vertex_count: u32,
+    pub triangle_count: u32,
+    pub grid_cols: u32,
+    pub grid_rows: u32,
+    pub effective_grid_step_m: f64,
+    pub min_delta_z_m: f64,
+    pub max_delta_z_m: f64,
+    pub p05_delta_z_m: f64,
+    pub p95_delta_z_m: f64,
+    pub mean_delta_z_m: f64,
+    pub cut_area_m2: f64,
+    pub fill_area_m2: f64,
+    pub zero_area_m2: f64,
+    pub elapsed_seconds: f64,
+}
+
+/// 扁平化用户 CAD 矢量描述符（与 C ABI `GeoDxfCadEntityDesc` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct GeoDxfCadEntityDesc {
+    pub kind: i32,
+    pub closed: bool,
+    pub utf8_name: *const c_char,
+    pub point_offset: u32,
+    pub point_count: u32,
+}
+
+/// 分层 AutoCAD DXF 施工图导出参数（与 C ABI `GeoDxfExportParams` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoDxfExportParams {
+    #[serde(default = "default_true_bool")]
+    pub export_tin_3dface: bool,
+    #[serde(default = "default_true_bool")]
+    pub export_contours: bool,
+    #[serde(default = "default_contour_interval")]
+    pub contour_interval_m: f64,
+    #[serde(default = "default_contour_major_every")]
+    pub contour_major_every: u32,
+    #[serde(default = "default_true_bool")]
+    pub export_grid_earthwork: bool,
+    #[serde(default = "default_true_bool")]
+    pub export_grid_annotations: bool,
+    #[serde(default = "default_true_bool")]
+    pub export_section_earthwork: bool,
+    #[serde(default = "default_true_bool")]
+    pub export_grading_surface: bool,
+    #[serde(default = "default_true_bool")]
+    pub export_cad_vectors: bool,
+    #[serde(default)]
+    pub text_height_m: f64,
+}
+
+/// 分层 AutoCAD DXF 图纸导出统计摘要（与 C ABI `GeoDxfExportSummary` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoDxfExportSummary {
+    pub total_entities_written: u64,
+    pub tin_faces_written: u64,
+    pub contour_segments_written: u64,
+    pub grid_cells_written: u64,
+    pub section_sheets_written: u64,
+    pub cad_entities_written: u64,
+    pub bytes_written: u64,
+    pub elapsed_seconds: f64,
+}
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -421,14 +605,6 @@ pub struct GeoSlopeStageSpec {
     pub slope_ratio: f64,
     pub berm_width: f64,
     pub berm_slope_ratio: f64,
-}
-
-fn default_extend_last_stage() -> bool {
-    true
-}
-
-fn default_max_extension_height() -> f64 {
-    500.0
 }
 
 #[repr(C)]
@@ -476,7 +652,10 @@ pub type GeoLogCallback = Option<
     ),
 >;
 
-/// 供 Tauri 命令返回的完整方格网法算量结果载荷
+// ------------------------------------------------------------------------------
+// 供 Tauri IPC 命令序列化与反序列化的高层 Rust 载荷 DTO
+// ------------------------------------------------------------------------------
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GridEarthworkFullResult {
@@ -486,7 +665,6 @@ pub struct GridEarthworkFullResult {
     pub zero_contours: Vec<[f64; 6]>,
 }
 
-/// 单个里程桩号含三维断面折线的完整输出记录
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SectionStationFullRecord {
@@ -496,7 +674,6 @@ pub struct SectionStationFullRecord {
     pub design_profile_3d: Vec<[f64; 3]>,
 }
 
-/// 供 Tauri 命令返回的完整横断面法算量结果载荷
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SectionEarthworkFullResult {
@@ -504,10 +681,41 @@ pub struct SectionEarthworkFullResult {
     pub stations: Vec<SectionStationFullRecord>,
 }
 
-/// 动态加载的 C++20 空间几何内核完整 C ABI 函数指针表 (v2.6.0)
-///
-/// 注：表内保存全部 v2.6.0 标准 C ABI 符号并在启动期强校验绑定，
-/// 部分供后续阶段（如 DXF/Excel 导出与 RTC 查询）或默认构造使用的契约符号标记 `#[allow(dead_code)]`。
+/// 单期剖面高程序列（采用 `Option<f64>` 安全表示越界空洞，杜绝 JSON `NaN` 序列化故障）
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileSeriesFullRecord {
+    pub slot_id: i32,
+    pub valid_count: u32,
+    pub min_global_z: f64,
+    pub max_global_z: f64,
+    pub local_z: Vec<Option<f64>>,
+    pub global_z: Vec<Option<f64>>,
+}
+
+/// 多期实时剖面对比完整返回载荷
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiPeriodProfileFullResult {
+    pub summary: GeoProfileSummary,
+    pub distances_m: Vec<f64>,
+    pub plan_points: Vec<[f64; 3]>,
+    pub series: Vec<ProfileSeriesFullRecord>,
+}
+
+/// 前端透传至 DXF 导出器的单个用户 CAD 矢量实体 DTO
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DxfCadEntityInputDto {
+    pub kind: i32,
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default)]
+    pub name: String,
+    pub local_points: Vec<[f64; 3]>,
+}
+
+/// 动态加载的 C++20 空间几何内核完整 C ABI 函数指针表 (v2.7.0)
 #[allow(dead_code)]
 pub struct GeoKernelLib {
     _lib: Library,
@@ -657,7 +865,7 @@ pub struct GeoKernelLib {
         u32,
         *mut GeoEarthworkSummary,
     ) -> GeoStatus,
-    // 第二阶段新增 10 个核心算量符号
+    // 第二阶段：方格网 / 横断面 / 平衡标高符号
     pub geo_default_grid_earthwork_params: unsafe extern "C" fn() -> GeoGridEarthworkParams,
     pub geo_project_compute_earthwork_grid_cells: unsafe extern "C" fn(
         GeoProjectHandle,
@@ -722,10 +930,70 @@ pub struct GeoKernelLib {
         u32,
         *mut GeoGradingSummary,
     ) -> GeoStatus,
+    // 第三阶段新增 9 个核验与分层 DXF 出图符号
+    pub geo_default_profile_sample_params: unsafe extern "C" fn() -> GeoProfileSampleParams,
+    pub geo_project_sample_multi_period_profile: unsafe extern "C" fn(
+        GeoProjectHandle,
+        *const i32,
+        u32,
+        *const f64,
+        u32,
+        *const GeoProfileSampleParams,
+        *mut GeoProfileSummary,
+    ) -> GeoStatus,
+    pub geo_project_get_last_profile_geometry: unsafe extern "C" fn(
+        GeoProjectHandle,
+        *mut f64,
+        *mut f64,
+        u32,
+        *mut u32,
+    ) -> GeoStatus,
+    pub geo_project_get_last_profile_series: unsafe extern "C" fn(
+        GeoProjectHandle,
+        u32,
+        *mut GeoProfileSeriesMeta,
+        *mut f64,
+        *mut f64,
+        *mut u8,
+        u32,
+        *mut u32,
+    ) -> GeoStatus,
+    pub geo_default_heatmap_params: unsafe extern "C" fn() -> GeoHeatmapParams,
+    pub geo_project_generate_cutfill_heatmap: unsafe extern "C" fn(
+        GeoProjectHandle,
+        i32,
+        i32,
+        *const f64,
+        u32,
+        *const GeoHeatmapParams,
+        *mut GeoHeatmapSummary,
+    ) -> GeoStatus,
+    pub geo_project_get_last_heatmap_buffers: unsafe extern "C" fn(
+        GeoProjectHandle,
+        *mut f32,
+        *mut f32,
+        u32,
+        *mut u32,
+        *mut u32,
+        u32,
+        *mut u32,
+    ) -> GeoStatus,
+    pub geo_default_dxf_export_params: unsafe extern "C" fn() -> GeoDxfExportParams,
+    pub geo_project_export_dxf: unsafe extern "C" fn(
+        GeoProjectHandle,
+        *const c_char,
+        i32,
+        *const GeoDxfExportParams,
+        *const GeoDxfCadEntityDesc,
+        u32,
+        *const f64,
+        u32,
+        *mut GeoDxfExportSummary,
+    ) -> GeoStatus,
 }
 
 impl GeoKernelLib {
-    /// 严格从当前可执行文件同级目录装载核心动态链接库并绑定全部 v2.6.0 ABI 符号
+    /// 严格从当前可执行文件同级目录装载核心动态链接库并绑定全部 v2.7.0 ABI 符号
     pub fn load_auto<F>(mut log_fn: F) -> Result<Self, String>
     where
         F: FnMut(&str),
@@ -766,9 +1034,9 @@ impl GeoKernelLib {
             )
         })?;
 
-        log_fn("核心动态库装载成功，开始绑定全部 v2.6.0 C ABI 符号...");
+        log_fn("核心动态库装载成功，开始绑定全部 v2.7.0 C ABI 符号...");
         let bound = unsafe { Self::bind_symbols(lib)? };
-        log_fn("C++20 核心动态库全部 v2.6.0 ABI 符号绑定完成");
+        log_fn("C++20 核心动态库全部 v2.7.0 ABI 符号绑定完成");
         Ok(bound)
     }
 
@@ -1160,6 +1428,93 @@ impl GeoKernelLib {
                     *mut GeoGradingSummary,
                 ) -> GeoStatus
             ),
+            // 第三阶段新增 9 个核验与分层 DXF 导出符号
+            geo_default_profile_sample_params: load_sym!(
+                geo_default_profile_sample_params,
+                unsafe extern "C" fn() -> GeoProfileSampleParams
+            ),
+            geo_project_sample_multi_period_profile: load_sym!(
+                geo_project_sample_multi_period_profile,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    *const i32,
+                    u32,
+                    *const f64,
+                    u32,
+                    *const GeoProfileSampleParams,
+                    *mut GeoProfileSummary,
+                ) -> GeoStatus
+            ),
+            geo_project_get_last_profile_geometry: load_sym!(
+                geo_project_get_last_profile_geometry,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    *mut f64,
+                    *mut f64,
+                    u32,
+                    *mut u32,
+                ) -> GeoStatus
+            ),
+            geo_project_get_last_profile_series: load_sym!(
+                geo_project_get_last_profile_series,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    u32,
+                    *mut GeoProfileSeriesMeta,
+                    *mut f64,
+                    *mut f64,
+                    *mut u8,
+                    u32,
+                    *mut u32,
+                ) -> GeoStatus
+            ),
+            geo_default_heatmap_params: load_sym!(
+                geo_default_heatmap_params,
+                unsafe extern "C" fn() -> GeoHeatmapParams
+            ),
+            geo_project_generate_cutfill_heatmap: load_sym!(
+                geo_project_generate_cutfill_heatmap,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    i32,
+                    i32,
+                    *const f64,
+                    u32,
+                    *const GeoHeatmapParams,
+                    *mut GeoHeatmapSummary,
+                ) -> GeoStatus
+            ),
+            geo_project_get_last_heatmap_buffers: load_sym!(
+                geo_project_get_last_heatmap_buffers,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    *mut f32,
+                    *mut f32,
+                    u32,
+                    *mut u32,
+                    *mut u32,
+                    u32,
+                    *mut u32,
+                ) -> GeoStatus
+            ),
+            geo_default_dxf_export_params: load_sym!(
+                geo_default_dxf_export_params,
+                unsafe extern "C" fn() -> GeoDxfExportParams
+            ),
+            geo_project_export_dxf: load_sym!(
+                geo_project_export_dxf,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    *const c_char,
+                    i32,
+                    *const GeoDxfExportParams,
+                    *const GeoDxfCadEntityDesc,
+                    u32,
+                    *const f64,
+                    u32,
+                    *mut GeoDxfExportSummary,
+                ) -> GeoStatus
+            ),
             _lib: lib,
         })
     }
@@ -1255,7 +1610,7 @@ impl SafeGeoProject {
         Ok(ids)
     }
 
-    /// 获取工程级全局统一主 RTC 坐标原点（若尚未导入任何期数则返回 None）
+    /// 获取工程级全局统一主 RTC 坐标原点（供 `.xlsx` 审计计算书换算国家大地坐标使用）
     #[allow(dead_code)]
     pub fn get_master_rtc(&self) -> Result<Option<[f64; 3]>, String> {
         let mut origin = [0.0f64; 3];
@@ -1445,7 +1800,6 @@ impl SafeGeoProject {
         self.lib.check_status(st)
     }
 
-    /// 执行标准方格网法土方算量并安全提取逐格明细（受 max_detail_cells 保护防 IPC 爆栈）与零填挖分界线
     pub fn compute_earthwork_grid_cells(
         &self,
         period1_slot: i32,
@@ -1475,7 +1829,6 @@ impl SafeGeoProject {
         };
         self.lib.check_status(st)?;
 
-        // 两段式读取逐格明细（对超大网格安全截断回传，汇总数据仍保持全量精确值）
         let mut total_cells: u32 = 0;
         let st_c1 = unsafe {
             (self.lib.geo_project_get_last_grid_earthwork_cells)(
@@ -1504,7 +1857,6 @@ impl SafeGeoProject {
             cells.truncate(copied as usize);
         }
 
-        // 两段式读取零填挖分界线段
         let mut total_segs: u32 = 0;
         let st_z1 = unsafe {
             (self.lib.geo_project_get_last_grid_earthwork_zero_contours)(
@@ -1551,7 +1903,68 @@ impl SafeGeoProject {
         })
     }
 
-    /// 执行线性工程横断面法土方算量并提取全部逐桩号明细与三维断面折线
+    /// 无截断读取 C++20 内存中缓存的全部方格网逐格明细（专供 `.xlsx` 审计计算书全量写出）
+    #[allow(dead_code)]
+    pub fn get_last_grid_cells_all(&self) -> Result<Vec<GeoGridCellDetail>, String> {
+        let mut total: u32 = 0;
+        let st1 = unsafe {
+            (self.lib.geo_project_get_last_grid_earthwork_cells)(
+                self.handle,
+                ptr::null_mut(),
+                0,
+                &mut total,
+            )
+        };
+        self.lib.check_status(st1)?;
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let mut cells = vec![GeoGridCellDetail::default(); total as usize];
+        let mut copied: u32 = 0;
+        let st2 = unsafe {
+            (self.lib.geo_project_get_last_grid_earthwork_cells)(
+                self.handle,
+                cells.as_mut_ptr(),
+                total,
+                &mut copied,
+            )
+        };
+        self.lib.check_status(st2)?;
+        cells.truncate(copied as usize);
+        Ok(cells)
+    }
+
+    /// 无截断读取 C++20 内存中缓存的全部横断面逐桩号明细（专供 `.xlsx` 审计计算书全量写出）
+    #[allow(dead_code)]
+    pub fn get_last_section_stations_all(&self) -> Result<Vec<GeoSectionStationSummary>, String> {
+        let mut total: u32 = 0;
+        let st1 = unsafe {
+            (self.lib.geo_project_get_last_section_stations)(
+                self.handle,
+                ptr::null_mut(),
+                0,
+                &mut total,
+            )
+        };
+        self.lib.check_status(st1)?;
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stations = vec![GeoSectionStationSummary::default(); total as usize];
+        let mut copied: u32 = 0;
+        let st2 = unsafe {
+            (self.lib.geo_project_get_last_section_stations)(
+                self.handle,
+                stations.as_mut_ptr(),
+                total,
+                &mut copied,
+            )
+        };
+        self.lib.check_status(st2)?;
+        stations.truncate(copied as usize);
+        Ok(stations)
+    }
+
     pub fn compute_earthwork_sections(
         &self,
         period1_slot: i32,
@@ -1574,34 +1987,8 @@ impl SafeGeoProject {
         };
         self.lib.check_status(st)?;
 
-        // 读取全部桩号摘要列表
-        let mut total_st: u32 = 0;
-        let st_s1 = unsafe {
-            (self.lib.geo_project_get_last_section_stations)(
-                self.handle,
-                ptr::null_mut(),
-                0,
-                &mut total_st,
-            )
-        };
-        self.lib.check_status(st_s1)?;
+        let raw_stations = self.get_last_section_stations_all()?;
 
-        let mut raw_stations = vec![GeoSectionStationSummary::default(); total_st as usize];
-        if total_st > 0 {
-            let mut copied: u32 = 0;
-            let st_s2 = unsafe {
-                (self.lib.geo_project_get_last_section_stations)(
-                    self.handle,
-                    raw_stations.as_mut_ptr(),
-                    total_st,
-                    &mut copied,
-                )
-            };
-            self.lib.check_status(st_s2)?;
-            raw_stations.truncate(copied as usize);
-        }
-
-        // 逐桩号提取原地面与设计面三维断面折线（超过 2000 桩时自动抽稀抽取三维线以防前端卡顿）
         let profile_stride: usize = if raw_stations.len() > 2000 {
             (raw_stations.len() + 1999) / 2000
         } else {
@@ -1650,7 +2037,6 @@ impl SafeGeoProject {
         Ok(SectionEarthworkFullResult { summary, stations })
     }
 
-    /// 执行场地平场土方零填挖平衡标高自动试算
     pub fn solve_balance_elevation(
         &self,
         terrain_slot: i32,
@@ -1674,6 +2060,317 @@ impl SafeGeoProject {
                 &mut summary,
             )
         };
+        self.lib.check_status(st)?;
+        Ok(summary)
+    }
+
+    // --------------------------------------------------------------------------
+    // 第三阶段新增：多期实时剖面对比、3D 热力图二进制直传与分层 DXF 导出安全封装
+    // --------------------------------------------------------------------------
+
+    /// 执行多期实时高程剖面并发采样，并将越界点安全编码为 `Option<f64>` 返回前端 2D 剖面窗
+    #[allow(dead_code)]
+    pub fn sample_multi_period_profile(
+        &self,
+        slot_ids: &[i32],
+        polyline: &[[f64; 3]],
+        params: &GeoProfileSampleParams,
+    ) -> Result<MultiPeriodProfileFullResult, String> {
+        if slot_ids.is_empty() {
+            return Err("至少需要选择 1 个地形曲面槽位进行剖面采样".to_string());
+        }
+        if polyline.len() < 2 {
+            return Err("剖面切线至少需要 2 个坐标顶点".to_string());
+        }
+
+        let flat_poly: Vec<f64> = polyline.iter().flat_map(|p| p.iter().copied()).collect();
+        let mut summary = GeoProfileSummary::default();
+        let st = unsafe {
+            (self.lib.geo_project_sample_multi_period_profile)(
+                self.handle,
+                slot_ids.as_ptr(),
+                slot_ids.len() as u32,
+                flat_poly.as_ptr(),
+                polyline.len() as u32,
+                params,
+                &mut summary,
+            )
+        };
+        self.lib.check_status(st)?;
+
+        // 读取里程与平面三维轨迹
+        let mut sample_cnt: u32 = 0;
+        let st_g1 = unsafe {
+            (self.lib.geo_project_get_last_profile_geometry)(
+                self.handle,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                &mut sample_cnt,
+            )
+        };
+        self.lib.check_status(st_g1)?;
+
+        let mut distances_m = vec![0.0f64; sample_cnt as usize];
+        let mut flat_plan = vec![0.0f64; (sample_cnt as usize) * 3];
+        if sample_cnt > 0 {
+            let mut copied: u32 = 0;
+            let st_g2 = unsafe {
+                (self.lib.geo_project_get_last_profile_geometry)(
+                    self.handle,
+                    distances_m.as_mut_ptr(),
+                    flat_plan.as_mut_ptr(),
+                    sample_cnt,
+                    &mut copied,
+                )
+            };
+            self.lib.check_status(st_g2)?;
+            distances_m.truncate(copied as usize);
+            flat_plan.truncate((copied as usize) * 3);
+        }
+
+        let mut plan_points = Vec::with_capacity(distances_m.len());
+        for i in 0..distances_m.len() {
+            let b = i * 3;
+            plan_points.push([flat_plan[b], flat_plan[b + 1], flat_plan[b + 2]]);
+        }
+
+        // 逐期读取高程序列，并依据 valid_mask 与 is_finite 安全封装为 Option<f64>
+        let mut series = Vec::with_capacity(summary.series_count as usize);
+        let cap = distances_m.len() as u32;
+        for s_idx in 0..summary.series_count {
+            let mut meta = GeoProfileSeriesMeta::default();
+            let mut raw_local_z = vec![0.0f64; cap as usize];
+            let mut raw_global_z = vec![0.0f64; cap as usize];
+            let mut raw_mask = vec![0u8; cap as usize];
+            let mut copied: u32 = 0;
+
+            let st_s = unsafe {
+                (self.lib.geo_project_get_last_profile_series)(
+                    self.handle,
+                    s_idx,
+                    &mut meta,
+                    raw_local_z.as_mut_ptr(),
+                    raw_global_z.as_mut_ptr(),
+                    raw_mask.as_mut_ptr(),
+                    cap,
+                    &mut copied,
+                )
+            };
+            self.lib.check_status(st_s)?;
+
+            let n = copied as usize;
+            let mut local_z = Vec::with_capacity(n);
+            let mut global_z = Vec::with_capacity(n);
+            for i in 0..n {
+                if raw_mask[i] != 0 && raw_local_z[i].is_finite() && raw_global_z[i].is_finite() {
+                    local_z.push(Some(raw_local_z[i]));
+                    global_z.push(Some(raw_global_z[i]));
+                } else {
+                    local_z.push(None);
+                    global_z.push(None);
+                }
+            }
+
+            series.push(ProfileSeriesFullRecord {
+                slot_id: meta.slot_id,
+                valid_count: meta.valid_count,
+                min_global_z: meta.min_global_z,
+                max_global_z: meta.max_global_z,
+                local_z,
+                global_z,
+            });
+        }
+
+        Ok(MultiPeriodProfileFullResult {
+            summary,
+            distances_m,
+            plan_points,
+            series,
+        })
+    }
+
+    /// 生成填挖高差 3D 红蓝热力网格并在 C++20 内存缓存紧凑几何缓冲
+    #[allow(dead_code)]
+    pub fn generate_cutfill_heatmap(
+        &self,
+        period1_slot: i32,
+        period2_slot: i32,
+        roi_polygon: &[[f64; 3]],
+        params: &GeoHeatmapParams,
+    ) -> Result<GeoHeatmapSummary, String> {
+        let flat_roi: Vec<f64> = roi_polygon.iter().flat_map(|p| p.iter().copied()).collect();
+        let roi_ptr = if flat_roi.is_empty() {
+            ptr::null()
+        } else {
+            flat_roi.as_ptr()
+        };
+        let mut summary = GeoHeatmapSummary::default();
+        let st = unsafe {
+            (self.lib.geo_project_generate_cutfill_heatmap)(
+                self.handle,
+                period1_slot,
+                period2_slot,
+                roi_ptr,
+                roi_polygon.len() as u32,
+                params,
+                &mut summary,
+            )
+        };
+        self.lib.check_status(st)?;
+        Ok(summary)
+    }
+
+    /// 将最近一次生成的 3D 热力网格打包为小端序 `GHTM` 紧凑二进制流（供 `geotile://heatmap/latest` 零拷贝传输）
+    ///
+    /// 二进制布局（严格小端序，4 字节对齐）：
+    ///   - `[0..4]`   : Magic = `0x4D544847` ("GHTM")
+    ///   - `[4..8]`   : `vertex_count: u32`
+    ///   - `[8..12]`  : `index_count: u32`
+    ///   - `[12..16]` : `version: u32` (= 1)
+    ///   - 后续段 1   : `positions_xyz` (`vertex_count * 3` 个 `f32`)
+    ///   - 后续段 2   : `delta_z`       (`vertex_count` 个 `f32`)
+    ///   - 后续段 3   : `indices`       (`index_count` 个 `u32`)
+    #[allow(dead_code)]
+    pub fn fetch_last_heatmap_binary(&self) -> Result<Vec<u8>, String> {
+        let mut v_cnt: u32 = 0;
+        let mut i_cnt: u32 = 0;
+        let st1 = unsafe {
+            (self.lib.geo_project_get_last_heatmap_buffers)(
+                self.handle,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                &mut v_cnt,
+                ptr::null_mut(),
+                0,
+                &mut i_cnt,
+            )
+        };
+        self.lib.check_status(st1)?;
+
+        if v_cnt == 0 || i_cnt == 0 {
+            return Err("当前尚无已生成的 3D 填挖高差热力图数据".to_string());
+        }
+
+        let mut positions = vec![0.0f32; (v_cnt as usize) * 3];
+        let mut delta_z = vec![0.0f32; v_cnt as usize];
+        let mut indices = vec![0u32; i_cnt as usize];
+        let mut copied_v: u32 = 0;
+        let mut copied_i: u32 = 0;
+
+        let st2 = unsafe {
+            (self.lib.geo_project_get_last_heatmap_buffers)(
+                self.handle,
+                positions.as_mut_ptr(),
+                delta_z.as_mut_ptr(),
+                v_cnt,
+                &mut copied_v,
+                indices.as_mut_ptr(),
+                i_cnt,
+                &mut copied_i,
+            )
+        };
+        self.lib.check_status(st2)?;
+
+        let nv = copied_v as usize;
+        let ni = copied_i as usize;
+        let total_bytes = 16 + nv * 3 * 4 + nv * 4 + ni * 4;
+        let mut out = Vec::with_capacity(total_bytes);
+
+        out.extend_from_slice(&HEATMAP_BINARY_MAGIC.to_le_bytes());
+        out.extend_from_slice(&(nv as u32).to_le_bytes());
+        out.extend_from_slice(&(ni as u32).to_le_bytes());
+        out.extend_from_slice(&HEATMAP_BINARY_VERSION.to_le_bytes());
+
+        for &val in &positions[..(nv * 3)] {
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        for &val in &delta_z[..nv] {
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        for &idx in &indices[..ni] {
+            out.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        Ok(out)
+    }
+
+    /// 导出 AutoCAD R12 分层 `.dxf` 工程图纸（安全托管 CString 与展平坐标池生命周期）
+    #[allow(dead_code)]
+    pub fn export_dxf(
+        &self,
+        file_path: &str,
+        base_tin_slot: i32,
+        params: &GeoDxfExportParams,
+        cad_entities: &[DxfCadEntityInputDto],
+    ) -> Result<GeoDxfExportSummary, String> {
+        let c_path =
+            CString::new(file_path).map_err(|_| "DXF 导出路径包含非法空字符".to_string())?;
+
+        // 展平全部用户 CAD 矢量点至连续双精度池，并保存 CString 拥有权直至 FFI 返回
+        let total_pts: usize = cad_entities.iter().map(|e| e.local_points.len()).sum();
+        let mut flat_pts = Vec::<f64>::with_capacity(total_pts * 3);
+        let mut owned_names = Vec::<CString>::with_capacity(cad_entities.len());
+        let mut descs = Vec::<GeoDxfCadEntityDesc>::with_capacity(cad_entities.len());
+
+        let mut running_offset: u32 = 0;
+        for ent in cad_entities {
+            if ent.local_points.is_empty() {
+                continue;
+            }
+            let sanitized_name = ent.name.replace('\0', "");
+            let cname = CString::new(sanitized_name).unwrap_or_else(|_| CString::new("").unwrap());
+            let name_ptr = cname.as_ptr();
+            owned_names.push(cname);
+
+            let pt_cnt = ent.local_points.len() as u32;
+            for p in &ent.local_points {
+                flat_pts.push(p[0]);
+                flat_pts.push(p[1]);
+                flat_pts.push(p[2]);
+            }
+
+            descs.push(GeoDxfCadEntityDesc {
+                kind: ent.kind,
+                closed: ent.closed,
+                utf8_name: name_ptr,
+                point_offset: running_offset,
+                point_count: pt_cnt,
+            });
+            running_offset = running_offset.saturating_add(pt_cnt);
+        }
+
+        let desc_ptr = if descs.is_empty() {
+            ptr::null()
+        } else {
+            descs.as_ptr()
+        };
+        let pts_ptr = if flat_pts.is_empty() {
+            ptr::null()
+        } else {
+            flat_pts.as_ptr()
+        };
+
+        let mut summary = GeoDxfExportSummary::default();
+        let st = unsafe {
+            (self.lib.geo_project_export_dxf)(
+                self.handle,
+                c_path.as_ptr(),
+                base_tin_slot,
+                params,
+                desc_ptr,
+                descs.len() as u32,
+                pts_ptr,
+                running_offset,
+                &mut summary,
+            )
+        };
+        // 确保 owned_names / descs / flat_pts 在 FFI 调用结束前绝对不被提前释放
+        drop(descs);
+        drop(owned_names);
+        drop(flat_pts);
+
         self.lib.check_status(st)?;
         Ok(summary)
     }

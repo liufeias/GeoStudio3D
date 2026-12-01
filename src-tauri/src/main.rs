@@ -1,4 +1,4 @@
-//! GeoStudio 3D Tauri v2 桌面端后端宿主入口 (v3.1.0 — 第二阶段四大土方算量全量集成版)
+//! GeoStudio 3D Tauri v2 桌面端后端宿主入口 (v3.2.0 — 第三阶段核验分析与行业交付闭环版)
 //!
 //! 企业级健壮性与架构能力说明：
 //!   1. 【跨平台 UTF-8 零乱码日志与全局 Rust Panic 全栈回溯】：
@@ -8,27 +8,31 @@
 //!   2. 【企业级 `.geoproj` 工程文件原子防损读写】：
 //!      - `cmd_save_project_file` 先写同目录 `.tmp` 并强制 `sync_all()` 落盘，再通过 `.bak` 备份
 //!        原子替换目标 `.geoproj`，确保任意异常中断均不损毁已有工程文件。
-//!   3. 【第二阶段三大新增工程算量异步 IPC 命令】：
-//!      - `cmd_compute_earthwork_grid_cells`：后台线程池调用 C++20 方格网法算量引擎，输出汇总指标、
-//!        受容量保护的逐格明细及全部 Marching Squares 零填挖分界线段；
-//!      - `cmd_compute_earthwork_sections`：后台线程池调用 C++20 横断面法算量引擎，输出按里程升序
-//!        排列的逐桩号明细及原地面/设计面三维断面折线；
-//!      - `cmd_solve_balance_elevation`：后台线程池调用 C++20 零填挖平衡标高解析试算引擎，支持
-//!        任意凹凸 ROI、压实折算系数与目标净方量，毫秒级输出亚毫米精度平衡大地标高。
-//!   4. 【完整保留第一阶段及既有功能】：
-//!      - 任意多期点云、八叉树、分块三角网、`.sjw` 双向无损导入导出、AutoCAD 视锥体窗选/窗交、
-//!        批量删面/清网、统一 Undo/Redo、两期精确三棱柱算量与多级放坡建模。
+//!   3. 【第三阶段核验与交付闭环全量原生命令】：
+//!      - `cmd_sample_multi_period_profile`：后台线程池并发采样任意多期三角网沿指定切线的高程剖面；
+//!      - `cmd_generate_cutfill_heatmap` + `geotile://heatmap/latest`：后台并行生成紧凑 3D 填挖高差
+//!        热力网格并经自定义二进制协议以小端序 `GHTM` 零拷贝直传 WebGL2，杜绝大数组 JSON 序列化卡顿；
+//!      - `cmd_export_dxf`：后台流式导出 AutoCAD R12 分层 `.dxf` 施工图纸（含 3DFACE、首/计曲线等高线、
+//!        共享去重方格网与零填挖线、平面路线与多列排版 2D 横断面大样图集、放坡面与 CAD 矢量）；
+//!      - `cmd_export_xlsx_report`：直连 C++20 内存无截断读取全量方格网与横断面明细，基于纯 Rust
+//!        原生 OOXML 引擎原子写出审计级多工作表 `.xlsx` 土方工程计算书（自带实时 `SUM(...)` 复核公式）。
+//!   4. 【完整保留第一、二阶段全套核心引擎能力】：
+//!      - 任意多期 `.dat`/`.sjw` 点云与三角网、八叉树 LOD、AutoCAD 视锥体框选/批量删面/清网、
+//!        统一 Undo/Redo、四大土方算量引擎（三棱柱 / 国标方格网 / 横断面 / 零填挖平衡标高）及多级放坡。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod kernel_ffi;
+mod xlsx_exporter;
 
 use kernel_ffi::{
-    GeoBalanceElevationParams, GeoBalanceElevationSummary, GeoCameraQuery, GeoDatSummary,
-    GeoEarthworkSummary, GeoGradingParams, GeoGradingSummary, GeoGridEarthworkParams,
-    GeoKernelLib, GeoOctreeSummary, GeoRayHitResult, GeoSectionEarthworkParams,
+    DxfCadEntityInputDto, GeoBalanceElevationParams, GeoBalanceElevationSummary, GeoCameraQuery,
+    GeoDatSummary, GeoDxfExportParams, GeoDxfExportSummary, GeoEarthworkSummary, GeoGradingParams,
+    GeoGradingSummary, GeoGridEarthworkParams, GeoHeatmapParams, GeoHeatmapSummary, GeoKernelLib,
+    GeoOctreeSummary, GeoProfileSampleParams, GeoRayHitResult, GeoSectionEarthworkParams,
     GeoSjwExportSummary, GeoSjwImportSummary, GeoSlopeStageSpec, GeoStatus, GeoTinSummary,
-    GridEarthworkFullResult, SafeGeoProject, SectionEarthworkFullResult,
+    GridEarthworkFullResult, MultiPeriodProfileFullResult, SafeGeoProject,
+    SectionEarthworkFullResult,
 };
 use serde::{Deserialize, Serialize};
 use std::backtrace::Backtrace;
@@ -45,6 +49,7 @@ use tauri::http::{
     Response, StatusCode,
 };
 use tauri::State;
+use xlsx_exporter::{export_earthwork_xlsx_report, ExcelExportRequestDto, ExcelExportSummaryDto};
 
 // ==============================================================================
 // 1. 跨平台企业级双通道 UTF-8 日志与全局 Panic 诊断系统
@@ -488,7 +493,7 @@ fn cmd_read_project_file(file_path: String) -> Result<String, String> {
 }
 
 // ==============================================================================
-// 4. Tauri 业务命令集（涵盖第一、二阶段全套几何与土方算量接口）
+// 4. Tauri 业务命令集（涵盖第一、二、三阶段全套几何、算量、核验与出图接口）
 // ==============================================================================
 
 #[tauri::command]
@@ -1184,7 +1189,6 @@ async fn cmd_compute_earthwork_grid(
     res
 }
 
-/// 第二阶段新增命令 1：国标方格网法高精度土方算量（支持旋转角、统一平场标高、逐格明细与零填挖线）
 #[tauri::command]
 async fn cmd_compute_earthwork_grid_cells(
     state: State<'_, AppKernelState>,
@@ -1245,7 +1249,6 @@ async fn cmd_compute_earthwork_grid_cells(
     res
 }
 
-/// 第二阶段新增命令 2：道路/河道/管沟线性工程横断面法土方算量（含逐桩号明细与三维断面折线）
 #[tauri::command]
 async fn cmd_compute_earthwork_sections(
     state: State<'_, AppKernelState>,
@@ -1300,7 +1303,6 @@ async fn cmd_compute_earthwork_sections(
     res
 }
 
-/// 第二阶段新增命令 3：场地平场土方零填挖平衡标高解析自动试算
 #[tauri::command]
 async fn cmd_solve_balance_elevation(
     state: State<'_, AppKernelState>,
@@ -1435,8 +1437,241 @@ async fn cmd_compute_slope_grading(
     res
 }
 
+// ------------------------------------------------------------------------------
+// 第三阶段新增 4 个原生核验分析与行业交付命令
+// ------------------------------------------------------------------------------
+
+/// 第三阶段命令 1：沿指定折线并发采样任意多期地形高程剖面（供实时 2D 剖面对比窗核查）
+#[tauri::command]
+async fn cmd_sample_multi_period_profile(
+    state: State<'_, AppKernelState>,
+    slot_ids: Vec<i32>,
+    polyline: Vec<[f64; 3]>,
+    params: GeoProfileSampleParams,
+) -> Result<MultiPeriodProfileFullResult, String> {
+    if slot_ids.is_empty() {
+        return Err("请至少选择 1 个有效地形曲面期数执行剖面采样".to_string());
+    }
+    if polyline.len() < 2 {
+        return Err("剖面切线至少需要 2 个坐标顶点".to_string());
+    }
+
+    app_log(
+        "INFO",
+        "PROFILE",
+        &format!(
+            "开始多期实时剖面采样: slots={:?}, poly_pts={}, step={:.2}m",
+            slot_ids,
+            polyline.len(),
+            params.sample_step_m
+        ),
+    );
+    let t0 = Instant::now();
+    let proj = Arc::clone(&state.project);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        proj.sample_multi_period_profile(&slot_ids, &polyline, &params)
+    })
+    .await
+    .map_err(|e| format!("多期剖面采样后台任务调度异常: {}", e))?;
+
+    match &res {
+        Ok(r) => app_log(
+            "INFO",
+            "PROFILE",
+            &format!(
+                "多期实时剖面采样完成: {} 期, {} 点 (全长 {:.2}m), 耗时 {:.1} ms",
+                r.summary.series_count,
+                r.summary.sample_count,
+                r.summary.total_length_m,
+                t0.elapsed().as_secs_f64() * 1000.0
+            ),
+        ),
+        Err(e) => app_log("ERROR", "PROFILE", &format!("多期实时剖面采样失败: {}", e)),
+    }
+    res
+}
+
+/// 第三阶段命令 2：后台并行生成填挖高差 3D 红蓝热力网格（随后由前端经 geotile://heatmap/latest 零拷贝拉取）
+#[tauri::command]
+async fn cmd_generate_cutfill_heatmap(
+    state: State<'_, AppKernelState>,
+    period1_slot: i32,
+    period2_slot: i32,
+    roi_polygon: Vec<[f64; 3]>,
+    params: GeoHeatmapParams,
+) -> Result<GeoHeatmapSummary, String> {
+    app_log(
+        "INFO",
+        "HEATMAP",
+        &format!(
+            "开始生成填挖高差 3D 红蓝热力图: slot1={}, slot2={}, step={}, max_cells={}, uniform_z={}, roi_pts={}",
+            period1_slot,
+            period2_slot,
+            params.grid_step_m,
+            params.max_grid_cells,
+            params.use_uniform_design_elevation,
+            roi_polygon.len()
+        ),
+    );
+    let t0 = Instant::now();
+    let proj = Arc::clone(&state.project);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        proj.generate_cutfill_heatmap(period1_slot, period2_slot, &roi_polygon, &params)
+    })
+    .await
+    .map_err(|e| format!("3D 热力图后台任务调度异常: {}", e))?;
+
+    match &res {
+        Ok(s) => app_log(
+            "INFO",
+            "HEATMAP",
+            &format!(
+                "3D 填挖热力网格就绪: {} 顶点, {} 三角形 (步长 {:.2}m), ΔZ=[{:.2}, {:.2}]m, 耗时 {:.1} ms",
+                s.vertex_count,
+                s.triangle_count,
+                s.effective_grid_step_m,
+                s.min_delta_z_m,
+                s.max_delta_z_m,
+                t0.elapsed().as_secs_f64() * 1000.0
+            ),
+        ),
+        Err(e) => app_log("ERROR", "HEATMAP", &format!("生成 3D 热力图失败: {}", e)),
+    }
+    res
+}
+
+/// 第三阶段命令 3：后台流式原子导出 AutoCAD R12 分层 `.dxf` 工程图纸
+#[tauri::command]
+async fn cmd_export_dxf(
+    state: State<'_, AppKernelState>,
+    file_path: String,
+    base_tin_slot: i32,
+    params: GeoDxfExportParams,
+    cad_entities: Vec<DxfCadEntityInputDto>,
+) -> Result<GeoDxfExportSummary, String> {
+    if file_path.trim().is_empty() {
+        return Err("DXF 导出失败：目标文件路径为空".to_string());
+    }
+    app_log(
+        "INFO",
+        "DXF_EXPORT",
+        &format!(
+            "开始导出 AutoCAD 分层 DXF 图纸: path={}, base_slot={}, cad_entities={}",
+            file_path,
+            base_tin_slot,
+            cad_entities.len()
+        ),
+    );
+    let t0 = Instant::now();
+    let proj = Arc::clone(&state.project);
+    let path_for_log = file_path.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        proj.export_dxf(&file_path, base_tin_slot, &params, &cad_entities)
+    })
+    .await
+    .map_err(|e| format!("DXF 导出后台任务调度异常: {}", e))?;
+
+    match &res {
+        Ok(s) => app_log(
+            "INFO",
+            "DXF_EXPORT",
+            &format!(
+                "分层 DXF 导出完成: path={}, total_entities={}, faces={}, contours={}, grid_cells={}, section_sheets={}, size={:.1} KB, 耗时 {:.1} ms",
+                path_for_log,
+                s.total_entities_written,
+                s.tin_faces_written,
+                s.contour_segments_written,
+                s.grid_cells_written,
+                s.section_sheets_written,
+                (s.bytes_written as f64) / 1024.0,
+                t0.elapsed().as_secs_f64() * 1000.0
+            ),
+        ),
+        Err(e) => app_log(
+            "ERROR",
+            "DXF_EXPORT",
+            &format!("分层 DXF 导出失败: path={}, 原因={}", path_for_log, e),
+        ),
+    }
+    res
+}
+
+/// 第三阶段命令 4：后台原子导出审计级多工作表 `.xlsx` 土方工程计算书（全量无截断直连 C++20 缓存）
+#[tauri::command]
+async fn cmd_export_xlsx_report(
+    state: State<'_, AppKernelState>,
+    file_path: String,
+    request: ExcelExportRequestDto,
+) -> Result<ExcelExportSummaryDto, String> {
+    if file_path.trim().is_empty() {
+        return Err("Excel 计算书导出失败：目标文件路径为空".to_string());
+    }
+    app_log(
+        "INFO",
+        "XLSX_EXPORT",
+        &format!(
+            "开始导出审计级 .xlsx 土方计算书: path={}, periods={}, tasks={}, grid={}, section={}",
+            file_path,
+            request.periods.len(),
+            request.tasks.len(),
+            request.include_grid_sheet,
+            request.include_section_sheet
+        ),
+    );
+    let t0 = Instant::now();
+    let proj = Arc::clone(&state.project);
+    let path_for_log = file_path.clone();
+
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        // 优先从 C++20 内核实时获取权威主 RTC 原点，若尚未初始化则回退至前端传入值
+        let rtc_origin = proj
+            .get_master_rtc()
+            .ok()
+            .flatten()
+            .unwrap_or(request.master_rtc_origin);
+
+        let grid_cells = if request.include_grid_sheet {
+            proj.get_last_grid_cells_all().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let section_stations = if request.include_section_sheet {
+            proj.get_last_section_stations_all().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        export_earthwork_xlsx_report(&file_path, &request, rtc_origin, &grid_cells, &section_stations)
+    })
+    .await
+    .map_err(|e| format!("Excel 导出后台任务调度异常: {}", e))?;
+
+    match &res {
+        Ok(s) => app_log(
+            "INFO",
+            "XLSX_EXPORT",
+            &format!(
+                "审计级 .xlsx 计算书导出完成: path={}, sheets={}, grid_rows={}, section_rows={}, profile_rows={}, size={:.1} KB, 耗时 {:.1} ms",
+                path_for_log,
+                s.sheet_count,
+                s.grid_rows_written,
+                s.section_rows_written,
+                s.profile_rows_written,
+                (s.bytes_written as f64) / 1024.0,
+                t0.elapsed().as_secs_f64() * 1000.0
+            ),
+        ),
+        Err(e) => app_log(
+            "ERROR",
+            "XLSX_EXPORT",
+            &format!("导出 .xlsx 计算书失败: path={}, 原因={}", path_for_log, e),
+        ),
+    }
+    res
+}
+
 // ==============================================================================
-// 5. Tauri 主应用启动入口
+// 5. Tauri 主应用启动入口与自定义零拷贝二进制协议注册
 // ==============================================================================
 
 fn try_run_app() -> Result<(), String> {
@@ -1448,7 +1683,7 @@ fn try_run_app() -> Result<(), String> {
     app_log(
         "INFO",
         "BOOT",
-        &format!("=== GeoStudio 3D v3.1 ({}) 四大土方算量工程系统启动 ===", mode_label),
+        &format!("=== GeoStudio 3D v3.2 ({}) 核验分析与行业交付工程系统启动 ===", mode_label),
     );
 
     let kernel_lib = Arc::new(GeoKernelLib::load_auto(|msg| {
@@ -1465,7 +1700,7 @@ fn try_run_app() -> Result<(), String> {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppKernelState { project })
         .setup(|_app| {
-            app_log("INFO", "TAURI", "主窗口与自定义二进制协议 geotile:// 就绪");
+            app_log("INFO", "TAURI", "主窗口与自定义二进制协议 geotile:// (点云/TIN/热力图) 就绪");
             Ok(())
         })
         .register_uri_scheme_protocol("geotile", move |_ctx, request| {
@@ -1502,6 +1737,7 @@ fn try_run_app() -> Result<(), String> {
                         (Err(e), _) | (_, Err(e)) => Err(e),
                     }
                 }
+                ["heatmap", _tag] => protocol_project.fetch_last_heatmap_binary(),
                 _ => Err(format!("未知几何瓦片协议路径: {}", path)),
             };
 
@@ -1514,7 +1750,7 @@ fn try_run_app() -> Result<(), String> {
                     .body(binary_bytes)
                     .unwrap(),
                 Err(err_msg) => {
-                    app_log("ERROR", "GEOTILE", &format!("瓦片请求 {} 失败: {}", path, err_msg));
+                    app_log("ERROR", "GEOTILE", &format!("二进制几何请求 {} 失败: {}", path, err_msg));
                     Response::builder()
                         .status(StatusCode::BAD_REQUEST)
                         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -1562,6 +1798,10 @@ fn try_run_app() -> Result<(), String> {
             cmd_compute_earthwork_sections,
             cmd_solve_balance_elevation,
             cmd_compute_slope_grading,
+            cmd_sample_multi_period_profile,
+            cmd_generate_cutfill_heatmap,
+            cmd_export_dxf,
+            cmd_export_xlsx_report,
         ])
         .run(tauri::generate_context!())
         .map_err(|e| format!("Tauri 桌面窗口引擎启动失败: {}", e))
