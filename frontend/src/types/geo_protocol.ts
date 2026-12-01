@@ -1,13 +1,14 @@
 /**
  * @file geo_protocol.ts
- * @brief 空间几何内核前后端二进制通信协议、多期槽位契约与零拷贝解包工具 (v2.5.0)
+ * @brief 空间几何内核前后端二进制通信协议、多期槽位契约与四大土方算量数据结构 (v2.6.0)
  *
- * 严格逐字节对齐 C++20 端 `include/geo_kernel/core_types.hpp` 与 `geo_kernel_c_api.h`：
+ * 严格逐字节对齐 C++20 端 `include/geo_kernel/core_types.hpp` / `geo_kernel_c_api.h` 与 Rust `kernel_ffi.rs`：
  *   - GpuTilePacketHeader: 固定 96 字节紧凑小端序包头 (Magic = 0x544F4547, "GEOT")
  *   - GpuPointVertex:      固定 16 字节 (float32 x, y, z + uint16 code_id + uint16 flags)
  *   - GpuMeshVertex:       固定 28 字节 (float32 x, y, z, nx, ny, nz + uint16 code_id + uint16 flags)
  *   - IndexBuffer:         紧跟顶点缓冲区之后的 Uint32Array（每 3 个索引组成 1 个 CCW 三角形）
- *   - 新增 `.sjw` 三角网双向无损导入导出摘要接口 `SjwImportSummary` / `SjwExportSummary`。
+ *   - 第二阶段扩展：方格网法算量 (`GridEarthworkResult`)、横断面法算量 (`SectionEarthworkResult`)、
+ *     土方零填挖平衡标高自动试算 (`BalanceElevationSummary`) 及国标工程桩号格式化工具函数。
  */
 
 export const GPU_PACKET_MAGIC = 0x544f4547; // 小端序 ASCII "GEOT"
@@ -189,8 +190,22 @@ export function decodeTinMeshPacket(buffer: ArrayBuffer): DecodedTinMeshPacket {
   };
 }
 
+/**
+ * 将工程里程数值（米）格式化为国内公路/水利标准桩号文本（如 125.5 -> "K0+125.50"）
+ */
+export function formatMileageStation(mileageM: number): string {
+  if (!Number.isFinite(mileageM)) return 'K0+000.00';
+  const sign = mileageM < 0 ? '-' : '';
+  const absM = Math.abs(mileageM);
+  const km = Math.floor(absM / 1000);
+  const rem = absM - km * 1000;
+  const remInt = Math.floor(rem);
+  const remFrac = (rem - remInt).toFixed(2).slice(1); // ".xx"
+  return `${sign}K${km}+${String(remInt).padStart(3, '0')}${remFrac}`;
+}
+
 // ==============================================================================
-// 业务摘要与多期工程元数据契约（与 C ABI / Rust DTO 字段严格一一对应）
+// 一、点云、SJW 三角网与基础交互摘要契约
 // ==============================================================================
 
 export interface DatSummary {
@@ -209,9 +224,6 @@ export interface DatSummary {
   localMax: [number, number, number];
 }
 
-/**
- * `.sjw` 测绘三角网无损导入结果摘要
- */
 export interface SjwImportSummary {
   fileBytes: number;
   rawTrianglesRead: number;
@@ -227,9 +239,6 @@ export interface SjwImportSummary {
   localMax: [number, number, number];
 }
 
-/**
- * `.sjw` 测绘三角网无损导出结果摘要
- */
 export interface SjwExportSummary {
   exportedTriangles: number;
   exportedVertices: number;
@@ -284,6 +293,10 @@ export interface RayHitResult {
   hitLocalPos: [number, number, number];
 }
 
+// ==============================================================================
+// 二、四大工程土方算量与多级放坡契约（与 Rust serde camelCase 严格一一对应）
+// ==============================================================================
+
 export interface EarthworkSummary {
   cutVolumeM3: number;
   fillVolumeM3: number;
@@ -295,6 +308,174 @@ export interface EarthworkSummary {
   maxCutDepthM: number;
   maxFillHeightM: number;
   intersectedPrisms: number;
+  elapsedSeconds: number;
+}
+
+/**
+ * 方格网法土方算量输入配置参数
+ */
+export interface GridEarthworkParams {
+  cellSize: number;
+  rotationDeg: number;
+  useCustomOrigin: boolean;
+  originLocalX: number;
+  originLocalY: number;
+  useUniformDesignElevation: boolean;
+  designElevationLocalZ: number;
+  threadCount?: number;
+}
+
+/**
+ * 单个有效方格网单元格工程明细
+ */
+export interface GridCellDetail {
+  col: number;
+  row: number;
+  centerLocalX: number;
+  centerLocalY: number;
+  cornerX: [number, number, number, number];
+  cornerY: [number, number, number, number];
+  origZ: [number, number, number, number];
+  designZ: [number, number, number, number];
+  deltaZ: [number, number, number, number];
+  validCornerMask: number;
+  isPartialCell: boolean;
+  cutVolumeM3: number;
+  fillVolumeM3: number;
+  cutAreaM2: number;
+  fillAreaM2: number;
+}
+
+/**
+ * 方格网法土方算量汇总统计摘要
+ */
+export interface GridEarthworkSummary {
+  cutVolumeM3: number;
+  fillVolumeM3: number;
+  netVolumeM3: number;
+  totalAreaM2: number;
+  cutAreaM2: number;
+  fillAreaM2: number;
+  zeroAreaM2: number;
+  maxCutDepthM: number;
+  maxFillHeightM: number;
+  cellSize: number;
+  rotationDeg: number;
+  originLocalX: number;
+  originLocalY: number;
+  gridCols: number;
+  gridRows: number;
+  validCellCount: number;
+  fullCellCount: number;
+  partialCellCount: number;
+  zeroContourSegmentCount: number;
+  elapsedSeconds: number;
+}
+
+/**
+ * 方格网法土方算量完整返回结果（汇总 + 逐格明细 + 零填挖三维分界线段）
+ */
+export interface GridEarthworkResult {
+  summary: GridEarthworkSummary;
+  cells: GridCellDetail[];
+  cellsTruncated: boolean;
+  zeroContours: Array<[number, number, number, number, number, number]>;
+}
+
+/**
+ * 横断面法分段体积积分公式：0 = 平均断面法, 1 = 棱台体积法
+ */
+export type SectionVolumeMethod = 0 | 1;
+
+/**
+ * 横断面法土方算量输入配置参数
+ */
+export interface SectionEarthworkParams {
+  startMileage: number;
+  stationInterval: number;
+  includeAlignmentVertices: boolean;
+  leftWidth: number;
+  rightWidth: number;
+  sampleStep: number;
+  useUniformDesignElevation: boolean;
+  designElevationLocalZ: number;
+  volumeMethod: SectionVolumeMethod;
+  threadCount?: number;
+}
+
+/**
+ * 单个里程桩号横断面完整明细（含原地面与设计面三维断面折线）
+ */
+export interface SectionStationRecord {
+  stationIndex: number;
+  mileageM: number;
+  centerLocalPos: [number, number, number];
+  dirRightX: number;
+  dirRightY: number;
+  centerOrigZ: number;
+  centerDesignZ: number;
+  centerValid: boolean;
+  cutAreaM2: number;
+  fillAreaM2: number;
+  segmentCutVolumeM3: number;
+  segmentFillVolumeM3: number;
+  validWidthM: number;
+  profilePointCount: number;
+  origProfile3d: Array<[number, number, number]>;
+  designProfile3d: Array<[number, number, number]>;
+}
+
+/**
+ * 横断面法土方算量汇总摘要
+ */
+export interface SectionEarthworkSummary {
+  cutVolumeM3: number;
+  fillVolumeM3: number;
+  netVolumeM3: number;
+  totalAlignmentLengthM: number;
+  stationCount: number;
+  volumeMethod: SectionVolumeMethod;
+  elapsedSeconds: number;
+}
+
+/**
+ * 横断面法土方算量完整返回结果（汇总 + 按里程升序的逐桩号明细与三维断面线）
+ */
+export interface SectionEarthworkResult {
+  summary: SectionEarthworkSummary;
+  stations: SectionStationRecord[];
+}
+
+/**
+ * 土方零填挖平衡标高自动试算输入参数
+ */
+export interface BalanceElevationParams {
+  cutToFillRatio: number;
+  targetNetVolumeM3: number;
+  elevationToleranceM?: number;
+  maxIterations?: number;
+  threadCount?: number;
+}
+
+/**
+ * 土方零填挖平衡标高自动试算完整报告
+ */
+export interface BalanceElevationSummary {
+  balancedLocalZ: number;
+  balancedGlobalZ: number;
+  cutVolumeM3: number;
+  fillVolumeM3: number;
+  effectiveFillFromCutM3: number;
+  residualVolumeM3: number;
+  totalAreaM2: number;
+  cutAreaM2: number;
+  fillAreaM2: number;
+  zeroAreaM2: number;
+  minTerrainGlobalZ: number;
+  maxTerrainGlobalZ: number;
+  meanTerrainGlobalZ: number;
+  iterations: number;
+  converged: boolean;
   elapsedSeconds: number;
 }
 
@@ -331,9 +512,10 @@ export interface GradingSummary {
   daylightPolyline: Array<[number, number, number]>;
 }
 
-/**
- * 期数原始数据来源类型：`.dat` 测绘点云 或 `.sjw` 无损三角网
- */
+// ==============================================================================
+// 三、多期数据管理元数据与调色板
+// ==============================================================================
+
 export type PeriodSourceFormat = 'dat' | 'sjw';
 
 export interface PeriodRecord {

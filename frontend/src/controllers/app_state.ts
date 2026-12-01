@@ -1,14 +1,21 @@
 /**
  * @file app_state.ts
- * @brief GeoStudio 3D 工程级单一真相状态中心 (Single Source of Truth) 与全链路错误诊断总线 (v3.0.0)
+ * @brief GeoStudio 3D 工程级单一真相状态中心 (Single Source of Truth) 与全链路错误诊断总线 (v3.1.0)
  *
- * 架构职责升级：
- *   1. 统一纳管工程元数据（工程名称、`.geoproj` 磁盘路径、未保存脏标记）、多期测绘数据、
- *      派生放坡图层状态、土方算量方案报告台账、当前流程 Ribbon 标签及右侧动态检查器目标；
- *   2. 提供轻量级解耦事件通知机制 (`notifyExplorerChanged` / `notifyInspectorChanged`)，
- *      任意控制器修改数据后，左侧“工程资源树”与右侧“上下文属性面板”自动实时同步，零循环依赖；
- *   3. 保留全链路 `reportError(...)` 诊断上报通道，无论 Debug 还是 Release 编译均把完整报错上下文
- *      同步输出至浏览器 DevTools 控制台、原生终端、日志文件 (`logs/geostudio3d.log`) 与界面状态栏。
+ * 第二阶段核心状态扩展：
+ *   1. 【四大土方算量工作台统一状态】：
+ *      - 新增 `activeEarthworkSubMode`（`'tin' | 'grid_cells' | 'section' | 'balance'`），
+ *        统一协调顶部 5 步 Ribbon、左侧工程资源树算量台账与右侧算量工作台子选项卡联动；
+ *      - 新增 `activeAlignmentEntityId`（横断面法中心线 CAD 矢量绑定），与 `activeRoiEntityId`
+ *        （算量范围线）、`activeGradingEntityId`（放坡轮廓线）共同构成工程矢量角色绑定体系；
+ *   2. 【算量明细与三维叠加层内存缓存池】：
+ *      - `gridResultCache` 与 `sectionResultCache` 按算量方案 ID (`taskId`) 缓存完整逐格明细、
+ *        零填挖分界线与三维断面折线；点击左侧资源树历史算量方案时可毫秒级恢复明细表与 3D 叠加层，
+ *        且不把海量逐格坐标写入 `.geoproj` 防止工程文件臃肿；
+ *      - `lastBalanceResult` 保存最新一次零填挖平衡标高试算结果，供一键回填放坡/方格网设计标高。
+ *   3. 【全链路控制台错误诊断上报】：
+ *      - 无论 Debug 还是 Release 编译，`reportError(...)` 始终将详细时间戳、模块、业务入参快照与
+ *        异常堆栈同步输出至浏览器 DevTools 控制台、原生终端、持久化日志文件与状态栏。
  */
 
 import {
@@ -18,9 +25,16 @@ import {
   IGeoKernelBridge,
 } from '../bridge/kernel_bridge';
 import { GeoViewport3D } from '../renderer/geo_viewport';
-import { PeriodRecord, SlotId } from '../types/geo_protocol';
+import {
+  BalanceElevationSummary,
+  GridEarthworkResult,
+  PeriodRecord,
+  SectionEarthworkResult,
+  SlotId,
+} from '../types/geo_protocol';
 import {
   createDefaultDisplaySettings,
+  EarthworkSubMode,
   EarthworkTaskRecord,
   InspectorTarget,
   RibbonTabId,
@@ -37,17 +51,26 @@ export type EditorToolMode =
   | 'clip-poly'
   | 'grading-poly';
 
+/**
+ * 提取跨平台文件路径中的短文件名
+ */
 export function extractShortFileName(filePath: string): string {
   const normalized = filePath.replace(/\\/g, '/');
   const lastSlash = normalized.lastIndexOf('/');
   return lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
 }
 
+/**
+ * 去除文件扩展名
+ */
 export function stripFileExtension(fileName: string): string {
   const dot = fileName.lastIndexOf('.');
   return dot > 0 ? fileName.slice(0, dot) : fileName;
 }
 
+/**
+ * 判断文件路径是否为 `.sjw` 测绘三角网文件
+ */
 export function isSjwFilePath(filePath: string): boolean {
   return filePath.trim().toLowerCase().endsWith('.sjw');
 }
@@ -61,9 +84,10 @@ export class AppSharedContext {
   public projectFilePath: string | null = null;
   public isProjectDirty = false;
 
-  // 新版四区 CAD/BIM 界面导航状态
+  // 四区 CAD/BIM 界面导航状态
   public activeRibbonTab: RibbonTabId = 'project';
   public inspectorTarget: InspectorTarget = { kind: 'overview' };
+  public activeEarthworkSubMode: EarthworkSubMode = 'tin';
   public displaySettings: ViewportDisplaySettings = createDefaultDisplaySettings();
 
   // 多期土方数据集合与工程全局统一主 RTC 原点
@@ -80,9 +104,12 @@ export class AppSharedContext {
   public showGradingDesignLayer = true;
   public showGradingMergedLayer = false;
 
-  // 土方算量方案与历史报告台账（呈现在左侧工程资源树“土方算量方案与报告”分支下）
+  // 土方算量方案台账与第二阶段专项明细内存缓存（按 taskId 索引，支持多方案秒切核验）
   public readonly earthworkTasks: EarthworkTaskRecord[] = [];
   public nextEarthworkTaskSeq = 1;
+  public readonly gridResultCache = new Map<string, GridEarthworkResult>();
+  public readonly sectionResultCache = new Map<string, SectionEarthworkResult>();
+  public lastBalanceResult: BalanceElevationSummary | null = null;
 
   // 各业务功能当前选中的期数槽位
   public activeEditSlot: SlotId | null = null;
@@ -91,8 +118,9 @@ export class AppSharedContext {
   public selectedGradingBaseSlot: SlotId | null = null;
   public selectedCadTinSlot: SlotId | null = null;
 
-  // 绑定至土方算量与多级放坡的 CAD 矢量实体 ID 与交互绘制状态
+  // 绑定至土方算量 ROI、横断面中心线与多级放坡轮廓的 CAD 矢量实体 ID
   public activeRoiEntityId: string | null = null;
+  public activeAlignmentEntityId: string | null = null;
   public activeGradingEntityId: string | null = null;
   public activeTool: EditorToolMode = 'orbit';
   public draftVertices: Array<[number, number, number]> = [];
@@ -109,7 +137,7 @@ export class AppSharedContext {
   }
 
   /**
-   * 标记当前工程存在未保存的修改并同步刷新标题栏星号提示
+   * 标记当前工程存在未保存修改并更新标题栏星号提示
    */
   public markProjectDirty(): void {
     if (!this.isProjectDirty) {
@@ -119,7 +147,7 @@ export class AppSharedContext {
   }
 
   /**
-   * 清除未保存脏标记（保存或新加载工程完毕后调用）
+   * 清除未保存脏标记（保存或加载工程完毕后调用）
    */
   public clearProjectDirty(): void {
     this.isProjectDirty = false;
@@ -127,7 +155,7 @@ export class AppSharedContext {
   }
 
   /**
-   * 同步刷新顶部栏工程名称与未保存标记
+   * 同步刷新顶部栏工程名称与窗口标题
    */
   public syncProjectHeaderBadge(): void {
     const nameEl = document.getElementById('hdr-project-name');
@@ -149,9 +177,12 @@ export class AppSharedContext {
   }
 
   /**
-   * 切换右侧上下文动态属性与任务检查器目标并立即刷新面板
+   * 切换右侧上下文动态属性与任务检查器目标并立即刷新面板与资源树选中态
    */
   public setInspectorTarget(target: InspectorTarget): void {
+    if (target.kind === 'earthwork_task' && target.subMode) {
+      this.activeEarthworkSubMode = target.subMode;
+    }
     this.inspectorTarget = target;
     this.notifyInspectorChanged();
     this.notifyExplorerChanged();
@@ -248,12 +279,28 @@ export class AppSharedContext {
     const idx = this.earthworkTasks.findIndex((t) => t.id === id);
     if (idx < 0) return;
     this.earthworkTasks.splice(idx, 1);
+    this.gridResultCache.delete(id);
+    this.sectionResultCache.delete(id);
     if (this.inspectorTarget.kind === 'earthwork_task' && this.inspectorTarget.taskId === id) {
-      this.inspectorTarget = { kind: 'earthwork_task', taskId: null };
+      this.inspectorTarget = {
+        kind: 'earthwork_task',
+        taskId: null,
+        subMode: this.activeEarthworkSubMode,
+      };
     }
     this.markProjectDirty();
     this.notifyExplorerChanged();
     this.notifyInspectorChanged();
+  }
+
+  /**
+   * 清空全部第二阶段算量内存缓存与三维视口叠加层（新建/打开/清空工程时调用）
+   */
+  public clearEarthworkAnalysisCaches(): void {
+    this.gridResultCache.clear();
+    this.sectionResultCache.clear();
+    this.lastBalanceResult = null;
+    this.viewport.clearAllEarthworkAnalysisOverlays();
   }
 
   public recomputeGlobalBounds(): {
@@ -295,7 +342,7 @@ export class AppSharedContext {
   }
 
   /**
-   * 同步刷新界面中全部动态存在的期数下拉框（兼容 Ribbon 内嵌控件与动态上下文检查器）
+   * 同步刷新全界面中所有期数下拉选择框（包含第二阶段四大算量面板共享与专用下拉框）
    */
   public syncAllPeriodSelectors(): void {
     const populateSelect = (
@@ -329,8 +376,8 @@ export class AppSharedContext {
     };
 
     populateSelect('sel-edit-period', this.activeEditSlot, '请先导入期数数据');
-    populateSelect('sel-ew-base-period', this.selectedEwBaseSlot, '请先导入至少两期数据');
-    populateSelect('sel-ew-target-period', this.selectedEwTargetSlot, '请先导入至少两期数据');
+    populateSelect('sel-ew-base-period', this.selectedEwBaseSlot, '请先导入原地面数据');
+    populateSelect('sel-ew-target-period', this.selectedEwTargetSlot, '请先导入对比期数据');
     populateSelect('sel-grading-base-period', this.selectedGradingBaseSlot, '请先导入原地面数据');
     populateSelect('sel-cad-tin-slot', this.selectedCadTinSlot, '无可用三角网');
     populateSelect('sel-conv-tin-slot', this.selectedCadTinSlot, '无可用三角网');

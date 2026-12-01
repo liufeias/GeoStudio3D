@@ -1,26 +1,34 @@
-//! GeoStudio 3D Tauri v2 桌面端后端宿主入口 (v3.0.0)
+//! GeoStudio 3D Tauri v2 桌面端后端宿主入口 (v3.1.0 — 第二阶段四大土方算量全量集成版)
 //!
-//! 健壮性与工程能力说明：
-//!   1. 【全链路 UTF-8 控制台日志与全局 Rust Panic 栈回溯】：
+//! 企业级健壮性与架构能力说明：
+//!   1. 【跨平台 UTF-8 零乱码日志与全局 Rust Panic 全栈回溯】：
 //!      - Windows 平台启动即锁定标准流为 `_O_TEXT` 并通过 Win32 `WriteConsoleW` / `WriteFile`
-//!        直写中文日志，彻底免疫 UCRT Debug 断言；
+//!        直写中文日志，彻底免疫 MSVC UCRT Debug 断言；
 //!      - 全局捕获 Rust Panic 与 C++20 崩溃/断言日志，同步汇聚至控制台与 `logs/geostudio3d.log`。
 //!   2. 【企业级 `.geoproj` 工程文件原子防损读写】：
-//!      - `cmd_save_project_file`：先将完整工程 JSON 写入同目录临时文件并调用 `sync_all()` 刷盘，
-//!        再以带备份回滚的原子替换逻辑覆盖目标 `.geoproj`，彻底防止断电或异常中断导致工程文件损坏；
-//!      - `cmd_read_project_file`：安全校验文件存在性与读取权限并返回完整 UTF-8 工程文本。
-//!   3. 【`.sjw` 双向无损读写与 AutoCAD 选区/删面/清网全套 IPC 命令】：
-//!      - 完整覆盖多期点云、八叉树、三角网、SJW 读写、视锥体窗选/窗交、批量删面、清网、
-//!        两期精确土方算量及多级放坡建模。
+//!      - `cmd_save_project_file` 先写同目录 `.tmp` 并强制 `sync_all()` 落盘，再通过 `.bak` 备份
+//!        原子替换目标 `.geoproj`，确保任意异常中断均不损毁已有工程文件。
+//!   3. 【第二阶段三大新增工程算量异步 IPC 命令】：
+//!      - `cmd_compute_earthwork_grid_cells`：后台线程池调用 C++20 方格网法算量引擎，输出汇总指标、
+//!        受容量保护的逐格明细及全部 Marching Squares 零填挖分界线段；
+//!      - `cmd_compute_earthwork_sections`：后台线程池调用 C++20 横断面法算量引擎，输出按里程升序
+//!        排列的逐桩号明细及原地面/设计面三维断面折线；
+//!      - `cmd_solve_balance_elevation`：后台线程池调用 C++20 零填挖平衡标高解析试算引擎，支持
+//!        任意凹凸 ROI、压实折算系数与目标净方量，毫秒级输出亚毫米精度平衡大地标高。
+//!   4. 【完整保留第一阶段及既有功能】：
+//!      - 任意多期点云、八叉树、分块三角网、`.sjw` 双向无损导入导出、AutoCAD 视锥体窗选/窗交、
+//!        批量删面/清网、统一 Undo/Redo、两期精确三棱柱算量与多级放坡建模。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod kernel_ffi;
 
 use kernel_ffi::{
-    GeoCameraQuery, GeoDatSummary, GeoEarthworkSummary, GeoGradingParams, GeoGradingSummary,
-    GeoKernelLib, GeoOctreeSummary, GeoRayHitResult, GeoSjwExportSummary, GeoSjwImportSummary,
-    GeoSlopeStageSpec, GeoStatus, GeoTinSummary, SafeGeoProject,
+    GeoBalanceElevationParams, GeoBalanceElevationSummary, GeoCameraQuery, GeoDatSummary,
+    GeoEarthworkSummary, GeoGradingParams, GeoGradingSummary, GeoGridEarthworkParams,
+    GeoKernelLib, GeoOctreeSummary, GeoRayHitResult, GeoSectionEarthworkParams,
+    GeoSjwExportSummary, GeoSjwImportSummary, GeoSlopeStageSpec, GeoStatus, GeoTinSummary,
+    GridEarthworkFullResult, SafeGeoProject, SectionEarthworkFullResult,
 };
 use serde::{Deserialize, Serialize};
 use std::backtrace::Backtrace;
@@ -384,11 +392,6 @@ struct GradingSummaryDto {
 // 3. `.geoproj` 工程文件原子防损持久化命令
 // ==============================================================================
 
-/// 原子防损写入 `.geoproj` 工程文件：
-///   1. 自动创建父目录；
-///   2. 写入同目录 `.tmp` 临时文件并强制 `sync_all()` 落盘；
-///   3. 若目标文件已存在，先重命名为 `.bak` 备份，成功替换后再删除 `.bak`，
-///      确保任意时刻磁盘上至少保留一份完整未损坏的工程文件。
 #[tauri::command]
 fn cmd_save_project_file(file_path: String, content: String) -> Result<u64, String> {
     let trimmed = file_path.trim();
@@ -434,7 +437,6 @@ fn cmd_save_project_file(file_path: String, content: String) -> Result<u64, Stri
     }
 
     if let Err(rename_err) = fs::rename(&tmp_path, &target_path) {
-        // 替换失败时立即自动恢复原工程文件，杜绝用户数据丢失
         if had_existing {
             let _ = fs::rename(&bak_path, &target_path);
         }
@@ -460,7 +462,6 @@ fn cmd_save_project_file(file_path: String, content: String) -> Result<u64, Stri
     Ok(bytes.len() as u64)
 }
 
-/// 读取 `.geoproj` UTF-8 工程文件全文（带清晰中文错误诊断）
 #[tauri::command]
 fn cmd_read_project_file(file_path: String) -> Result<String, String> {
     let trimmed = file_path.trim();
@@ -487,7 +488,7 @@ fn cmd_read_project_file(file_path: String) -> Result<String, String> {
 }
 
 // ==============================================================================
-// 4. Tauri 业务命令集
+// 4. Tauri 业务命令集（涵盖第一、二阶段全套几何与土方算量接口）
 // ==============================================================================
 
 #[tauri::command]
@@ -1183,6 +1184,171 @@ async fn cmd_compute_earthwork_grid(
     res
 }
 
+/// 第二阶段新增命令 1：国标方格网法高精度土方算量（支持旋转角、统一平场标高、逐格明细与零填挖线）
+#[tauri::command]
+async fn cmd_compute_earthwork_grid_cells(
+    state: State<'_, AppKernelState>,
+    period1_slot: i32,
+    period2_slot: i32,
+    roi_polygon: Vec<[f64; 3]>,
+    params: GeoGridEarthworkParams,
+    max_detail_cells: Option<u32>,
+) -> Result<GridEarthworkFullResult, String> {
+    let detail_cap = max_detail_cells.unwrap_or(20_000).clamp(1, 250_000);
+    app_log(
+        "INFO",
+        "GRID_EW",
+        &format!(
+            "开始方格网法土方算量: slot1={}, slot2={}, cell_size={}, rot_deg={}, uniform_z={}, roi_pts={}, detail_cap={}",
+            period1_slot,
+            period2_slot,
+            params.cell_size,
+            params.rotation_deg,
+            params.use_uniform_design_elevation,
+            roi_polygon.len(),
+            detail_cap
+        ),
+    );
+
+    let t0 = Instant::now();
+    let proj = Arc::clone(&state.project);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        proj.compute_earthwork_grid_cells(
+            period1_slot,
+            period2_slot,
+            &roi_polygon,
+            &params,
+            detail_cap,
+        )
+    })
+    .await
+    .map_err(|e| format!("方格网法后台任务调度异常: {}", e))?;
+
+    match &res {
+        Ok(r) => app_log(
+            "INFO",
+            "GRID_EW",
+            &format!(
+                "方格网法算量完成: {}x{} ({} 有效格, 回传 {} 格, 零线 {} 段) | 挖={:.2} m³, 填={:.2} m³, 耗时 {:.1} ms",
+                r.summary.grid_cols,
+                r.summary.grid_rows,
+                r.summary.valid_cell_count,
+                r.cells.len(),
+                r.zero_contours.len(),
+                r.summary.cut_volume_m3,
+                r.summary.fill_volume_m3,
+                t0.elapsed().as_secs_f64() * 1000.0
+            ),
+        ),
+        Err(e) => app_log("ERROR", "GRID_EW", &format!("方格网法算量失败: {}", e)),
+    }
+    res
+}
+
+/// 第二阶段新增命令 2：道路/河道/管沟线性工程横断面法土方算量（含逐桩号明细与三维断面折线）
+#[tauri::command]
+async fn cmd_compute_earthwork_sections(
+    state: State<'_, AppKernelState>,
+    period1_slot: i32,
+    period2_slot: i32,
+    alignment_polyline: Vec<[f64; 3]>,
+    params: GeoSectionEarthworkParams,
+) -> Result<SectionEarthworkFullResult, String> {
+    if alignment_polyline.len() < 2 {
+        return Err("横断面法中心线至少需要 2 个顶点，请先绘制并指定中心线".to_string());
+    }
+
+    app_log(
+        "INFO",
+        "SECTION_EW",
+        &format!(
+            "开始横断面法土方算量: slot1={}, slot2={}, align_pts={}, interval={}, L/R={}/{}, step={}, method={}",
+            period1_slot,
+            period2_slot,
+            alignment_polyline.len(),
+            params.station_interval,
+            params.left_width,
+            params.right_width,
+            params.sample_step,
+            params.volume_method
+        ),
+    );
+
+    let t0 = Instant::now();
+    let proj = Arc::clone(&state.project);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        proj.compute_earthwork_sections(period1_slot, period2_slot, &alignment_polyline, &params)
+    })
+    .await
+    .map_err(|e| format!("横断面法后台任务调度异常: {}", e))?;
+
+    match &res {
+        Ok(r) => app_log(
+            "INFO",
+            "SECTION_EW",
+            &format!(
+                "横断面法算量完成: {} 桩号 (总长 {:.2} m) | 挖={:.2} m³, 填={:.2} m³, 耗时 {:.1} ms",
+                r.summary.station_count,
+                r.summary.total_alignment_length_m,
+                r.summary.cut_volume_m3,
+                r.summary.fill_volume_m3,
+                t0.elapsed().as_secs_f64() * 1000.0
+            ),
+        ),
+        Err(e) => app_log("ERROR", "SECTION_EW", &format!("横断面法算量失败: {}", e)),
+    }
+    res
+}
+
+/// 第二阶段新增命令 3：场地平场土方零填挖平衡标高解析自动试算
+#[tauri::command]
+async fn cmd_solve_balance_elevation(
+    state: State<'_, AppKernelState>,
+    terrain_slot: i32,
+    roi_polygon: Vec<[f64; 3]>,
+    params: GeoBalanceElevationParams,
+) -> Result<GeoBalanceElevationSummary, String> {
+    app_log(
+        "INFO",
+        "BALANCE_Z",
+        &format!(
+            "开始土方平衡标高自动试算: slot={}, roi_pts={}, ratio={}, target_net={}, tol={}",
+            terrain_slot,
+            roi_polygon.len(),
+            params.cut_to_fill_ratio,
+            params.target_net_volume_m3,
+            params.elevation_tolerance_m
+        ),
+    );
+
+    let t0 = Instant::now();
+    let proj = Arc::clone(&state.project);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        proj.solve_balance_elevation(terrain_slot, &roi_polygon, &params)
+    })
+    .await
+    .map_err(|e| format!("平衡标高试算后台任务调度异常: {}", e))?;
+
+    match &res {
+        Ok(s) => app_log(
+            "INFO",
+            "BALANCE_Z",
+            &format!(
+                "平衡标高试算完成: H*={:.4} m (local={:.4} m), 挖={:.2} m³, 填={:.2} m³, 残差={:.4} m³, 迭代 {} 次, 耗时 {:.1} ms",
+                s.balanced_global_z,
+                s.balanced_local_z,
+                s.cut_volume_m3,
+                s.fill_volume_m3,
+                s.residual_volume_m3,
+                s.iterations,
+                t0.elapsed().as_secs_f64() * 1000.0
+            ),
+        ),
+        Err(e) => app_log("ERROR", "BALANCE_Z", &format!("平衡标高试算失败: {}", e)),
+    }
+    res
+}
+
 #[tauri::command]
 async fn cmd_compute_slope_grading(
     state: State<'_, AppKernelState>,
@@ -1282,7 +1448,7 @@ fn try_run_app() -> Result<(), String> {
     app_log(
         "INFO",
         "BOOT",
-        &format!("=== GeoStudio 3D v3.0 ({}) 工程化桌面架构启动 ===", mode_label),
+        &format!("=== GeoStudio 3D v3.1 ({}) 四大土方算量工程系统启动 ===", mode_label),
     );
 
     let kernel_lib = Arc::new(GeoKernelLib::load_auto(|msg| {
@@ -1392,6 +1558,9 @@ fn try_run_app() -> Result<(), String> {
             cmd_tin_get_history_state,
             cmd_compute_earthwork_exact,
             cmd_compute_earthwork_grid,
+            cmd_compute_earthwork_grid_cells,
+            cmd_compute_earthwork_sections,
+            cmd_solve_balance_elevation,
             cmd_compute_slope_grading,
         ])
         .run(tauri::generate_context!())

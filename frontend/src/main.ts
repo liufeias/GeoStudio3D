@@ -1,15 +1,15 @@
 /**
  * @file main.ts
- * @brief GeoStudio 3D v3.0 工程化四区架构总控装配与启动容错入口
+ * @brief GeoStudio 3D v3.1 工程化四区架构总控装配与启动容错入口（第二阶段四大土方算量全量集成）
  *
- * 模块化架构总览（高内聚、低耦合、零构造期回调重入）：
- *   1. `AppSharedContext` (`controllers/app_state.ts`)：工程级单一真相状态中心与全链路错误诊断总线；
+ * 模块化架构总览（高内聚、低耦合、严格三阶段零重入装配）：
+ *   1. `AppSharedContext` (`controllers/app_state.ts`)：工程级单一真相状态中心、算量缓存与全链路错误诊断总线；
  *   2. `ProjectExplorerController` (`controllers/project_explorer_controller.ts`)：左侧唯一工程资源树；
  *   3. `InspectorController` (`controllers/inspector_controller.ts`)：5 步流程 Ribbon、视口悬浮视图条与右侧上下文属性面板；
- *   4. `ProjectIoController` (`controllers/project_io_controller.ts`)：`.geoproj` 工程新建/打开/原子防损保存引擎；
+ *   4. `ProjectIoController` (`controllers/project_io_controller.ts`)：`.geoproj` v1.1 工程原子防损读写引擎；
  *   5. `PeriodController` (`controllers/period_controller.ts`)：多期 `.dat`/`.sjw` 读写与曲面拓扑修编；
- *   6. `CadController` (`controllers/cad_controller.ts`)：AutoCAD `SELECT`/`ERASE`/`OOPS`/`POINT`/`PLINE`/`3DPOLY`；
- *   7. `EarthworkGradingController` (`controllers/earthwork_grading_controller.ts`)：两期土方算量台账与多级放坡建模。
+ *   6. `CadController` (`controllers/cad_controller.ts`)：AutoCAD `SELECT`/`ERASE`/`OOPS`/`POINT`/`PLINE`/`3DPOLY` 与工程角色绑定；
+ *   7. `EarthworkGradingController` (`controllers/earthwork_grading_controller.ts`)：四大土方算量（三棱柱 / 方格网 / 横断面 / 平衡标高）与多级放坡建模。
  */
 
 import {
@@ -83,7 +83,7 @@ class GeoStudioApplication {
     this.ctx = new AppSharedContext(bridge, viewport);
 
     // =========================================================================
-    // 阶段 A：构建全部业务控制器实例（严格零构造期重入副作用）
+    // 阶段 A：构建全部业务控制器实例（严格零构造期回调重入副作用）
     // =========================================================================
 
     this.cadCtrl = new CadController(this.ctx, {
@@ -97,6 +97,7 @@ class GeoStudioApplication {
     this.periodCtrl = new PeriodController(this.ctx, {
       onMasterRtcInitialized: (midGlobalZ) => {
         this.cadCtrl.setUniformGlobalElevation(midGlobalZ);
+        this.ewGradingCtrl.syncSuggestedDesignElevation(midGlobalZ);
       },
       onCadTinSlotUpdated: (slot) => {
         this.cadCtrl.setTinSampleSlot(slot);
@@ -114,10 +115,18 @@ class GeoStudioApplication {
 
     this.ewGradingCtrl = new EarthworkGradingController(this.ctx, {
       getActiveRoiPolygon: () => this.cadCtrl.getActiveRoiPolygon(),
+      getActiveAlignmentPolyline: () => this.cadCtrl.getActiveAlignmentPolyline(),
       getActiveGradingPolygon: () => this.cadCtrl.getActiveGradingPolygon(),
       onStartManualGradingDraw: () => {
         this.cadCtrl.cancelDrawingOrSelectIfActive(true);
         this.periodCtrl.switchTool('grading-poly');
+      },
+      onStartDrawAlignment: () => {
+        this.inspectorCtrl.switchRibbonTab('cad', false);
+        this.cadCtrl.startCommandQuick('PLINE');
+        this.ctx.setStatus(
+          '请在视口绘制一条 PLINE 路线中心线（右键/回车结束），随后在左侧资源树选中它并点击“设中心线”'
+        );
       },
     });
 
@@ -130,6 +139,20 @@ class GeoStudioApplication {
       getGradingConfigSnapshot: () => this.ewGradingCtrl.getGradingConfigSnapshot(),
       applyGradingConfig: (cfg) => {
         this.ewGradingCtrl.applyGradingConfig(cfg);
+      },
+      getGridEarthworkConfigSnapshot: () => this.ewGradingCtrl.getGridEarthworkConfigSnapshot(),
+      applyGridEarthworkConfig: (cfg) => {
+        this.ewGradingCtrl.applyGridEarthworkConfig(cfg);
+      },
+      getSectionEarthworkConfigSnapshot: () =>
+        this.ewGradingCtrl.getSectionEarthworkConfigSnapshot(),
+      applySectionEarthworkConfig: (cfg) => {
+        this.ewGradingCtrl.applySectionEarthworkConfig(cfg);
+      },
+      getBalanceElevationConfigSnapshot: () =>
+        this.ewGradingCtrl.getBalanceElevationConfigSnapshot(),
+      applyBalanceElevationConfig: (cfg) => {
+        this.ewGradingCtrl.applyBalanceElevationConfig(cfg);
       },
       importSavedPeriodEntry: (entry) => this.periodCtrl.importSavedPeriodEntry(entry),
       clearAllPeriodsAndWorkspace: async () => {
@@ -162,7 +185,11 @@ class GeoStudioApplication {
       },
       onOpenNewEarthworkTask: () => {
         this.inspectorCtrl.switchRibbonTab('earthwork', false);
-        this.ctx.setInspectorTarget({ kind: 'earthwork_task', taskId: null });
+        this.ctx.setInspectorTarget({
+          kind: 'earthwork_task',
+          taskId: null,
+          subMode: this.ctx.activeEarthworkSubMode,
+        });
       },
       onOpenNewGradingTask: () => {
         this.inspectorCtrl.switchRibbonTab('grading', false);
@@ -207,6 +234,9 @@ class GeoStudioApplication {
       onToggleCadRoi: (id) => {
         this.cadCtrl.toggleEntityAsEarthworkRoi(id);
       },
+      onToggleCadAlignment: (id) => {
+        this.cadCtrl.toggleEntityAsAlignment(id);
+      },
       onToggleCadGradingContour: (id) => {
         this.cadCtrl.toggleEntityAsGradingContour(id);
       },
@@ -218,6 +248,9 @@ class GeoStudioApplication {
       },
       onSampleCadVertexFromTin: (entityId, idx) =>
         this.cadCtrl.sampleEntityVertexFromTin(entityId, idx),
+      onSwitchEarthworkSubMode: (mode) => {
+        this.ewGradingCtrl.switchEarthworkSubMode(mode);
+      },
       onDisplayHistoricalEarthworkTask: (taskId) => {
         this.ewGradingCtrl.displayHistoricalEarthworkTask(taskId);
       },
@@ -253,17 +286,16 @@ class GeoStudioApplication {
     this.inspectorCtrl.renderInspector();
     this.startHudMonitor();
 
-    // 确保布局完全稳定后执行一次视口尺寸重算
     window.requestAnimationFrame(() => {
       this.ctx.viewport.handleResize();
     });
 
     this.ctx.setStatus(
-      `系统就绪 (${bridge.backendName}) — 中键平移 | 右键拖拽/Shift+中键旋转 | 左键选择或执行当前命令`
+      `系统就绪 (${bridge.backendName}) — 支持三棱柱 / 方格网 / 横断面 / 零填挖平衡标高四大土方算量引擎`
     );
     frontendLogger.info(
       'APP',
-      () => `GeoStudio 3D v3.0 工程化四区架构启动完毕 | 后端: ${bridge.backendName}`
+      () => `GeoStudio 3D v3.1 四大算量引擎架构启动完毕 | 后端: ${bridge.backendName}`
     );
   }
 

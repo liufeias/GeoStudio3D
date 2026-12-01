@@ -1,30 +1,30 @@
-//! 空间几何内核 `GeoKernelCore` 动态库 FFI 安全封装层 (v2.5.0)
+//! 空间几何内核 `GeoKernelCore` 动态库 FFI 安全封装层 (v2.6.1)
 //!
 //! 企业级健壮性与架构规范：
-//!   1. 【逐字节严格 ABI 对齐】：
+//!   1. 【逐字节严格 ABI 对齐与零警告编译】：
 //!      - 全部 `#[repr(C)]` 结构体字段顺序、类型及内存对齐方式与 `include/geo_kernel/geo_kernel_c_api.h`
-//!        (v2.5.0) 保持 100% 严格一致，覆盖 `.dat` 点云、`.sjw` 三角网双向无损读写、视锥体三角形窗选/窗交、
-//!        批量删面、清网以及支持最后一级自动延长至原地面相交的多级放坡参数。
+//!        (v2.6.0) 100% 严格一致，完整覆盖第二阶段三大算量引擎（方格网法、横断面法、平衡标高试算）；
+//!      - 对由 C++20 跨语言 FFI 构造的 `GeoStatus` 变体及用于启动期 ABI 完整性校验的预留符号指针
+//!        标注精确的 `#[allow(dead_code)]`，并实现标准 `fmt::Display` 人类可读中文状态说明，
+//!        实现 Rust 宿主工程零编译警告。
 //!   2. 【同级目录精确装载策略】：
 //!      - 仅从当前主程序可执行文件所在的同级目录加载核心动态链接库（Windows: `GeoKernelCore.dll`，
-//!        macOS: `libGeoKernelCore.dylib`，Linux: `libGeoKernelCore.so`），杜绝跨目录误加载旧版动态库。
-//!   3. 【全链路诊断桥接】：
-//!      - 绑定 `geo_set_log_callback` 与 `geo_install_crash_diagnostics`，将 C++20 几何内核的
-//!        运行日志、Debug CRT 断言拦截与 SEH 崩溃栈回溯统一汇聚至 Rust 宿主控制台与持久化日志文件。
-//!   4. 【安全 RAII 资源管理与两段式缓冲区协议】：
-//!      - `SafeGeoProject` 实现 `Send + Sync + Drop`，析构时自动释放全部原生 C++20 内存；
-//!      - 对变长输出（活跃槽位、八叉树数据包、三角网瓦片包、框选三角形 ID、高亮三维坐标）统一采用
-//!        安全的两段式容量探测协议，杜绝跨语言缓冲区溢出。
+//!        macOS: `libGeoKernelCore.dylib`，Linux: `libGeoKernelCore.so`），杜绝误载旧版系统库。
+//!   3. 【安全两段式缓冲区探测与内存保护】：
+//!      - 对方格网逐格明细、零填挖分界线、横断面逐桩号明细与三维断面折线统一采用两段式容量探测协议，
+//!        在确保汇总数值 100% 为全量精确值的前提下防止超大规模网格引起 IPC 序列化卡顿。
 
 use libloading::{Library, Symbol};
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
+use std::fmt;
 use std::os::raw::{c_char, c_void};
 use std::ptr;
 use std::sync::Arc;
 
-/// 内核执行状态码枚举（与 C ABI `GeoStatus` 数值严格一一对应）
+/// 内核执行状态码枚举（与 C ABI `GeoStatus` 数值严格一一对应；变体由 C++20 动态库通过 FFI 构造）
 #[repr(C)]
+#[allow(dead_code)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum GeoStatus {
     Ok = 0,
@@ -40,7 +40,25 @@ pub enum GeoStatus {
     InternalError = 99,
 }
 
-/// `.dat` 点云导入解析参数（与 C ABI `GeoDatLoadParams` 对齐）
+impl fmt::Display for GeoStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let desc = match self {
+            GeoStatus::Ok => "操作成功 (OK)",
+            GeoStatus::InvalidArgument => "参数非法 (InvalidArgument)",
+            GeoStatus::FileNotFound => "文件不存在 (FileNotFound)",
+            GeoStatus::FileOpenFailed => "文件打开失败 (FileOpenFailed)",
+            GeoStatus::EmptyDataset => "数据集为空 (EmptyDataset)",
+            GeoStatus::ParseFormatError => "数据解析格式错误 (ParseFormatError)",
+            GeoStatus::OutOfMemory => "内存分配不足 (OutOfMemory)",
+            GeoStatus::TopologyDegeneracy => "几何拓扑退化 (TopologyDegeneracy)",
+            GeoStatus::Cancelled => "操作已取消 (Cancelled)",
+            GeoStatus::TileNotFound => "目标瓦片或坐标点超出覆盖范围 (TileNotFound)",
+            GeoStatus::InternalError => "内核内部异常 (InternalError)",
+        };
+        write!(f, "{}", desc)
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct GeoDatLoadParams {
@@ -52,7 +70,6 @@ pub struct GeoDatLoadParams {
     pub filter_zero_coordinates: bool,
 }
 
-/// `.dat` 点云导入结果统计摘要（与 C ABI `GeoDatSummary` 对齐）
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,7 +89,6 @@ pub struct GeoDatSummary {
     pub local_max: [f64; 3],
 }
 
-/// 点云多级 LOD 八叉树构建参数
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct GeoOctreeParams {
@@ -82,7 +98,6 @@ pub struct GeoOctreeParams {
     pub thread_count: u32,
 }
 
-/// 点云八叉树构建统计摘要
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,7 +109,6 @@ pub struct GeoOctreeSummary {
     pub elapsed_seconds: f64,
 }
 
-/// 空间分块 Delaunay 三角网构建参数
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct GeoTinParams {
@@ -103,7 +117,6 @@ pub struct GeoTinParams {
     pub max_edge_length: f64,
 }
 
-/// 空间分块 Delaunay 三角网构建统计摘要
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,7 +130,6 @@ pub struct GeoTinSummary {
     pub elapsed_seconds: f64,
 }
 
-/// `.sjw` 测绘三角网无损导入结果摘要（与 C ABI `GeoSjwImportSummary` 严格对齐）
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -136,7 +148,6 @@ pub struct GeoSjwImportSummary {
     pub local_max: [f64; 3],
 }
 
-/// `.sjw` 测绘三角网无损导出结果摘要（与 C ABI `GeoSjwExportSummary` 严格对齐）
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,7 +158,6 @@ pub struct GeoSjwExportSummary {
     pub elapsed_seconds: f64,
 }
 
-/// 八叉树视锥体 LOD 查询相机参数
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct GeoCameraQuery {
@@ -160,7 +170,6 @@ pub struct GeoCameraQuery {
     pub enable_frustum_culling: bool,
 }
 
-/// 三维射线拾取三角网结果结构体
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,7 +182,6 @@ pub struct GeoRayHitResult {
     pub hit_local_pos: [f64; 3],
 }
 
-/// 两期三角网土方算量结果摘要
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -191,7 +199,220 @@ pub struct GeoEarthworkSummary {
     pub elapsed_seconds: f64,
 }
 
-/// 单级放坡与马道配置结构体
+// ------------------------------------------------------------------------------
+// 第二阶段新增：方格网法、横断面法与土方平衡标高试算 FFI 结构体
+// ------------------------------------------------------------------------------
+
+fn default_zero_u32() -> u32 {
+    0
+}
+
+fn default_grid_cell_size() -> f64 {
+    10.0
+}
+
+fn default_section_interval() -> f64 {
+    20.0
+}
+
+fn default_section_width() -> f64 {
+    30.0
+}
+
+fn default_section_step() -> f64 {
+    1.0
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn default_balance_ratio() -> f64 {
+    1.0
+}
+
+fn default_balance_tol() -> f64 {
+    1e-4
+}
+
+fn default_balance_max_iter() -> u32 {
+    64
+}
+
+/// 方格网法土方算量参数（与 C ABI `GeoGridEarthworkParams` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoGridEarthworkParams {
+    #[serde(default = "default_grid_cell_size")]
+    pub cell_size: f64,
+    #[serde(default)]
+    pub rotation_deg: f64,
+    #[serde(default)]
+    pub use_custom_origin: bool,
+    #[serde(default)]
+    pub origin_local_x: f64,
+    #[serde(default)]
+    pub origin_local_y: f64,
+    #[serde(default)]
+    pub use_uniform_design_elevation: bool,
+    #[serde(default)]
+    pub design_elevation_local_z: f64,
+    #[serde(default = "default_zero_u32")]
+    pub thread_count: u32,
+}
+
+/// 单个方格网单元格工程明细（与 C ABI `GeoGridCellDetail` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoGridCellDetail {
+    pub col: i32,
+    pub row: i32,
+    pub center_local_x: f64,
+    pub center_local_y: f64,
+    pub corner_x: [f64; 4],
+    pub corner_y: [f64; 4],
+    pub orig_z: [f64; 4],
+    pub design_z: [f64; 4],
+    pub delta_z: [f64; 4],
+    pub valid_corner_mask: u8,
+    pub is_partial_cell: bool,
+    pub cut_volume_m3: f64,
+    pub fill_volume_m3: f64,
+    pub cut_area_m2: f64,
+    pub fill_area_m2: f64,
+}
+
+/// 方格网法土方算量汇总摘要（与 C ABI `GeoGridEarthworkSummary` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoGridEarthworkSummary {
+    pub cut_volume_m3: f64,
+    pub fill_volume_m3: f64,
+    pub net_volume_m3: f64,
+    pub total_area_m2: f64,
+    pub cut_area_m2: f64,
+    pub fill_area_m2: f64,
+    pub zero_area_m2: f64,
+    pub max_cut_depth_m: f64,
+    pub max_fill_height_m: f64,
+    pub cell_size: f64,
+    pub rotation_deg: f64,
+    pub origin_local_x: f64,
+    pub origin_local_y: f64,
+    pub grid_cols: u32,
+    pub grid_rows: u32,
+    pub valid_cell_count: u32,
+    pub full_cell_count: u32,
+    pub partial_cell_count: u32,
+    pub zero_contour_segment_count: u32,
+    pub elapsed_seconds: f64,
+}
+
+/// 横断面法土方算量参数（与 C ABI `GeoSectionEarthworkParams` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoSectionEarthworkParams {
+    #[serde(default)]
+    pub start_mileage: f64,
+    #[serde(default = "default_section_interval")]
+    pub station_interval: f64,
+    #[serde(default = "default_true_bool")]
+    pub include_alignment_vertices: bool,
+    #[serde(default = "default_section_width")]
+    pub left_width: f64,
+    #[serde(default = "default_section_width")]
+    pub right_width: f64,
+    #[serde(default = "default_section_step")]
+    pub sample_step: f64,
+    #[serde(default)]
+    pub use_uniform_design_elevation: bool,
+    #[serde(default)]
+    pub design_elevation_local_z: f64,
+    #[serde(default)]
+    pub volume_method: i32,
+    #[serde(default = "default_zero_u32")]
+    pub thread_count: u32,
+}
+
+/// 单个里程桩号横断面摘要（与 C ABI `GeoSectionStationSummary` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoSectionStationSummary {
+    pub station_index: u32,
+    pub mileage_m: f64,
+    pub center_local_pos: [f64; 3],
+    pub dir_right_x: f64,
+    pub dir_right_y: f64,
+    pub center_orig_z: f64,
+    pub center_design_z: f64,
+    pub center_valid: bool,
+    pub cut_area_m2: f64,
+    pub fill_area_m2: f64,
+    pub segment_cut_volume_m3: f64,
+    pub segment_fill_volume_m3: f64,
+    pub valid_width_m: f64,
+    pub profile_point_count: u32,
+}
+
+/// 横断面法土方算量总摘要（与 C ABI `GeoSectionEarthworkSummary` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoSectionEarthworkSummary {
+    pub cut_volume_m3: f64,
+    pub fill_volume_m3: f64,
+    pub net_volume_m3: f64,
+    pub total_alignment_length_m: f64,
+    pub station_count: u32,
+    pub volume_method: i32,
+    pub elapsed_seconds: f64,
+}
+
+/// 土方零填挖平衡标高试算参数（与 C ABI `GeoBalanceElevationParams` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoBalanceElevationParams {
+    #[serde(default = "default_balance_ratio")]
+    pub cut_to_fill_ratio: f64,
+    #[serde(default)]
+    pub target_net_volume_m3: f64,
+    #[serde(default = "default_balance_tol")]
+    pub elevation_tolerance_m: f64,
+    #[serde(default = "default_balance_max_iter")]
+    pub max_iterations: u32,
+    #[serde(default = "default_zero_u32")]
+    pub thread_count: u32,
+}
+
+/// 土方零填挖平衡标高试算结果摘要（与 C ABI `GeoBalanceElevationSummary` 逐字节对齐）
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoBalanceElevationSummary {
+    pub balanced_local_z: f64,
+    pub balanced_global_z: f64,
+    pub cut_volume_m3: f64,
+    pub fill_volume_m3: f64,
+    pub effective_fill_from_cut_m3: f64,
+    pub residual_volume_m3: f64,
+    pub total_area_m2: f64,
+    pub cut_area_m2: f64,
+    pub fill_area_m2: f64,
+    pub zero_area_m2: f64,
+    pub min_terrain_global_z: f64,
+    pub max_terrain_global_z: f64,
+    pub mean_terrain_global_z: f64,
+    pub iterations: u32,
+    pub converged: bool,
+    pub elapsed_seconds: f64,
+}
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -210,7 +431,6 @@ fn default_max_extension_height() -> f64 {
     500.0
 }
 
-/// 多级放坡整体设计参数结构体（含最后一级边坡自动延长至原地面相交选项）
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -229,7 +449,6 @@ pub struct GeoGradingParams {
     pub output_tile_size: f64,
 }
 
-/// 多级放坡计算结果摘要
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -257,7 +476,39 @@ pub type GeoLogCallback = Option<
     ),
 >;
 
-/// 动态加载的 C++20 空间几何内核完整 C ABI 函数指针表
+/// 供 Tauri 命令返回的完整方格网法算量结果载荷
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GridEarthworkFullResult {
+    pub summary: GeoGridEarthworkSummary,
+    pub cells: Vec<GeoGridCellDetail>,
+    pub cells_truncated: bool,
+    pub zero_contours: Vec<[f64; 6]>,
+}
+
+/// 单个里程桩号含三维断面折线的完整输出记录
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SectionStationFullRecord {
+    #[serde(flatten)]
+    pub summary: GeoSectionStationSummary,
+    pub orig_profile_3d: Vec<[f64; 3]>,
+    pub design_profile_3d: Vec<[f64; 3]>,
+}
+
+/// 供 Tauri 命令返回的完整横断面法算量结果载荷
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SectionEarthworkFullResult {
+    pub summary: GeoSectionEarthworkSummary,
+    pub stations: Vec<SectionStationFullRecord>,
+}
+
+/// 动态加载的 C++20 空间几何内核完整 C ABI 函数指针表 (v2.6.0)
+///
+/// 注：表内保存全部 v2.6.0 标准 C ABI 符号并在启动期强校验绑定，
+/// 部分供后续阶段（如 DXF/Excel 导出与 RTC 查询）或默认构造使用的契约符号标记 `#[allow(dead_code)]`。
+#[allow(dead_code)]
 pub struct GeoKernelLib {
     _lib: Library,
     pub geo_get_last_error: unsafe extern "C" fn() -> *const c_char,
@@ -406,6 +657,58 @@ pub struct GeoKernelLib {
         u32,
         *mut GeoEarthworkSummary,
     ) -> GeoStatus,
+    // 第二阶段新增 10 个核心算量符号
+    pub geo_default_grid_earthwork_params: unsafe extern "C" fn() -> GeoGridEarthworkParams,
+    pub geo_project_compute_earthwork_grid_cells: unsafe extern "C" fn(
+        GeoProjectHandle,
+        i32,
+        i32,
+        *const f64,
+        u32,
+        *const GeoGridEarthworkParams,
+        *mut GeoGridEarthworkSummary,
+    ) -> GeoStatus,
+    pub geo_project_get_last_grid_earthwork_cells: unsafe extern "C" fn(
+        GeoProjectHandle,
+        *mut GeoGridCellDetail,
+        u32,
+        *mut u32,
+    ) -> GeoStatus,
+    pub geo_project_get_last_grid_earthwork_zero_contours:
+        unsafe extern "C" fn(GeoProjectHandle, *mut f64, u32, *mut u32) -> GeoStatus,
+    pub geo_default_section_earthwork_params: unsafe extern "C" fn() -> GeoSectionEarthworkParams,
+    pub geo_project_compute_earthwork_sections: unsafe extern "C" fn(
+        GeoProjectHandle,
+        i32,
+        i32,
+        *const f64,
+        u32,
+        *const GeoSectionEarthworkParams,
+        *mut GeoSectionEarthworkSummary,
+    ) -> GeoStatus,
+    pub geo_project_get_last_section_stations: unsafe extern "C" fn(
+        GeoProjectHandle,
+        *mut GeoSectionStationSummary,
+        u32,
+        *mut u32,
+    ) -> GeoStatus,
+    pub geo_project_get_last_section_profile_xyz: unsafe extern "C" fn(
+        GeoProjectHandle,
+        u32,
+        *mut f64,
+        *mut f64,
+        u32,
+        *mut u32,
+    ) -> GeoStatus,
+    pub geo_default_balance_elevation_params: unsafe extern "C" fn() -> GeoBalanceElevationParams,
+    pub geo_project_solve_balance_elevation: unsafe extern "C" fn(
+        GeoProjectHandle,
+        i32,
+        *const f64,
+        u32,
+        *const GeoBalanceElevationParams,
+        *mut GeoBalanceElevationSummary,
+    ) -> GeoStatus,
     pub geo_project_compute_slope_grading: unsafe extern "C" fn(
         GeoProjectHandle,
         i32,
@@ -422,7 +725,7 @@ pub struct GeoKernelLib {
 }
 
 impl GeoKernelLib {
-    /// 严格从当前可执行文件同级目录装载核心动态链接库并绑定全部 ABI 符号
+    /// 严格从当前可执行文件同级目录装载核心动态链接库并绑定全部 v2.6.0 ABI 符号
     pub fn load_auto<F>(mut log_fn: F) -> Result<Self, String>
     where
         F: FnMut(&str),
@@ -463,9 +766,9 @@ impl GeoKernelLib {
             )
         })?;
 
-        log_fn("核心动态库装载成功，开始绑定全部 v2.5.0 C ABI 符号...");
+        log_fn("核心动态库装载成功，开始绑定全部 v2.6.0 C ABI 符号...");
         let bound = unsafe { Self::bind_symbols(lib)? };
-        log_fn("C++20 核心动态库全部 ABI 符号绑定完成");
+        log_fn("C++20 核心动态库全部 v2.6.0 ABI 符号绑定完成");
         Ok(bound)
     }
 
@@ -761,6 +1064,86 @@ impl GeoKernelLib {
                     *mut GeoEarthworkSummary,
                 ) -> GeoStatus
             ),
+            geo_default_grid_earthwork_params: load_sym!(
+                geo_default_grid_earthwork_params,
+                unsafe extern "C" fn() -> GeoGridEarthworkParams
+            ),
+            geo_project_compute_earthwork_grid_cells: load_sym!(
+                geo_project_compute_earthwork_grid_cells,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    i32,
+                    i32,
+                    *const f64,
+                    u32,
+                    *const GeoGridEarthworkParams,
+                    *mut GeoGridEarthworkSummary,
+                ) -> GeoStatus
+            ),
+            geo_project_get_last_grid_earthwork_cells: load_sym!(
+                geo_project_get_last_grid_earthwork_cells,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    *mut GeoGridCellDetail,
+                    u32,
+                    *mut u32,
+                ) -> GeoStatus
+            ),
+            geo_project_get_last_grid_earthwork_zero_contours: load_sym!(
+                geo_project_get_last_grid_earthwork_zero_contours,
+                unsafe extern "C" fn(GeoProjectHandle, *mut f64, u32, *mut u32) -> GeoStatus
+            ),
+            geo_default_section_earthwork_params: load_sym!(
+                geo_default_section_earthwork_params,
+                unsafe extern "C" fn() -> GeoSectionEarthworkParams
+            ),
+            geo_project_compute_earthwork_sections: load_sym!(
+                geo_project_compute_earthwork_sections,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    i32,
+                    i32,
+                    *const f64,
+                    u32,
+                    *const GeoSectionEarthworkParams,
+                    *mut GeoSectionEarthworkSummary,
+                ) -> GeoStatus
+            ),
+            geo_project_get_last_section_stations: load_sym!(
+                geo_project_get_last_section_stations,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    *mut GeoSectionStationSummary,
+                    u32,
+                    *mut u32,
+                ) -> GeoStatus
+            ),
+            geo_project_get_last_section_profile_xyz: load_sym!(
+                geo_project_get_last_section_profile_xyz,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    u32,
+                    *mut f64,
+                    *mut f64,
+                    u32,
+                    *mut u32,
+                ) -> GeoStatus
+            ),
+            geo_default_balance_elevation_params: load_sym!(
+                geo_default_balance_elevation_params,
+                unsafe extern "C" fn() -> GeoBalanceElevationParams
+            ),
+            geo_project_solve_balance_elevation: load_sym!(
+                geo_project_solve_balance_elevation,
+                unsafe extern "C" fn(
+                    GeoProjectHandle,
+                    i32,
+                    *const f64,
+                    u32,
+                    *const GeoBalanceElevationParams,
+                    *mut GeoBalanceElevationSummary,
+                ) -> GeoStatus
+            ),
             geo_project_compute_slope_grading: load_sym!(
                 geo_project_compute_slope_grading,
                 unsafe extern "C" fn(
@@ -811,7 +1194,7 @@ impl GeoKernelLib {
         if st == GeoStatus::Ok {
             Ok(())
         } else {
-            Err(format!("{} (状态码: {:?})", self.last_error_string(), st))
+            Err(format!("{} [状态: {}]", self.last_error_string(), st))
         }
     }
 }
@@ -872,6 +1255,22 @@ impl SafeGeoProject {
         Ok(ids)
     }
 
+    /// 获取工程级全局统一主 RTC 坐标原点（若尚未导入任何期数则返回 None）
+    #[allow(dead_code)]
+    pub fn get_master_rtc(&self) -> Result<Option<[f64; 3]>, String> {
+        let mut origin = [0.0f64; 3];
+        let mut initialized = false;
+        let st = unsafe {
+            (self.lib.geo_project_get_master_rtc)(
+                self.handle,
+                origin.as_mut_ptr(),
+                &mut initialized,
+            )
+        };
+        self.lib.check_status(st)?;
+        Ok(if initialized { Some(origin) } else { None })
+    }
+
     pub fn load_dat(
         &self,
         slot: i32,
@@ -897,7 +1296,6 @@ impl SafeGeoProject {
         Ok(summary)
     }
 
-    /// 无损导入标准 `.sjw` 三角网文件到指定期数槽位
     pub fn load_sjw(
         &self,
         slot: i32,
@@ -919,7 +1317,6 @@ impl SafeGeoProject {
         Ok(summary)
     }
 
-    /// 将指定槽位的当前三角网无损导出为标准 `.sjw` 文本文件
     pub fn export_sjw(
         &self,
         slot: i32,
@@ -939,7 +1336,6 @@ impl SafeGeoProject {
         Ok(summary)
     }
 
-    /// AutoCAD 窗选/窗交四平面视锥体三角形快速查询（两段式安全内存探测）
     pub fn select_tin_triangles_frustum(
         &self,
         slot: i32,
@@ -982,7 +1378,6 @@ impl SafeGeoProject {
         Ok(ids)
     }
 
-    /// 提取选中三角形集合的扁平局部三维坐标（每三角形 9 个 f64，供前端高精度高亮叠加）
     pub fn get_tin_triangles_xyz(
         &self,
         slot: i32,
@@ -1027,7 +1422,6 @@ impl SafeGeoProject {
         Ok(out_xyz)
     }
 
-    /// 批量删除指定三角形集合（自动记录可逆 Undo 快照）
     pub fn tin_delete_triangles(&self, slot: i32, triangle_ids: &[u32]) -> Result<u32, String> {
         if triangle_ids.is_empty() {
             return Ok(0);
@@ -1046,10 +1440,242 @@ impl SafeGeoProject {
         Ok(deleted_count)
     }
 
-    /// 删除/清空指定槽位的整幅三角网（保留点云，并支持 Ctrl+Z 撤销恢复）
     pub fn tin_clear(&self, slot: i32) -> Result<(), String> {
         let st = unsafe { (self.lib.geo_project_tin_clear)(self.handle, slot) };
         self.lib.check_status(st)
+    }
+
+    /// 执行标准方格网法土方算量并安全提取逐格明细（受 max_detail_cells 保护防 IPC 爆栈）与零填挖分界线
+    pub fn compute_earthwork_grid_cells(
+        &self,
+        period1_slot: i32,
+        period2_slot: i32,
+        roi_polygon: &[[f64; 3]],
+        params: &GeoGridEarthworkParams,
+        max_detail_cells: u32,
+    ) -> Result<GridEarthworkFullResult, String> {
+        let flat_roi: Vec<f64> = roi_polygon.iter().flat_map(|p| p.iter().copied()).collect();
+        let roi_ptr = if flat_roi.is_empty() {
+            ptr::null()
+        } else {
+            flat_roi.as_ptr()
+        };
+
+        let mut summary = GeoGridEarthworkSummary::default();
+        let st = unsafe {
+            (self.lib.geo_project_compute_earthwork_grid_cells)(
+                self.handle,
+                period1_slot,
+                period2_slot,
+                roi_ptr,
+                roi_polygon.len() as u32,
+                params,
+                &mut summary,
+            )
+        };
+        self.lib.check_status(st)?;
+
+        // 两段式读取逐格明细（对超大网格安全截断回传，汇总数据仍保持全量精确值）
+        let mut total_cells: u32 = 0;
+        let st_c1 = unsafe {
+            (self.lib.geo_project_get_last_grid_earthwork_cells)(
+                self.handle,
+                ptr::null_mut(),
+                0,
+                &mut total_cells,
+            )
+        };
+        self.lib.check_status(st_c1)?;
+
+        let fetch_cells = total_cells.min(max_detail_cells.max(1));
+        let cells_truncated = total_cells > fetch_cells;
+        let mut cells = vec![GeoGridCellDetail::default(); fetch_cells as usize];
+        if fetch_cells > 0 {
+            let mut copied: u32 = 0;
+            let st_c2 = unsafe {
+                (self.lib.geo_project_get_last_grid_earthwork_cells)(
+                    self.handle,
+                    cells.as_mut_ptr(),
+                    fetch_cells,
+                    &mut copied,
+                )
+            };
+            self.lib.check_status(st_c2)?;
+            cells.truncate(copied as usize);
+        }
+
+        // 两段式读取零填挖分界线段
+        let mut total_segs: u32 = 0;
+        let st_z1 = unsafe {
+            (self.lib.geo_project_get_last_grid_earthwork_zero_contours)(
+                self.handle,
+                ptr::null_mut(),
+                0,
+                &mut total_segs,
+            )
+        };
+        self.lib.check_status(st_z1)?;
+
+        let fetch_segs = total_segs.min(100_000);
+        let mut zero_contours: Vec<[f64; 6]> = Vec::with_capacity(fetch_segs as usize);
+        if fetch_segs > 0 {
+            let mut flat_segs = vec![0.0f64; (fetch_segs as usize) * 6];
+            let mut copied_segs: u32 = 0;
+            let st_z2 = unsafe {
+                (self.lib.geo_project_get_last_grid_earthwork_zero_contours)(
+                    self.handle,
+                    flat_segs.as_mut_ptr(),
+                    fetch_segs,
+                    &mut copied_segs,
+                )
+            };
+            self.lib.check_status(st_z2)?;
+            for i in 0..(copied_segs as usize) {
+                let b = i * 6;
+                zero_contours.push([
+                    flat_segs[b],
+                    flat_segs[b + 1],
+                    flat_segs[b + 2],
+                    flat_segs[b + 3],
+                    flat_segs[b + 4],
+                    flat_segs[b + 5],
+                ]);
+            }
+        }
+
+        Ok(GridEarthworkFullResult {
+            summary,
+            cells,
+            cells_truncated,
+            zero_contours,
+        })
+    }
+
+    /// 执行线性工程横断面法土方算量并提取全部逐桩号明细与三维断面折线
+    pub fn compute_earthwork_sections(
+        &self,
+        period1_slot: i32,
+        period2_slot: i32,
+        alignment: &[[f64; 3]],
+        params: &GeoSectionEarthworkParams,
+    ) -> Result<SectionEarthworkFullResult, String> {
+        let flat_align: Vec<f64> = alignment.iter().flat_map(|p| p.iter().copied()).collect();
+        let mut summary = GeoSectionEarthworkSummary::default();
+        let st = unsafe {
+            (self.lib.geo_project_compute_earthwork_sections)(
+                self.handle,
+                period1_slot,
+                period2_slot,
+                flat_align.as_ptr(),
+                alignment.len() as u32,
+                params,
+                &mut summary,
+            )
+        };
+        self.lib.check_status(st)?;
+
+        // 读取全部桩号摘要列表
+        let mut total_st: u32 = 0;
+        let st_s1 = unsafe {
+            (self.lib.geo_project_get_last_section_stations)(
+                self.handle,
+                ptr::null_mut(),
+                0,
+                &mut total_st,
+            )
+        };
+        self.lib.check_status(st_s1)?;
+
+        let mut raw_stations = vec![GeoSectionStationSummary::default(); total_st as usize];
+        if total_st > 0 {
+            let mut copied: u32 = 0;
+            let st_s2 = unsafe {
+                (self.lib.geo_project_get_last_section_stations)(
+                    self.handle,
+                    raw_stations.as_mut_ptr(),
+                    total_st,
+                    &mut copied,
+                )
+            };
+            self.lib.check_status(st_s2)?;
+            raw_stations.truncate(copied as usize);
+        }
+
+        // 逐桩号提取原地面与设计面三维断面折线（超过 2000 桩时自动抽稀抽取三维线以防前端卡顿）
+        let profile_stride: usize = if raw_stations.len() > 2000 {
+            (raw_stations.len() + 1999) / 2000
+        } else {
+            1
+        };
+
+        let mut stations = Vec::with_capacity(raw_stations.len());
+        for (idx, st_sum) in raw_stations.into_iter().enumerate() {
+            let mut orig_profile_3d = Vec::new();
+            let mut design_profile_3d = Vec::new();
+
+            if st_sum.profile_point_count > 0 && (idx % profile_stride == 0) {
+                let pt_cnt = st_sum.profile_point_count as usize;
+                let mut flat_orig = vec![0.0f64; pt_cnt * 3];
+                let mut flat_design = vec![0.0f64; pt_cnt * 3];
+                let mut copied_pts: u32 = 0;
+                let st_p = unsafe {
+                    (self.lib.geo_project_get_last_section_profile_xyz)(
+                        self.handle,
+                        st_sum.station_index,
+                        flat_orig.as_mut_ptr(),
+                        flat_design.as_mut_ptr(),
+                        st_sum.profile_point_count,
+                        &mut copied_pts,
+                    )
+                };
+                if st_p == GeoStatus::Ok {
+                    orig_profile_3d.reserve(copied_pts as usize);
+                    design_profile_3d.reserve(copied_pts as usize);
+                    for k in 0..(copied_pts as usize) {
+                        let b = k * 3;
+                        orig_profile_3d.push([flat_orig[b], flat_orig[b + 1], flat_orig[b + 2]]);
+                        design_profile_3d
+                            .push([flat_design[b], flat_design[b + 1], flat_design[b + 2]]);
+                    }
+                }
+            }
+
+            stations.push(SectionStationFullRecord {
+                summary: st_sum,
+                orig_profile_3d,
+                design_profile_3d,
+            });
+        }
+
+        Ok(SectionEarthworkFullResult { summary, stations })
+    }
+
+    /// 执行场地平场土方零填挖平衡标高自动试算
+    pub fn solve_balance_elevation(
+        &self,
+        terrain_slot: i32,
+        roi_polygon: &[[f64; 3]],
+        params: &GeoBalanceElevationParams,
+    ) -> Result<GeoBalanceElevationSummary, String> {
+        let flat_roi: Vec<f64> = roi_polygon.iter().flat_map(|p| p.iter().copied()).collect();
+        let roi_ptr = if flat_roi.is_empty() {
+            ptr::null()
+        } else {
+            flat_roi.as_ptr()
+        };
+        let mut summary = GeoBalanceElevationSummary::default();
+        let st = unsafe {
+            (self.lib.geo_project_solve_balance_elevation)(
+                self.handle,
+                terrain_slot,
+                roi_ptr,
+                roi_polygon.len() as u32,
+                params,
+                &mut summary,
+            )
+        };
+        self.lib.check_status(st)?;
+        Ok(summary)
     }
 
     pub fn fetch_octree_packet(&self, slot: i32, node_id: u32) -> Result<Vec<u8>, String> {

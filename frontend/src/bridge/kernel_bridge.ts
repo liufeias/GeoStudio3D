@@ -1,14 +1,19 @@
 /**
  * @file kernel_bridge.ts
- * @brief 多平台解耦几何内核通信抽象层与前端高精度调试日志器 (v3.0.0)
+ * @brief 多平台解耦几何内核通信抽象层与前端高精度调试日志器 (v3.1.0)
  *
- * 本次扩展能力：
- *   - 新增 `.geoproj` 工程文件原生打开/保存对话框与原子读写接口
- *     (`pickOpenProjectDialog`、`pickSaveProjectDialog`、`saveProjectFile`、`readProjectFile`)，
- *     完整支撑 Tauri v2 桌面端本地持久化与 Web 远程模式回退兼容。
+ * 本次第二阶段扩展能力：
+ *   1. `computeEarthworkGridCells`：调用 C++20 国标方格网法土方算量引擎，返回汇总指标、
+ *      逐格工程明细与全部零填挖分界线段；
+ *   2. `computeEarthworkSections`：调用 C++20 道路/河道/管沟横断面法算量引擎，返回按里程
+ *      升序排列的逐桩号明细与原地面/设计面三维断面折线；
+ *   3. `solveBalanceElevation`：调用 C++20 土方零填挖平衡标高自动试算引擎，支持任意凹凸 ROI、
+ *      松散/压实折算系数与目标净方量，毫秒级输出亚毫米级精度平衡大地标高。
  */
 
 import {
+  BalanceElevationParams,
+  BalanceElevationSummary,
   CameraQueryInput,
   DatSummary,
   DecodedPointCloudPacket,
@@ -17,8 +22,12 @@ import {
   ElevationQueryResult,
   GradingParams,
   GradingSummary,
+  GridEarthworkParams,
+  GridEarthworkResult,
   OctreeSummary,
   RayHitResult,
+  SectionEarthworkParams,
+  SectionEarthworkResult,
   SjwExportSummary,
   SjwImportSummary,
   SlopeStageSpec,
@@ -321,7 +330,7 @@ export interface IGeoKernelBridge {
   redoTin(slot: SlotId): Promise<void>;
   getHistoryState(slot: SlotId): Promise<{ canUndo: boolean; canRedo: boolean }>;
 
-  /** 任意两期土方算量与多级放坡建模 */
+  /** 四大土方算量引擎（三棱柱 / 快速微分 / 方格网法 / 横断面法 / 平衡标高试算）与多级放坡 */
   computeEarthworkExact(
     period1Slot: SlotId,
     period2Slot: SlotId,
@@ -333,6 +342,24 @@ export interface IGeoKernelBridge {
     gridStep: number,
     roiPolygon?: Array<[number, number, number]>
   ): Promise<EarthworkSummary>;
+  computeEarthworkGridCells(
+    period1Slot: SlotId,
+    period2Slot: SlotId,
+    params: GridEarthworkParams,
+    roiPolygon?: Array<[number, number, number]>,
+    maxDetailCells?: number
+  ): Promise<GridEarthworkResult>;
+  computeEarthworkSections(
+    period1Slot: SlotId,
+    period2Slot: SlotId,
+    alignmentPolyline: Array<[number, number, number]>,
+    params: SectionEarthworkParams
+  ): Promise<SectionEarthworkResult>;
+  solveBalanceElevation(
+    terrainSlot: SlotId,
+    params: BalanceElevationParams,
+    roiPolygon?: Array<[number, number, number]>
+  ): Promise<BalanceElevationSummary>;
   computeSlopeGrading(
     originalSlot: SlotId,
     basePolygon: Array<[number, number, number]>,
@@ -346,7 +373,7 @@ export interface IGeoKernelBridge {
 // 实现 1：Tauri v2 原生桌面桥接器
 // ==============================================================================
 export class TauriNativeKernelBridge implements IGeoKernelBridge {
-  readonly backendName = 'Tauri v2 Native C++20 Kernel v3.0';
+  readonly backendName = 'Tauri v2 Native C++20 Kernel v3.1';
   private fetchSeq = 0;
 
   private buildGeoTileUrl(path: string, queryParams?: Record<string, string | number>): string {
@@ -793,6 +820,60 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
     });
   }
 
+  async computeEarthworkGridCells(
+    period1Slot: SlotId,
+    period2Slot: SlotId,
+    params: GridEarthworkParams,
+    roiPolygon?: Array<[number, number, number]>,
+    maxDetailCells = 20000
+  ): Promise<GridEarthworkResult> {
+    return this.invokeCmd<GridEarthworkResult>('cmd_compute_earthwork_grid_cells', {
+      period1Slot,
+      period2Slot,
+      roiPolygon: roiPolygon ?? [],
+      params: {
+        ...params,
+        threadCount: params.threadCount ?? 0,
+      },
+      maxDetailCells,
+    });
+  }
+
+  async computeEarthworkSections(
+    period1Slot: SlotId,
+    period2Slot: SlotId,
+    alignmentPolyline: Array<[number, number, number]>,
+    params: SectionEarthworkParams
+  ): Promise<SectionEarthworkResult> {
+    return this.invokeCmd<SectionEarthworkResult>('cmd_compute_earthwork_sections', {
+      period1Slot,
+      period2Slot,
+      alignmentPolyline,
+      params: {
+        ...params,
+        threadCount: params.threadCount ?? 0,
+      },
+    });
+  }
+
+  async solveBalanceElevation(
+    terrainSlot: SlotId,
+    params: BalanceElevationParams,
+    roiPolygon?: Array<[number, number, number]>
+  ): Promise<BalanceElevationSummary> {
+    return this.invokeCmd<BalanceElevationSummary>('cmd_solve_balance_elevation', {
+      terrainSlot,
+      roiPolygon: roiPolygon ?? [],
+      params: {
+        cutToFillRatio: params.cutToFillRatio,
+        targetNetVolumeM3: params.targetNetVolumeM3,
+        elevationToleranceM: params.elevationToleranceM ?? 1e-4,
+        maxIterations: params.maxIterations ?? 64,
+        threadCount: params.threadCount ?? 0,
+      },
+    });
+  }
+
   async computeSlopeGrading(
     originalSlot: SlotId,
     basePolygon: Array<[number, number, number]>,
@@ -814,7 +895,7 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
 // 实现 2：Web HTTP/Binary 远程计算服务器桥接器（兼容纯浏览器离线存档）
 // ==============================================================================
 export class HttpBinaryKernelBridge implements IGeoKernelBridge {
-  readonly backendName = 'Web Remote C++20 Compute Server';
+  readonly backendName = 'Web Remote C++20 Compute Server v3.1';
   private readonly baseUrl: string;
   private readonly browserStoragePrefix = 'geostudio3d_project_';
 
@@ -856,7 +937,6 @@ export class HttpBinaryKernelBridge implements IGeoKernelBridge {
 
   async saveProjectFile(filePath: string, content: string): Promise<number> {
     window.localStorage.setItem(`${this.browserStoragePrefix}${filePath}`, content);
-    // 同时触发浏览器下载副本，防止清缓存丢失
     const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1126,6 +1206,48 @@ export class HttpBinaryKernelBridge implements IGeoKernelBridge {
       period2Slot,
       gridStep,
       roiPolygon: roiPolygon ?? [],
+    });
+  }
+
+  async computeEarthworkGridCells(
+    period1Slot: SlotId,
+    period2Slot: SlotId,
+    params: GridEarthworkParams,
+    roiPolygon?: Array<[number, number, number]>,
+    maxDetailCells = 20000
+  ): Promise<GridEarthworkResult> {
+    return this.postJson<GridEarthworkResult>('/earthwork/grid_cells', {
+      period1Slot,
+      period2Slot,
+      roiPolygon: roiPolygon ?? [],
+      params,
+      maxDetailCells,
+    });
+  }
+
+  async computeEarthworkSections(
+    period1Slot: SlotId,
+    period2Slot: SlotId,
+    alignmentPolyline: Array<[number, number, number]>,
+    params: SectionEarthworkParams
+  ): Promise<SectionEarthworkResult> {
+    return this.postJson<SectionEarthworkResult>('/earthwork/sections', {
+      period1Slot,
+      period2Slot,
+      alignmentPolyline,
+      params,
+    });
+  }
+
+  async solveBalanceElevation(
+    terrainSlot: SlotId,
+    params: BalanceElevationParams,
+    roiPolygon?: Array<[number, number, number]>
+  ): Promise<BalanceElevationSummary> {
+    return this.postJson<BalanceElevationSummary>('/earthwork/balance_elevation', {
+      terrainSlot,
+      roiPolygon: roiPolygon ?? [],
+      params,
     });
   }
 

@@ -5,7 +5,10 @@
  * @file geo_kernel_c_api.h
  * @brief 空间几何内核跨语言扁平 C ABI 接口契约 (Flat C ABI)
  *
- * 版本：2.5.0（新增 .sjw 三角网双向无损导入导出 + AutoCAD 风格三角形视锥体窗选/窗交与批量删除）
+ * 版本：2.6.0（第二阶段：新增方格网法算量、横断面法算量与土方零填挖平衡标高自动试算完整 C ABI）
+ *
+ * 完整向后兼容 v2.5.0 全部已有接口与结构体字段布局，所有新增变长明细读取（方格网逐格明细、
+ * 零填挖线、横断面逐桩号明细与三维断面折线）均采用安全的两段式缓冲区大小探测协议。
  */
 
 #include <stdbool.h>
@@ -133,9 +136,6 @@ typedef struct GeoTinSummary {
     double elapsed_seconds;
 } GeoTinSummary;
 
-/**
- * @brief `.sjw` 三角网导入结果摘要（同步包含主 RTC 原点、全局/局部包围盒与构网统计）
- */
 typedef struct GeoSjwImportSummary {
     uint64_t file_bytes;
     uint64_t raw_triangles_read;
@@ -151,9 +151,6 @@ typedef struct GeoSjwImportSummary {
     double local_max[3];
 } GeoSjwImportSummary;
 
-/**
- * @brief `.sjw` 三角网无损导出结果摘要
- */
 typedef struct GeoSjwExportSummary {
     uint64_t exported_triangles;
     uint64_t exported_vertices;
@@ -193,6 +190,153 @@ typedef struct GeoEarthworkSummary {
     uint64_t intersected_prisms;
     double elapsed_seconds;
 } GeoEarthworkSummary;
+
+// ------------------------------------------------------------------------------
+// 第二阶段新增：方格网法、横断面法与土方平衡标高试算 C ABI 数据契约
+// ------------------------------------------------------------------------------
+
+/**
+ * @brief 方格网法土方算量配置参数结构体
+ */
+typedef struct GeoGridEarthworkParams {
+    double cell_size;                       /**< 方格边长（米，默认 10.0） */
+    double rotation_deg;                    /**< 逆时针旋转方位角（度，默认 0.0） */
+    bool use_custom_origin;                 /**< 是否采用自定义起算原点 */
+    double origin_local_x;                  /**< 自定义原点局部 X */
+    double origin_local_y;                  /**< 自定义原点局部 Y */
+    bool use_uniform_design_elevation;      /**< true=按统一平场标高算量，false=对比 period2_slot */
+    double design_elevation_local_z;        /**< 统一平场设计标高（局部 Z，米） */
+    uint32_t thread_count;                  /**< 并行线程数（0=自动） */
+} GeoGridEarthworkParams;
+
+/**
+ * @brief 单个方格网单元格工程明细结构体
+ */
+typedef struct GeoGridCellDetail {
+    int32_t col;
+    int32_t row;
+    double center_local_x;
+    double center_local_y;
+    double corner_x[4];
+    double corner_y[4];
+    double orig_z[4];
+    double design_z[4];
+    double delta_z[4];
+    uint8_t valid_corner_mask;
+    bool is_partial_cell;
+    double cut_volume_m3;
+    double fill_volume_m3;
+    double cut_area_m2;
+    double fill_area_m2;
+} GeoGridCellDetail;
+
+/**
+ * @brief 方格网法土方算量汇总报告结构体
+ */
+typedef struct GeoGridEarthworkSummary {
+    double cut_volume_m3;
+    double fill_volume_m3;
+    double net_volume_m3;
+    double total_area_m2;
+    double cut_area_m2;
+    double fill_area_m2;
+    double zero_area_m2;
+    double max_cut_depth_m;
+    double max_fill_height_m;
+    double cell_size;
+    double rotation_deg;
+    double origin_local_x;
+    double origin_local_y;
+    uint32_t grid_cols;
+    uint32_t grid_rows;
+    uint32_t valid_cell_count;
+    uint32_t full_cell_count;
+    uint32_t partial_cell_count;
+    uint32_t zero_contour_segment_count;
+    double elapsed_seconds;
+} GeoGridEarthworkSummary;
+
+/**
+ * @brief 横断面法土方算量配置参数结构体
+ */
+typedef struct GeoSectionEarthworkParams {
+    double start_mileage;                   /**< 起算里程桩号（米，默认 0.0） */
+    double station_interval;                /**< 断面桩号间距（米，默认 20.0） */
+    bool include_alignment_vertices;        /**< 是否在中心线转折角点处自动加桩 */
+    double left_width;                      /**< 断面左侧采集宽度（米，默认 30.0） */
+    double right_width;                     /**< 断面右侧采集宽度（米，默认 30.0） */
+    double sample_step;                     /**< 断面横向高程采样间距（米，默认 1.0） */
+    bool use_uniform_design_elevation;      /**< true=按统一设计标高算量，false=对比 period2_slot */
+    double design_elevation_local_z;        /**< 统一设计标高（局部 Z，米） */
+    int32_t volume_method;                  /**< 0=平均断面法, 1=棱台体积法 */
+    uint32_t thread_count;                  /**< 并行线程数（0=自动） */
+} GeoSectionEarthworkParams;
+
+/**
+ * @brief 单个里程桩号横断面摘要结构体
+ */
+typedef struct GeoSectionStationSummary {
+    uint32_t station_index;
+    double mileage_m;
+    double center_local_pos[3];
+    double dir_right_x;
+    double dir_right_y;
+    double center_orig_z;
+    double center_design_z;
+    bool center_valid;
+    double cut_area_m2;
+    double fill_area_m2;
+    double segment_cut_volume_m3;
+    double segment_fill_volume_m3;
+    double valid_width_m;
+    uint32_t profile_point_count;           /**< 本桩号三维断面折线的采样点数 */
+} GeoSectionStationSummary;
+
+/**
+ * @brief 横断面法土方算量总报告结构体
+ */
+typedef struct GeoSectionEarthworkSummary {
+    double cut_volume_m3;
+    double fill_volume_m3;
+    double net_volume_m3;
+    double total_alignment_length_m;
+    uint32_t station_count;
+    int32_t volume_method;
+    double elapsed_seconds;
+} GeoSectionEarthworkSummary;
+
+/**
+ * @brief 土方零填挖平衡标高试算配置参数结构体
+ */
+typedef struct GeoBalanceElevationParams {
+    double cut_to_fill_ratio;               /**< 挖填压实折算系数 ks（默认 1.0） */
+    double target_net_volume_m3;            /**< 目标净土方量（默认 0.0 表示严格零填挖平衡） */
+    double elevation_tolerance_m;           /**< 标高收敛容差（米，默认 1e-4） */
+    uint32_t max_iterations;                /**< 最大迭代次数（默认 64） */
+    uint32_t thread_count;                  /**< 并行线程数（0=自动） */
+} GeoBalanceElevationParams;
+
+/**
+ * @brief 土方零填挖平衡标高试算结果摘要结构体
+ */
+typedef struct GeoBalanceElevationSummary {
+    double balanced_local_z;                /**< 最优平衡局部高程 Z（米） */
+    double balanced_global_z;               /**< 最优平衡大地高程 H（米，已自动加上 RTC_Z） */
+    double cut_volume_m3;                   /**< 天然挖方量（立方米） */
+    double fill_volume_m3;                  /**< 压实填方量（立方米） */
+    double effective_fill_from_cut_m3;      /**< 折算可用填方量 = ks * cut_volume_m3 */
+    double residual_volume_m3;              /**< 最终残差（立方米） */
+    double total_area_m2;                   /**< 有效场地总投影面积（平方米） */
+    double cut_area_m2;                     /**< 挖方区面积（平方米） */
+    double fill_area_m2;                    /**< 填方区面积（平方米） */
+    double zero_area_m2;                    /**< 零填挖区面积（平方米） */
+    double min_terrain_global_z;            /**< 场地内原地面最低大地高程（米） */
+    double max_terrain_global_z;            /**< 场地内原地面最高大地高程（米） */
+    double mean_terrain_global_z;           /**< 场地内原地面面积加权平均大地高程（米） */
+    uint32_t iterations;                    /**< 实际迭代次数 */
+    bool converged;                         /**< 是否收敛 */
+    double elapsed_seconds;                 /**< 耗时（秒） */
+} GeoBalanceElevationSummary;
 
 typedef struct GeoSlopeStageSpec {
     double stage_height;
@@ -274,9 +418,6 @@ GEO_C_API GeoStatus geo_project_load_dat(
     void* user_data,
     GeoDatSummary* out_summary);
 
-/**
- * @brief 无损导入标准 `.sjw` 三角网文件到指定期数槽位（自动统一主 RTC 原点并建立完整空间瓦片）
- */
 GEO_C_API GeoStatus geo_project_load_sjw(
     GeoProjectHandle handle,
     int32_t surface_slot,
@@ -284,9 +425,6 @@ GEO_C_API GeoStatus geo_project_load_sjw(
     double tile_size,
     GeoSjwImportSummary* out_summary);
 
-/**
- * @brief 将指定期数或放坡派生槽位的当前三角网无损导出为标准 `.sjw` 文本文件
- */
 GEO_C_API GeoStatus geo_project_export_sjw(
     GeoProjectHandle handle,
     int32_t surface_slot,
@@ -356,9 +494,6 @@ GEO_C_API GeoStatus geo_project_fetch_tin_tile_gpu_packet(
     size_t buffer_capacity,
     size_t* out_byte_size);
 
-/**
- * @brief AutoCAD 窗选 (Window) / 窗交 (Crossing) 视锥体三角形快速查询（两段式缓冲区大小探测）
- */
 GEO_C_API GeoStatus geo_project_select_tin_triangles_frustum(
     GeoProjectHandle handle,
     int32_t surface_slot,
@@ -369,9 +504,6 @@ GEO_C_API GeoStatus geo_project_select_tin_triangles_frustum(
     uint32_t capacity,
     uint32_t* out_count);
 
-/**
- * @brief 提取指定三角形编号列表的局部三维顶点坐标（每三角形 9 个 double，供前端精准高亮选中三角形）
- */
 GEO_C_API GeoStatus geo_project_get_tin_triangles_xyz(
     GeoProjectHandle handle,
     int32_t surface_slot,
@@ -426,9 +558,6 @@ GEO_C_API GeoStatus geo_project_tin_delete_vertex(
     int32_t surface_slot,
     uint32_t vertex_id);
 
-/**
- * @brief 批量删除选中的三角网三角形（支持 Ctrl+Z 撤销与 Ctrl+Y 重做）
- */
 GEO_C_API GeoStatus geo_project_tin_delete_triangles(
     GeoProjectHandle handle,
     int32_t surface_slot,
@@ -436,9 +565,6 @@ GEO_C_API GeoStatus geo_project_tin_delete_triangles(
     uint32_t triangle_count,
     uint32_t* out_deleted_count);
 
-/**
- * @brief 删除/清空指定槽位的整幅三角网（支持 Ctrl+Z 撤销恢复，不破坏该期原始点云数据）
- */
 GEO_C_API GeoStatus geo_project_tin_clear(
     GeoProjectHandle handle,
     int32_t surface_slot);
@@ -460,7 +586,7 @@ GEO_C_API GeoStatus geo_project_tin_get_history_state(
     bool* out_can_redo);
 
 // ==============================================================================
-// 5. 任意两期三角网高精度土方算量接口
+// 5. 四大工程土方算量接口（三棱柱叠加 / 快速微分 / 方格网法 / 横断面法 / 平衡标高试算）
 // ==============================================================================
 
 GEO_C_API GeoStatus geo_project_compute_earthwork_exact(
@@ -481,6 +607,85 @@ GEO_C_API GeoStatus geo_project_compute_earthwork_grid(
     uint32_t roi_point_count,
     uint32_t thread_count,
     GeoEarthworkSummary* out_summary);
+
+/**
+ * @brief 执行标准方格网法土方算量（支持任意旋转角、ROI 裁剪、逐格明细与零填挖线缓存）
+ */
+GEO_C_API GeoGridEarthworkParams geo_default_grid_earthwork_params(void);
+
+GEO_C_API GeoStatus geo_project_compute_earthwork_grid_cells(
+    GeoProjectHandle handle,
+    int32_t period1_slot,
+    int32_t period2_slot,
+    const double* roi_xyz_array,
+    uint32_t roi_point_count,
+    const GeoGridEarthworkParams* params,
+    GeoGridEarthworkSummary* out_summary);
+
+/**
+ * @brief 两段式读取最近一次方格网法算量的逐格明细数组
+ */
+GEO_C_API GeoStatus geo_project_get_last_grid_earthwork_cells(
+    GeoProjectHandle handle,
+    GeoGridCellDetail* out_cells,
+    uint32_t capacity,
+    uint32_t* out_count);
+
+/**
+ * @brief 两段式读取最近一次方格网法算量的零填挖分界线（每线段 6 个 double: x0,y0,z0,x1,y1,z1）
+ */
+GEO_C_API GeoStatus geo_project_get_last_grid_earthwork_zero_contours(
+    GeoProjectHandle handle,
+    double* out_xyz6_flat,
+    uint32_t segment_capacity,
+    uint32_t* out_segment_count);
+
+/**
+ * @brief 执行线性工程横断面法土方算量（缓存逐桩号明细与三维断面折线）
+ */
+GEO_C_API GeoSectionEarthworkParams geo_default_section_earthwork_params(void);
+
+GEO_C_API GeoStatus geo_project_compute_earthwork_sections(
+    GeoProjectHandle handle,
+    int32_t period1_slot,
+    int32_t period2_slot,
+    const double* alignment_xyz_array,
+    uint32_t alignment_point_count,
+    const GeoSectionEarthworkParams* params,
+    GeoSectionEarthworkSummary* out_summary);
+
+/**
+ * @brief 两段式读取最近一次横断面法算量的逐桩号明细列表
+ */
+GEO_C_API GeoStatus geo_project_get_last_section_stations(
+    GeoProjectHandle handle,
+    GeoSectionStationSummary* out_stations,
+    uint32_t capacity,
+    uint32_t* out_count);
+
+/**
+ * @brief 两段式读取指定桩号的原地面与设计面三维横断面折线（每点 3 个 double）
+ */
+GEO_C_API GeoStatus geo_project_get_last_section_profile_xyz(
+    GeoProjectHandle handle,
+    uint32_t station_index,
+    double* out_orig_xyz_flat,
+    double* out_design_xyz_flat,
+    uint32_t point_capacity,
+    uint32_t* out_point_count);
+
+/**
+ * @brief 土方零填挖平衡标高自动试算（支持任意凹凸 ROI、压实系数与目标净方量）
+ */
+GEO_C_API GeoBalanceElevationParams geo_default_balance_elevation_params(void);
+
+GEO_C_API GeoStatus geo_project_solve_balance_elevation(
+    GeoProjectHandle handle,
+    int32_t terrain_slot,
+    const double* roi_xyz_array,
+    uint32_t roi_point_count,
+    const GeoBalanceElevationParams* params,
+    GeoBalanceElevationSummary* out_summary);
 
 // ==============================================================================
 // 6. 向内与向外多级放坡建模与土方计算接口

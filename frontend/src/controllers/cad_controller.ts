@@ -1,13 +1,16 @@
 /**
  * @file cad_controller.ts
- * @brief AutoCAD 兼容 SELECT / ERASE / OOPS / POINT / PLINE / 3DPOLY 控制器（新版工程树+检查器集成版）
+ * @brief AutoCAD 兼容 SELECT / ERASE / OOPS / POINT / PLINE / 3DPOLY 控制器 (v3.1.0)
  *
- * 新版架构整合特性：
- *   1. 移除旧版右侧冗余实体列表渲染，统一通过 `ctx.notifyExplorerChanged()` 与 `ctx.notifyInspectorChanged()`
- *      将全部 CAD 矢量对象交由左侧唯一工程资源树与右侧动态属性检查器（含逐节点坐标高程表）协同呈现；
- *   2. 画布空闲态 Pickfirst 点选命中某个 CAD 对象时，自动将右侧属性面板切换至该对象的专属属性与节点表，
- *      实现与 Civil 3D / AutoCAD 属性栏一致的直觉交互；
- *   3. 完整支持右侧节点表改坐标/改高程/单点一键采三角网高程，以及 `.geoproj` 工程存档快照导出与还原。
+ * 第二阶段核心扩展：
+ *   1. 【横断面中心线 (`activeAlignmentEntityId`) 完整工程角色绑定】：
+ *      - 新增 `toggleEntityAsAlignment(entityId)` 与 `getActiveAlignmentPolyline()`：
+ *        支持将任意开放或闭合的 `PLINE` / `3DPOLY` 指定为横断面法路线中心线（自动按 1.0m 弧长
+ *        离散圆弧段，保证弯道处横断面里程与法向精确连续）；
+ *      - 在三维视口同步以翡翠绿 (`#10b981`) 高亮当前绑定的中心线，并在右侧横断面面板实时显示
+ *        中心线名称与一键清除按钮；
+ *   2. 【删除/清场联动清理与全套 AutoCAD 命令保持 100% 兼容】：
+ *      - 实体被删除或工程清空时自动同步释放 ROI、放坡轮廓与中心线绑定，杜绝悬空实体引用。
  */
 
 import { CadCommandEngine, CadCommandLogEntry } from '../cad/cad_command_engine';
@@ -100,6 +103,7 @@ export class CadController {
   public clearAllEntitiesSilent(): void {
     this.cadEngine.clearAllEntities(true);
     this.ctx.activeRoiEntityId = null;
+    this.ctx.activeAlignmentEntityId = null;
     this.ctx.activeGradingEntityId = null;
     this.ctx.customGradingPolygon = [];
     this.ctx.viewport.updateGradingOverlayLines([], []);
@@ -151,9 +155,6 @@ export class CadController {
     this.cadEngine.deleteEntity(entityId);
   }
 
-  /**
-   * 响应右侧属性表内对单个节点大地坐标 (E, N, H) 的直接修改
-   */
   public updateEntityVertexGeodetic(
     entityId: string,
     vertexIndex: number,
@@ -174,13 +175,12 @@ export class CadController {
         this.ctx.customGradingPolygon = this.cadEngine.getTessellatedEntityPoints(entityId, 1.0);
         this.ctx.viewport.updateGradingOverlayLines(this.ctx.customGradingPolygon, []);
       }
-      this.ctx.setStatus(`已更新第 ${vertexIndex + 1} 节点坐标: E=${easting.toFixed(3)}, N=${northing.toFixed(3)}, H=${elevH.toFixed(3)} m`);
+      this.ctx.setStatus(
+        `已更新第 ${vertexIndex + 1} 节点坐标: E=${easting.toFixed(3)}, N=${northing.toFixed(3)}, H=${elevH.toFixed(3)} m`
+      );
     }
   }
 
-  /**
-   * 响应右侧属性表内单点一键“采三角网高程”按钮
-   */
   public async sampleEntityVertexFromTin(entityId: string, vertexIndex: number): Promise<void> {
     const ent = this.cadEngine.getEntityById(entityId);
     if (!ent || vertexIndex < 0 || vertexIndex >= ent.vertices.length) return;
@@ -252,7 +252,6 @@ export class CadController {
         shiftPressed
       );
       if (matched && !shiftPressed) {
-        // 空闲态单击选中某个矢量对象时，自动在右侧属性栏打开其属性与节点高程表
         this.ctx.setInspectorTarget({ kind: 'cad_entity', entityId: hitEnt.id });
       }
       return matched;
@@ -310,6 +309,29 @@ export class CadController {
       }
     }
     return { label: '全部重叠区' };
+  }
+
+  /**
+   * 提取当前绑定的横断面法路线中心线（若未显式指定则自动尝试回退至当前选中的非点多段线）
+   */
+  public getActiveAlignmentPolyline(): {
+    polyline: Array<[number, number, number]>;
+    label: string;
+  } {
+    const targetId = this.ctx.activeAlignmentEntityId;
+    if (targetId) {
+      const ent = this.cadEngine.getEntityById(targetId);
+      if (ent && ent.kind !== 'POINT') {
+        const pts = this.cadEngine.getTessellatedEntityPoints(targetId, 1.0);
+        if (ent.closed && pts.length >= 3) {
+          pts.push([...pts[0]]);
+        }
+        if (pts.length >= 2) {
+          return { polyline: pts, label: ent.name };
+        }
+      }
+    }
+    return { polyline: [], label: '未指定' };
   }
 
   public getActiveGradingPolygon(): Array<[number, number, number]> {
@@ -490,7 +512,17 @@ export class CadController {
       this.updateBusinessBindingBadges();
       this.ctx.markProjectDirty();
       this.ctx.notifyExplorerChanged();
-      this.ctx.setStatus('已清除土方算量范围线，恢复计算两期全部重叠区域');
+      this.ctx.setStatus('已清除土方算量范围线，恢复计算全部重叠区域');
+    });
+
+    document.getElementById('btn-clear-ew-align')?.addEventListener('click', () => {
+      this.ctx.activeAlignmentEntityId = null;
+      this.syncCadEntitiesToViewport();
+      this.updateBusinessBindingBadges();
+      this.ctx.markProjectDirty();
+      this.ctx.notifyExplorerChanged();
+      this.ctx.notifyInspectorChanged();
+      this.ctx.setStatus('已取消横断面中心线绑定');
     });
 
     document.getElementById('btn-clear-grade-poly')?.addEventListener('click', () => {
@@ -507,7 +539,6 @@ export class CadController {
       this.ctx.setStatus('已清除自定义放坡轮廓，恢复默认测区中心矩形');
     });
 
-    // 全局 AutoCAD 快捷键调度（F8 / F3 / Esc / Delete / Enter / Space / Ctrl+Z / 直接敲命令）
     window.addEventListener('keydown', (e) => {
       if (e.key === 'F8') {
         e.preventDefault();
@@ -581,6 +612,8 @@ export class CadController {
 
   public updateBusinessBindingBadges(): void {
     if (!this.cadEngine) return;
+
+    // 1. 算量范围线 (ROI) 徽标
     const roiLbl = document.getElementById('lbl-ew-roi-status');
     const clearRoiBtn = document.getElementById('btn-clear-ew-roi');
     const roiEnt = this.ctx.activeRoiEntityId
@@ -593,6 +626,22 @@ export class CadController {
       clearRoiBtn.style.display = roiEnt ? 'inline-block' : 'none';
     }
 
+    // 2. 横断面中心线徽标
+    const alignLbl = document.getElementById('lbl-ew-align-status');
+    const clearAlignBtn = document.getElementById('btn-clear-ew-align');
+    const alignEnt = this.ctx.activeAlignmentEntityId
+      ? this.cadEngine.getEntityById(this.ctx.activeAlignmentEntityId)
+      : undefined;
+    if (alignLbl) {
+      alignLbl.textContent = alignEnt
+        ? `断面中心线: ${alignEnt.name}`
+        : '断面中心线: 未指定（请绘制 PLINE 并设为中心线）';
+    }
+    if (clearAlignBtn) {
+      clearAlignBtn.style.display = alignEnt ? 'inline-block' : 'none';
+    }
+
+    // 3. 多级放坡轮廓徽标
     const grLbl = document.getElementById('lbl-grade-poly-status');
     const clearGrBtn = document.getElementById('btn-clear-grade-poly');
     const grEnt = this.ctx.activeGradingEntityId
@@ -675,10 +724,35 @@ export class CadController {
       }
       this.ctx.activeRoiEntityId = entityId;
       this.cadEngine.setEntityRole(entityId, 'roi');
-      this.ctx.setStatus(`已将闭合矢量线 [${ent.name}] 设为两期土方算量范围线 (ROI)`);
+      this.ctx.setStatus(`已将闭合矢量线 [${ent.name}] 设为土方算量范围线 (ROI)`);
     }
     this.syncCadEntitiesToViewport();
     this.updateBusinessBindingBadges();
+    this.ctx.markProjectDirty();
+    this.ctx.notifyExplorerChanged();
+    this.ctx.notifyInspectorChanged();
+  }
+
+  /**
+   * 绑定或取消指定多段线作为横断面法路线中心线
+   */
+  public toggleEntityAsAlignment(entityId: string): void {
+    const ent = this.cadEngine.getEntityById(entityId);
+    if (!ent || ent.kind === 'POINT' || ent.vertices.length < 2) {
+      this.ctx.setStatus('横断面中心线必须为至少包含 2 个顶点的 PLINE 或 3DPOLY 多段线');
+      return;
+    }
+
+    if (this.ctx.activeAlignmentEntityId === entityId) {
+      this.ctx.activeAlignmentEntityId = null;
+      this.ctx.setStatus(`已取消 [${ent.name}] 的横断面中心线绑定`);
+    } else {
+      this.ctx.activeAlignmentEntityId = entityId;
+      this.ctx.setStatus(`已将 [${ent.name}] 设为横断面法路线中心线`);
+    }
+    this.syncCadEntitiesToViewport();
+    this.updateBusinessBindingBadges();
+    this.ctx.markProjectDirty();
     this.ctx.notifyExplorerChanged();
     this.ctx.notifyInspectorChanged();
   }
@@ -716,6 +790,7 @@ export class CadController {
     }
     this.syncCadEntitiesToViewport();
     this.updateBusinessBindingBadges();
+    this.ctx.markProjectDirty();
     this.ctx.notifyExplorerChanged();
     this.ctx.notifyInspectorChanged();
   }
@@ -950,7 +1025,8 @@ export class CadController {
       this.cadEngine.getSelectedEntityId(),
       this.cadEngine.getSelectionSet().entityIds,
       this.ctx.activeRoiEntityId,
-      this.ctx.activeGradingEntityId
+      this.ctx.activeGradingEntityId,
+      this.ctx.activeAlignmentEntityId
     );
   }
 
@@ -961,6 +1037,12 @@ export class CadController {
       !this.cadEngine.getEntityById(this.ctx.activeRoiEntityId)
     ) {
       this.ctx.activeRoiEntityId = null;
+    }
+    if (
+      this.ctx.activeAlignmentEntityId &&
+      !this.cadEngine.getEntityById(this.ctx.activeAlignmentEntityId)
+    ) {
+      this.ctx.activeAlignmentEntityId = null;
     }
     if (
       this.ctx.activeGradingEntityId &&

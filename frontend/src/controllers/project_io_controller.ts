@@ -1,32 +1,47 @@
 /**
  * @file project_io_controller.ts
- * @brief 企业级 `.geoproj` 工程文件生命周期管理（新建 / 打开 / 保存 / 另存为 / 容错恢复引擎）
+ * @brief 企业级 `.geoproj` 工程文件生命周期管理（新建 / 打开 / 原子防损保存 / 另存为 / 容错恢复引擎 v3.1.0）
  *
- * 工程健壮性核心保障：
- *   1. 【原子防损保存】：构造符合 `GEOPROJ_SCHEMA_VERSION` 契约的完整工程 JSON 快照，
- *      调用 Tauri 原生 `saveProjectFile`（内部先写 `.tmp` + `sync_all()` 刷盘 + `.bak` 备份替换），
- *      彻底杜绝意外断电导致工程损坏；
- *   2. 【智能槽位重映射与缺文件降级恢复】：
- *      打开历史 `.geoproj` 时，依次重新装载每期 `.dat` / `.sjw` 并维护 `oldSlot -> newSlot` 精确映射表；
- *      若某个外部测绘数据文件在磁盘上被移动或删除，不中断整份工程打开，而是记录清晰中文告警并完整恢复
- *      其余期数、全部 CAD 矢量线、放坡配置与算量报告；
- *   3. 【未保存改动保护】：新建工程或打开其他工程前检测 `ctx.isProjectDirty`，主动弹窗提示避免误丢进度。
+ * 第二阶段核心持久化升级与健壮性保障：
+ *   1. 【全量配置与台账无损序列化（`.geoproj` Schema v1.1，100% 向下兼容 v1.0）】：
+ *      - 在保留多期测绘数据、CAD 矢量实体、多级放坡配置与视口显示参数的基础上，完整纳管
+ *        方格网法配置 (`gridEarthworkConfig`)、横断面法配置 (`sectionEarthworkConfig`)、
+ *        零填挖平衡标高配置 (`balanceElevationConfig`)、横断面中心线绑定 (`activeAlignmentEntityId`)
+ *        以及全部五类土方算量归档方案报告 (`earthworkTasks`)；
+ *   2. 【原子防损写盘与跨工程零状态残留】：
+ *      - 保存时委托 Tauri 原生 `cmd_save_project_file`（写 `.tmp` → `sync_all()` 刷盘 → `.bak` 备份替换），
+ *        彻底杜绝意外断电导致工程文件损坏；
+ *      - 新建与打开工程前统一调用 `ctx.clearEarthworkAnalysisCaches()` 与 `clearAllPeriodsAndWorkspace()`，
+ *        彻底释放旧工程的方格网明细缓存、横断面三维折线缓存、平衡参考平面及显存瓦片；
+ *   3. 【绑定先置恢复，杜绝打开工程后徽标与视口高亮脱节】：
+ *      - 恢复 `activeRoiEntityId`、`activeAlignmentEntityId` 与 `activeGradingEntityId` 之后再调用
+ *        `restoreCadEntities(...)`，确保三维视口立即以正确工程角色色（ROI 青色、中心线翡翠绿、
+ *        放坡轮廓橙色）渲染并同步刷新右侧算量/放坡绑定状态栏。
  */
 
 import { CadElevationMode, CadPolylineEntity } from '../cad/cad_types';
 import { SlotId } from '../types/geo_protocol';
 import {
-  createDefaultDisplaySettings,
-  createDefaultGradingConfig,
-  GeoProjectFileData,
   GEOPROJ_APP_VERSION,
   GEOPROJ_SCHEMA_VERSION,
-  parseAndValidateProjectFile,
+  GeoProjectFileData,
+  SavedBalanceElevationConfig,
   SavedGradingConfig,
+  SavedGridEarthworkConfig,
   SavedPeriodEntry,
+  SavedSectionEarthworkConfig,
+  createDefaultBalanceElevationConfig,
+  createDefaultDisplaySettings,
+  createDefaultGradingConfig,
+  createDefaultGridEarthworkConfig,
+  createDefaultSectionEarthworkConfig,
+  parseAndValidateProjectFile,
 } from '../types/project_schema';
 import { AppSharedContext, extractShortFileName, stripFileExtension } from './app_state';
 
+/**
+ * 工程持久化控制器与各业务子控制器之间的解耦回调契约
+ */
 export interface ProjectIoHooks {
   getCadEntitiesSnapshot: () => CadPolylineEntity[];
   getCadDrawConfig: () => { elevationMode: CadElevationMode; uniformGlobalZ: number };
@@ -36,6 +51,12 @@ export interface ProjectIoHooks {
   ) => void;
   getGradingConfigSnapshot: () => SavedGradingConfig;
   applyGradingConfig: (cfg: SavedGradingConfig) => void;
+  getGridEarthworkConfigSnapshot: () => SavedGridEarthworkConfig;
+  applyGridEarthworkConfig: (cfg: SavedGridEarthworkConfig) => void;
+  getSectionEarthworkConfigSnapshot: () => SavedSectionEarthworkConfig;
+  applySectionEarthworkConfig: (cfg: SavedSectionEarthworkConfig) => void;
+  getBalanceElevationConfigSnapshot: () => SavedBalanceElevationConfig;
+  applyBalanceElevationConfig: (cfg: SavedBalanceElevationConfig) => void;
   importSavedPeriodEntry: (entry: SavedPeriodEntry) => Promise<SlotId>;
   clearAllPeriodsAndWorkspace: () => Promise<void>;
   applyDisplaySettingsToUi: () => void;
@@ -66,7 +87,7 @@ export class ProjectIoController {
       void this.handleSaveProject(true);
     });
 
-    // 支持标准 Ctrl+S 快捷保存工程
+    // 支持工业标准快捷键：Ctrl+S 保存工程，Ctrl+Shift+S 另存为工程
     window.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
@@ -84,7 +105,7 @@ export class ProjectIoController {
   }
 
   /**
-   * 新建空白土方工程（若当前工程有未保存更改，先提示用户确认）
+   * 新建空白土方工程（自动保护未保存改动，彻底清理内核、算量缓存与三维叠加层）
    */
   public async handleNewProject(): Promise<void> {
     if (this.isProjectBusy) return;
@@ -96,17 +117,26 @@ export class ProjectIoController {
     this.isProjectBusy = true;
     try {
       await this.hooks.clearAllPeriodsAndWorkspace();
+      this.ctx.clearEarthworkAnalysisCaches();
+
       this.ctx.projectName = '未命名土方工程';
       this.ctx.projectFilePath = null;
       this.ctx.earthworkTasks.length = 0;
       this.ctx.nextEarthworkTaskSeq = 1;
+      this.ctx.activeEarthworkSubMode = 'tin';
       this.ctx.displaySettings = createDefaultDisplaySettings();
 
+      // 复位放坡及第二阶段三大算量面板配置为行业标准默认值
       this.hooks.applyGradingConfig(createDefaultGradingConfig());
+      this.hooks.applyGridEarthworkConfig(createDefaultGridEarthworkConfig());
+      this.hooks.applySectionEarthworkConfig(createDefaultSectionEarthworkConfig());
+      this.hooks.applyBalanceElevationConfig(createDefaultBalanceElevationConfig());
       this.hooks.applyDisplaySettingsToUi();
+
+      this.resetEarthworkDetailTablesUi();
       this.ctx.clearProjectDirty();
       this.ctx.setInspectorTarget({ kind: 'overview' });
-      this.ctx.setStatus('已新建空白土方工程，请点击“导入点云/SJW”开始第一步作业');
+      this.ctx.setStatus('已新建空白土方工程，请点击“导入 .dat / .sjw”开始第一步作业');
     } catch (err) {
       this.ctx.reportError('PROJECT_IO', '新建工程失败', err);
     } finally {
@@ -115,7 +145,7 @@ export class ProjectIoController {
   }
 
   /**
-   * 保存或另存为 `.geoproj` 工程文件
+   * 保存或另存为 `.geoproj` 工程文件（原生层原子防损写入）
    */
   public async handleSaveProject(forceSaveAs: boolean): Promise<void> {
     if (this.isProjectBusy) return;
@@ -145,7 +175,7 @@ export class ProjectIoController {
       this.ctx.clearProjectDirty();
       this.ctx.notifyInspectorChanged();
       this.ctx.setStatus(
-        `工程已保存: ${shortName} (${(bytes / 1024).toFixed(1)} KB, 包含 ${payload.periods.length} 期数据与 ${payload.cadEntities.length} 个矢量对象)`
+        `工程已保存: ${shortName} (${(bytes / 1024).toFixed(1)} KB, 包含 ${payload.periods.length} 期数据、${payload.cadEntities.length} 个矢量对象与 ${payload.earthworkTasks.length} 份算量报告)`
       );
     } catch (err) {
       this.ctx.reportError('PROJECT_IO', '保存工程文件失败', err, { targetPath });
@@ -155,12 +185,14 @@ export class ProjectIoController {
   }
 
   /**
-   * 打开 `.geoproj` 工程文件并完整恢复多期曲面、CAD 矢量、放坡参数、算量报告与视口状态
+   * 打开 `.geoproj` 工程文件并完整恢复多期曲面、CAD 矢量、四大算量配置、放坡参数与视口状态
    */
   public async handleOpenProject(): Promise<void> {
     if (this.isProjectBusy) return;
     if (this.ctx.isProjectDirty) {
-      const ok = window.confirm('当前工程尚有未保存的更改，打开其他工程将覆盖当前工作区，是否继续？');
+      const ok = window.confirm(
+        '当前工程尚有未保存的更改，打开其他工程将覆盖当前工作区，是否继续？'
+      );
       if (!ok) return;
     }
 
@@ -175,14 +207,17 @@ export class ProjectIoController {
       const jsonText = await this.ctx.bridge.readProjectFile(filePath);
       const data = parseAndValidateProjectFile(jsonText);
 
-      // 1. 清空现有内核与前端工作区
+      // 1. 彻底清空现有内核数据、算量明细缓存与三维视口叠加层
       await this.hooks.clearAllPeriodsAndWorkspace();
+      this.ctx.clearEarthworkAnalysisCaches();
+      this.resetEarthworkDetailTablesUi();
+
       this.ctx.projectName = data.projectName;
       this.ctx.projectFilePath = filePath;
       this.ctx.displaySettings = data.displaySettings;
       this.hooks.applyDisplaySettingsToUi();
 
-      // 2. 按原导入顺序重建全部测绘期数，并构建旧槽位 -> 新槽位重映射表
+      // 2. 按原导入顺序重建全部测绘期数，并构建旧槽位 -> 新槽位重映射表（缺文件降级不中断）
       const slotRemap = new Map<SlotId, SlotId>();
       const failedFiles: string[] = [];
 
@@ -196,9 +231,12 @@ export class ProjectIoController {
           slotRemap.set(entry.savedSlot, newSlot);
         } catch (err) {
           failedFiles.push(`${entry.name} (${entry.filePath})`);
-          this.ctx.reportError('PROJECT_IO', `恢复期数 [${entry.name}] 失败（已跳过继续加载）`, err, {
-            filePath: entry.filePath,
-          });
+          this.ctx.reportError(
+            'PROJECT_IO',
+            `恢复期数 [${entry.name}] 失败（已跳过继续加载其余工程内容）`,
+            err,
+            { filePath: entry.filePath }
+          );
         }
       }
 
@@ -218,20 +256,30 @@ export class ProjectIoController {
         (this.ctx.periods.length > 1 ? this.ctx.periods[1].slot : this.ctx.selectedEwBaseSlot);
       this.ctx.selectedGradingBaseSlot = remapSlot(data.bindings.selectedGradingBaseSlot);
 
-      // 4. 恢复全部 CAD 矢量实体及 ROI / 放坡轮廓绑定
-      this.hooks.restoreCadEntities(data.cadEntities, data.cadDrawConfig);
+      // 4. 先恢复 ROI / 中心线 / 放坡轮廓绑定 ID，再恢复 CAD 矢量，确保首帧着色与徽标一次到位
       const cadIdSet = new Set(data.cadEntities.map((e) => e.id));
       this.ctx.activeRoiEntityId =
         data.bindings.activeRoiEntityId && cadIdSet.has(data.bindings.activeRoiEntityId)
           ? data.bindings.activeRoiEntityId
           : null;
+      this.ctx.activeAlignmentEntityId =
+        data.bindings.activeAlignmentEntityId &&
+        cadIdSet.has(data.bindings.activeAlignmentEntityId)
+          ? data.bindings.activeAlignmentEntityId
+          : null;
       this.ctx.activeGradingEntityId =
         data.bindings.activeGradingEntityId && cadIdSet.has(data.bindings.activeGradingEntityId)
           ? data.bindings.activeGradingEntityId
           : null;
+      this.hooks.restoreCadEntities(data.cadEntities, data.cadDrawConfig);
 
-      // 5. 恢复放坡配置与历史土方算量方案报告
+      // 5. 恢复多级放坡配置与第二阶段三大算量配置
       this.hooks.applyGradingConfig(data.gradingConfig);
+      this.hooks.applyGridEarthworkConfig(data.gridEarthworkConfig);
+      this.hooks.applySectionEarthworkConfig(data.sectionEarthworkConfig);
+      this.hooks.applyBalanceElevationConfig(data.balanceElevationConfig);
+
+      // 6. 恢复历史土方算量方案台账（重映射槽位引用）
       this.ctx.earthworkTasks.length = 0;
       for (const t of data.earthworkTasks) {
         this.ctx.earthworkTasks.push({
@@ -242,7 +290,7 @@ export class ProjectIoController {
       }
       this.ctx.nextEarthworkTaskSeq = this.ctx.earthworkTasks.length + 1;
 
-      // 6. 刷新包围盒、相机居中、资源树与属性检查器
+      // 7. 刷新包围盒、相机居中、资源树与属性检查器
       const bounds = this.ctx.recomputeGlobalBounds();
       if (bounds) {
         this.ctx.viewport.focusOnLocalBounds(bounds.min, bounds.max);
@@ -268,6 +316,9 @@ export class ProjectIoController {
     }
   }
 
+  /**
+   * 构造完整符合 `.geoproj` v1.1 规范的工程数据快照
+   */
   private buildProjectSnapshot(): GeoProjectFileData {
     const cadDrawConfig = this.hooks.getCadDrawConfig();
     return {
@@ -298,11 +349,37 @@ export class ProjectIoController {
         selectedCadTinSlot: this.ctx.selectedCadTinSlot,
         activeRoiEntityId: this.ctx.activeRoiEntityId,
         activeGradingEntityId: this.ctx.activeGradingEntityId,
+        activeAlignmentEntityId: this.ctx.activeAlignmentEntityId,
       },
       gradingConfig: this.hooks.getGradingConfigSnapshot(),
+      gridEarthworkConfig: this.hooks.getGridEarthworkConfigSnapshot(),
+      sectionEarthworkConfig: this.hooks.getSectionEarthworkConfigSnapshot(),
+      balanceElevationConfig: this.hooks.getBalanceElevationConfigSnapshot(),
       earthworkTasks: this.ctx.earthworkTasks.map((t) => ({ ...t })),
       displaySettings: { ...this.ctx.displaySettings },
     };
+  }
+
+  /**
+   * 清空方格网逐格明细表、横断面逐桩号明细表及平衡标高回填按钮状态
+   */
+  private resetEarthworkDetailTablesUi(): void {
+    const gridTbody = document.getElementById('tbody-grid-cells');
+    if (gridTbody) gridTbody.innerHTML = '';
+    const gridNote = document.getElementById('lbl-grid-table-note');
+    if (gridNote) gridNote.textContent = '暂无逐格明细（点击“执行方格网算量”生成）';
+
+    const secTbody = document.getElementById('tbody-section-stations');
+    if (secTbody) secTbody.innerHTML = '';
+
+    const btnGrad = document.getElementById(
+      'btn-apply-balance-to-grading'
+    ) as HTMLButtonElement | null;
+    const btnGrid = document.getElementById(
+      'btn-apply-balance-to-grid'
+    ) as HTMLButtonElement | null;
+    if (btnGrad) btnGrad.disabled = true;
+    if (btnGrid) btnGrid.disabled = true;
   }
 }
 

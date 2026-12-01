@@ -6,7 +6,9 @@
   <title>未命名土方工程 — GeoStudio 3D</title>
   <!--
     文档解析最早期注册全局捕获阶段右键菜单屏蔽器：
-    仅阻止浏览器/WebView 原生右键弹出菜单，完整保留三维右键拖拽旋转与右键短按 AutoCAD 确认交互。
+    1. 彻底禁止 WebView2 / WebKitGTK / WKWebView 弹出浏览器默认 HTML 右键菜单；
+    2. 仅调用 preventDefault() 而不阻断事件冒泡，确保三维视口右键拖拽旋转、AutoCAD 绘图右键短按确认
+       以及 SELECT / ERASE 右键结束选集全部正常工作。
   -->
   <script>
     (function () {
@@ -25,10 +27,10 @@
          区域 1：顶部 5 步工程作业流水线功能区 (Ribbon)
          ===================================================================== -->
     <header class="ribbon-header">
-      <!-- 顶行：工程标题、5 步流程标签页、全局撤销/重做/居中 -->
+      <!-- 顶行：版本徽标、当前工程名称、5 步流程标签页、全局撤销/重做/全图居中 -->
       <div class="ribbon-top-bar">
         <div class="brand-area">
-          <span class="brand-badge">GEO v3.0</span>
+          <span class="brand-badge">GEO v3.1</span>
           <span id="hdr-project-name" class="project-name-title" title="当前工程名称">未命名土方工程</span>
         </div>
 
@@ -51,13 +53,13 @@
         </nav>
 
         <div class="global-quick-actions">
-          <button id="btn-undo" class="btn btn-xs" disabled title="撤销当前编辑期三角网修改 (Ctrl+Z)">
+          <button id="btn-undo" class="btn btn-xs" disabled title="撤销当前编辑期三角网修改与删面 (Ctrl+Z)">
             撤销
           </button>
           <button id="btn-redo" class="btn btn-xs" disabled title="重做当前编辑期三角网修改 (Ctrl+Y)">
             重做
           </button>
-          <button id="btn-reset-camera" class="btn btn-xs btn-secondary" title="将全部已导入期数居中显示">
+          <button id="btn-reset-camera" class="btn btn-xs btn-secondary" title="将全部已导入期数整体居中显示">
             全图居中
           </button>
         </div>
@@ -176,15 +178,28 @@
           </div>
         </div>
 
-        <!-- 工序 5：土方算量 -->
+        <!-- 工序 5：四大土方算量引擎 -->
         <div class="ribbon-strip" data-ribbon-panel="earthwork" style="display: none;">
           <div class="ribbon-group">
-            <span class="ribbon-group-label">两期土方算量引擎</span>
-            <button id="btn-ribbon-open-ew" class="btn btn-sm btn-secondary">配置算量两期与范围线</button>
-            <button id="btn-ribbon-ew-exact" class="btn btn-sm btn-primary">精确三棱柱叠加算量</button>
-            <button id="btn-ribbon-ew-grid" class="btn btn-sm btn-cad">快速并行网格估算</button>
+            <span class="ribbon-group-label">四大土方算量引擎</span>
+            <button id="btn-ribbon-ew-exact" class="btn btn-sm btn-primary" title="两期三角网高精度三棱柱布尔叠加法">
+              1. 三角网三棱柱法
+            </button>
+            <button id="btn-ribbon-ew-grid-cells" class="btn btn-sm btn-cad" title="国标方格网法：支持任意旋转角、零填挖分界线与逐格明细">
+              2. 国标方格网法
+            </button>
+            <button id="btn-ribbon-ew-sections" class="btn btn-sm btn-cad" title="道路/河道/管沟线性工程横断面法：自动切断面与三维断面线">
+              3. 横断面法
+            </button>
+            <button id="btn-ribbon-ew-balance" class="btn btn-sm btn-emerald" title="解析自动反算场地零填挖平衡标高，支持松散/压实系数">
+              4. 平衡标高试算
+            </button>
+          </div>
+          <span class="ribbon-sep"></span>
+          <div class="ribbon-group">
+            <button id="btn-ribbon-open-ew" class="btn btn-sm btn-secondary">打开算量工作台</button>
             <span class="ribbon-hint-inline">
-              提示：每次算量结果将自动归档至左侧【土方算量方案与报告】树中，支持多方案对比回看。
+              所有算量方案自动归档至左侧【土方算量方案与报告】，点击即可回看与 3D 核查。
             </span>
           </div>
         </div>
@@ -359,7 +374,7 @@
         </div>
 
         <div class="inspector-scroll">
-          <!-- 动态对象属性容器（工程概况 / 选中期数 / 选中派生面 / 选中 CAD 实体与节点表） -->
+          <!-- 动态对象属性容器（工程概况 / 选中期数 / 选中派生面 / 选中 CAD 实体与逐节点高程表） -->
           <div id="inspector-dynamic-view" class="inspector-dynamic-view"></div>
 
           <!-- 专属任务视图 A：曲面拓扑修编工作台 -->
@@ -467,10 +482,18 @@
             </section>
           </div>
 
-          <!-- 专属任务视图 C：任意两期土方算量任务与历史方案报告 -->
+          <!-- 专属任务视图 C：第二阶段四大土方算量协同工作台 -->
           <div id="inspector-task-earthwork" class="inspector-task-view" style="display: none;">
-            <section class="panel-card">
-              <h3 class="card-title">两期三角网土方算量</h3>
+            <!-- 顶部 4 模式算量引擎子选项卡 -->
+            <div class="ew-subtabs-bar" role="tablist" aria-label="四大土方算量引擎切换">
+              <button class="ew-subtab-btn active" data-ew-subtab="tin" role="tab">三角网法</button>
+              <button class="ew-subtab-btn" data-ew-subtab="grid_cells" role="tab">方格网法</button>
+              <button class="ew-subtab-btn" data-ew-subtab="section" role="tab">横断面法</button>
+              <button class="ew-subtab-btn" data-ew-subtab="balance" role="tab">平衡标高</button>
+            </div>
+
+            <!-- 公共数据源选择区（基准期 + 对比期 + ROI 范围线 + 清除 3D 算量叠加层） -->
+            <section class="panel-card" style="margin-bottom: 8px;">
               <div id="ew-active-task-meta" class="ew-task-meta-banner" style="display: none;"></div>
               <div class="roi-status-bar">
                 <span id="lbl-ew-roi-status">算量范围: 全部重叠区域</span>
@@ -480,26 +503,261 @@
                 <label for="sel-ew-base-period">基准期 (原地面 / 前期)</label>
                 <select id="sel-ew-base-period" class="form-control"></select>
               </div>
-              <div class="form-group">
+              <div class="form-group" id="group-ew-target-period">
                 <div class="label-with-action">
                   <label for="sel-ew-target-period">对比期 (目标面 / 后期)</label>
                   <button id="btn-swap-ew-periods" class="link-btn">⇅ 互换两期</button>
                 </div>
                 <select id="sel-ew-target-period" class="form-control"></select>
               </div>
-              <div class="inline-actions">
-                <button id="btn-calc-ew-exact" class="btn btn-primary">精确三棱柱算量</button>
-                <button id="btn-calc-ew-grid" class="btn btn-secondary">快速网格估算</button>
-              </div>
-              <div class="result-grid" id="ew-result-box">
-                <div class="result-item"><span>总挖方量:</span><strong id="res-ew-cut">0.00 m³</strong></div>
-                <div class="result-item"><span>总填方量:</span><strong id="res-ew-fill">0.00 m³</strong></div>
-                <div class="result-item"><span>净土方量:</span><strong id="res-ew-net">0.00 m³</strong></div>
-                <div class="result-item"><span>重叠面积:</span><strong id="res-ew-area">0.00 m²</strong></div>
-                <div class="result-item"><span>最大挖深:</span><strong id="res-ew-maxcut">0.00 m</strong></div>
-                <div class="result-item"><span>最大填高:</span><strong id="res-ew-maxfill">0.00 m</strong></div>
+              <div class="ew-overlay-bar">
+                <span class="hint-text" style="margin-bottom: 0;">3D 算量叠加层</span>
+                <button id="btn-clear-ew-overlays" class="btn btn-xs btn-danger-ghost" title="清除三维视口中的方格网、零填挖线、横断面线与平衡参考平面">
+                  清除 3D 算量图元
+                </button>
               </div>
             </section>
+
+            <!-- 子面板 1：两期三角网法（精确三棱柱叠加 + 快速网格微分估算） -->
+            <div class="ew-subpanel" data-ew-subpanel="tin">
+              <section class="panel-card">
+                <h3 class="card-title">两期三角网精确三棱柱算量</h3>
+                <p class="hint-text">
+                  自动对两期三角网执行二维平面布尔裁剪与零填挖线精确剖分，数学真值无抵消误差。
+                </p>
+                <div class="inline-actions">
+                  <button id="btn-calc-ew-exact" class="btn btn-primary">精确三棱柱算量</button>
+                  <button id="btn-calc-ew-grid" class="btn btn-secondary">快速微分估算</button>
+                </div>
+                <div class="result-grid" id="ew-result-box">
+                  <div class="result-item"><span>总挖方量:</span><strong id="res-ew-cut">0.00 m³</strong></div>
+                  <div class="result-item"><span>总填方量:</span><strong id="res-ew-fill">0.00 m³</strong></div>
+                  <div class="result-item"><span>净土方量:</span><strong id="res-ew-net">0.00 m³</strong></div>
+                  <div class="result-item"><span>重叠面积:</span><strong id="res-ew-area">0.00 m²</strong></div>
+                  <div class="result-item"><span>最大挖深:</span><strong id="res-ew-maxcut">0.00 m</strong></div>
+                  <div class="result-item"><span>最大填高:</span><strong id="res-ew-maxfill">0.00 m</strong></div>
+                </div>
+              </section>
+            </div>
+
+            <!-- 子面板 2：国标方格网法（自定义边长/旋转角/统一平场/零填挖线/逐格明细） -->
+            <div class="ew-subpanel" data-ew-subpanel="grid_cells" style="display: none;">
+              <section class="panel-card">
+                <h3 class="card-title">国标方格网法算量配置</h3>
+                <div class="form-row-2">
+                  <div class="form-group">
+                    <label for="num-ew-grid-size">方格边长 (m)</label>
+                    <input type="number" id="num-ew-grid-size" class="form-control" value="10.0" min="0.5" max="500" step="1" />
+                  </div>
+                  <div class="form-group">
+                    <label for="num-ew-grid-rot">逆时针旋转角 (°)</label>
+                    <input type="number" id="num-ew-grid-rot" class="form-control" value="0.0" min="-180" max="180" step="1" />
+                  </div>
+                </div>
+
+                <label class="checkbox-row">
+                  <input type="checkbox" id="chk-ew-grid-uniform" />
+                  <span>按统一平场设计标高算量 (忽略对比期)</span>
+                </label>
+                <div class="form-group" id="row-ew-grid-design-z" style="display: none;">
+                  <label for="num-ew-grid-design-z">统一平场大地高程 H (m)</label>
+                  <input type="number" id="num-ew-grid-design-z" class="form-control" value="100.0" step="0.5" />
+                </div>
+
+                <div class="toggle-grid-2">
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="chk-ew-grid-show-wire" checked />
+                    <span>3D 挖填分色格网</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="chk-ew-grid-show-zero" checked />
+                    <span>3D 零填挖分界线</span>
+                  </label>
+                </div>
+
+                <button id="btn-calc-grid-cells" class="btn btn-primary btn-full">
+                  执行方格网法算量与零线追踪
+                </button>
+
+                <div class="result-grid">
+                  <div class="result-item"><span>方格总挖方:</span><strong id="res-grid-cut">0.00 m³</strong></div>
+                  <div class="result-item"><span>方格总填方:</span><strong id="res-grid-fill">0.00 m³</strong></div>
+                  <div class="result-item"><span>净土方量:</span><strong id="res-grid-net">0.00 m³</strong></div>
+                  <div class="result-item"><span>有效总面积:</span><strong id="res-grid-area">0.00 m²</strong></div>
+                  <div class="result-item"><span>有效方格数:</span><strong id="res-grid-cells">0 格</strong></div>
+                  <div class="result-item"><span>零填挖线段:</span><strong id="res-grid-zeros">0 段</strong></div>
+                </div>
+
+                <div id="lbl-grid-table-note" class="ew-table-note">
+                  暂无逐格明细（点击“执行方格网法算量”生成）
+                </div>
+                <div class="ew-detail-table-wrap">
+                  <table class="ew-detail-table">
+                    <thead>
+                      <tr>
+                        <th>格号</th>
+                        <th>均高差(m)</th>
+                        <th>挖方(m³)</th>
+                        <th>填方(m³)</th>
+                      </tr>
+                    </thead>
+                    <tbody id="tbody-grid-cells"></tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+
+            <!-- 子面板 3：线性工程横断面法（中心线/桩距/左右宽/积分公式/逐桩号表与3D断面线） -->
+            <div class="ew-subpanel" data-ew-subpanel="section" style="display: none;">
+              <section class="panel-card">
+                <h3 class="card-title">道路 / 河道 / 管沟横断面法</h3>
+                <div class="align-status-bar">
+                  <span id="lbl-ew-align-status">断面中心线: 未指定（请绘制 PLINE 并设为中心线）</span>
+                  <button id="btn-clear-ew-align" class="link-btn" style="display: none;">清除</button>
+                </div>
+                <button id="btn-draw-ew-align" class="btn btn-cad btn-xs btn-full" style="margin-bottom: 8px;">
+                  + 快速绘制 PLINE 路线中心线
+                </button>
+
+                <div class="form-row-2">
+                  <div class="form-group">
+                    <label for="num-ew-sec-start-m">起算里程 (m)</label>
+                    <input type="number" id="num-ew-sec-start-m" class="form-control" value="0.0" step="10" />
+                  </div>
+                  <div class="form-group">
+                    <label for="num-ew-sec-interval">断面桩距 (m)</label>
+                    <input type="number" id="num-ew-sec-interval" class="form-control" value="20.0" min="0.5" max="1000" step="5" />
+                  </div>
+                </div>
+                <div class="form-row-2">
+                  <div class="form-group">
+                    <label for="num-ew-sec-left-w">左侧宽度 (m)</label>
+                    <input type="number" id="num-ew-sec-left-w" class="form-control" value="30.0" min="0" max="1000" step="5" />
+                  </div>
+                  <div class="form-group">
+                    <label for="num-ew-sec-right-w">右侧宽度 (m)</label>
+                    <input type="number" id="num-ew-sec-right-w" class="form-control" value="30.0" min="0" max="1000" step="5" />
+                  </div>
+                </div>
+                <div class="form-row-2">
+                  <div class="form-group">
+                    <label for="num-ew-sec-step">横向采点步长 (m)</label>
+                    <input type="number" id="num-ew-sec-step" class="form-control" value="1.0" min="0.1" max="50" step="0.5" />
+                  </div>
+                  <div class="form-group">
+                    <label for="sel-ew-sec-method">分段体积公式</label>
+                    <select id="sel-ew-sec-method" class="form-control">
+                      <option value="0">平均断面法 (通用)</option>
+                      <option value="1">棱台体积法 (高精度)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <label class="checkbox-row">
+                  <input type="checkbox" id="chk-ew-sec-inc-vert" checked />
+                  <span>自动在中心线转折角点处加桩</span>
+                </label>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="chk-ew-sec-uniform" />
+                  <span>按统一设计标高切断面 (忽略对比期)</span>
+                </label>
+                <div class="form-group" id="row-ew-sec-design-z" style="display: none;">
+                  <label for="num-ew-sec-design-z">统一设计大地高程 H (m)</label>
+                  <input type="number" id="num-ew-sec-design-z" class="form-control" value="100.0" step="0.5" />
+                </div>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="chk-ew-sec-show-3d" checked />
+                  <span>在 3D 视口叠加原地面(橙) / 设计面(青)断面线</span>
+                </label>
+
+                <button id="btn-calc-sections" class="btn btn-primary btn-full">
+                  执行横断面法土方算量
+                </button>
+
+                <div class="result-grid">
+                  <div class="result-item"><span>路线总挖方:</span><strong id="res-sec-cut">0.00 m³</strong></div>
+                  <div class="result-item"><span>路线总填方:</span><strong id="res-sec-fill">0.00 m³</strong></div>
+                  <div class="result-item"><span>净土方量:</span><strong id="res-sec-net">0.00 m³</strong></div>
+                  <div class="result-item"><span>中心线总长:</span><strong id="res-sec-len">0.00 m</strong></div>
+                  <div class="result-item"><span>断面桩号数:</span><strong id="res-sec-count">0 个桩号</strong></div>
+                  <div class="result-item"><span>积分方法:</span><strong id="res-sec-method">平均断面法</strong></div>
+                </div>
+
+                <div class="ew-table-note">
+                  逐桩号横断面明细（单击高亮 3D 断面，双击居中定位）
+                </div>
+                <div class="ew-detail-table-wrap">
+                  <table class="ew-detail-table">
+                    <thead>
+                      <tr>
+                        <th>桩号</th>
+                        <th>挖面(m²)</th>
+                        <th>填面(m²)</th>
+                        <th>段挖(m³)</th>
+                        <th>段填(m³)</th>
+                      </tr>
+                    </thead>
+                    <tbody id="tbody-section-stations"></tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+
+            <!-- 子面板 4：场地平场土方零填挖平衡标高解析自动试算 -->
+            <div class="ew-subpanel" data-ew-subpanel="balance" style="display: none;">
+              <section class="panel-card">
+                <h3 class="card-title">场地零填挖平衡标高自动试算</h3>
+                <p class="hint-text">
+                  求解方程 <code>V填(H*) - ks·V挖(H*) = 目标净方量</code>，牛顿-二分解析求根毫秒收敛。
+                </p>
+
+                <div class="form-row-2">
+                  <div class="form-group">
+                    <label for="num-ew-bal-ratio">挖填压实系数 ks</label>
+                    <input type="number" id="num-ew-bal-ratio" class="form-control" value="1.00" min="0.1" max="5.0" step="0.02" />
+                  </div>
+                  <div class="form-group">
+                    <label for="num-ew-bal-target-net">目标净方量 (m³)</label>
+                    <input type="number" id="num-ew-bal-target-net" class="form-control" value="0.0" step="100" title="0=就地零平衡；正值=净外借填土；负值=净外运弃土" />
+                  </div>
+                </div>
+                <div class="form-group">
+                  <label for="num-ew-bal-tol">标高收敛精度容差 (m)</label>
+                  <input type="number" id="num-ew-bal-tol" class="form-control" value="0.0001" min="0.00001" max="0.1" step="0.0001" />
+                </div>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="chk-ew-bal-show-plane" checked />
+                  <span>在 3D 视口显示半透明翠绿平衡标高参考面</span>
+                </label>
+
+                <button id="btn-solve-balance" class="btn btn-emerald btn-full">
+                  自动试算最优土方平衡标高
+                </button>
+
+                <div class="balance-hero-box">
+                  <span class="balance-hero-label">最优平衡设计大地标高 H*</span>
+                  <strong id="res-bal-z" class="balance-hero-val">--- m</strong>
+                </div>
+
+                <div class="result-grid">
+                  <div class="result-item"><span>天然挖方量:</span><strong id="res-bal-cut">0.00 m³</strong></div>
+                  <div class="result-item"><span>压实填方量:</span><strong id="res-bal-fill">0.00 m³</strong></div>
+                  <div class="result-item"><span>平衡残差:</span><strong id="res-bal-residual">0.0000 m³</strong></div>
+                  <div class="result-item"><span>场地总面积:</span><strong id="res-bal-area">0.00 m²</strong></div>
+                  <div class="result-item"><span>求根迭代:</span><strong id="res-bal-iter">未计算</strong></div>
+                  <div class="result-item"><span>原地面高程:</span><strong id="res-bal-terrain-range">---</strong></div>
+                </div>
+
+                <div class="inline-actions" style="margin-top: 10px;">
+                  <button id="btn-apply-balance-to-grading" class="btn btn-primary btn-sm" disabled title="将试算出的最优平衡标高一键填入多级放坡“设计平台高程”">
+                    回填至放坡设计
+                  </button>
+                  <button id="btn-apply-balance-to-grid" class="btn btn-cad btn-sm" disabled title="将最优平衡标高设为方格网统一平场标高以生成逐格明细">
+                    回填至方格网法
+                  </button>
+                </div>
+              </section>
+            </div>
           </div>
         </div>
       </aside>

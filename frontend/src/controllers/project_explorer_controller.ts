@@ -1,23 +1,29 @@
 /**
  * @file project_explorer_controller.ts
- * @brief 左侧唯一真相“工程资源树 (Project Explorer)”控制器
+ * @brief 左侧唯一真相“工程资源树 (Project Explorer)”控制器 (v3.1.0)
  *
  * 架构设计（借鉴 Autodesk Civil 3D Prospector 对象树）：
- *   将整个工程内的全部数据资产统一收拢为四大清晰分支，告别此前多处重复堆砌的列表卡片：
- *     1. 【测绘点云与原始数据】：管理各期导入的原始点集与八叉树点云显隐；
- *     2. 【地形与设计曲面】：管理各期三角网曲面、当前编辑期标识及系统派生的放坡设计面/缝合地形；
- *     3. 【CAD 矢量图层】：管理全部高程点 (POINT)、二维多段线 (PLINE) 与三维多段线 (3DPOLY)，
- *        直观标注“算量ROI / 放坡轮廓 / 特征线 / 已选”角色标签；
- *     4. 【土方算量方案与报告】：管理工程中保存的历史两期算量成果记录，点击即在右侧面板回看完整报告。
+ *   将整个工程内的全部测绘与算量资产统一收拢为四大清晰分支，单一真相驱动全界面联动：
+ *     1. 【测绘点云与原始数据】：管理各期导入的原始点集与八叉树点云独立显隐；
+ *     2. 【地形与设计曲面 (TIN)】：管理各期三角网曲面、当前编辑期标识及系统派生的放坡设计面/缝合地形；
+ *     3. 【CAD 矢量与范围/特征线】：管理全部高程点 (POINT)、二维多段线 (PLINE) 与三维多段线 (3DPOLY)，
+ *        直观标注“ROI 范围线 / 断面中心线 / 放坡轮廓 / 特征线 / 已选”全套工程角色标签；
+ *     4. 【土方算量方案与报告】：统一归档并呈现四大算量引擎（三棱柱叠加 / 快速微分 / 国标方格网 /
+ *        线性工程横断面 / 零填挖平衡标高）的历史成果方案，单击即自动切至对应算量模式并还原报告与 3D 叠加层。
  *
  * 交互规范：
- *   - 勾选框：独立控制单个对象显隐（绝不触发节点选中跳页）；
- *   - 单击节点：选中该对象并在右侧“上下文属性面板”自动展示专属属性/编辑表/报告；
- *   - 双击节点：平滑将三维相机居中聚焦至该曲面或 CAD 矢量对象的空间范围。
+ *   - 勾选框：独立控制单个对象显隐（严格阻止事件冒泡，绝不意外触发节点选中跳页）；
+ *   - 单击节点：选中该对象并在右侧“上下文属性面板”自动展示专属属性/节点高程表/算量报告；
+ *   - 双击节点：平滑将三维相机居中聚焦至该曲面或 CAD 矢量对象的空间包围盒。
  */
 
 import { CadPolylineEntity, tessellateEntityToPoints } from '../cad/cad_types';
 import { SlotId, SurfaceSlot } from '../types/geo_protocol';
+import {
+  EarthworkSubMode,
+  EarthworkTaskMethod,
+  EarthworkTaskRecord,
+} from '../types/project_schema';
 import { AppSharedContext } from './app_state';
 
 type TreeSectionKey = 'points' | 'surfaces' | 'cad' | 'earthwork';
@@ -35,11 +41,66 @@ export interface ProjectExplorerHooks {
   onStartQuickCadDraw: (kind: 'PLINE' | '3DPOLY' | 'POINT') => void;
 }
 
+/**
+ * 将归档算量方案的方法标识映射为右侧算量工作台对应的 4 模式子选项卡
+ */
+function resolveEarthworkSubMode(method: EarthworkTaskMethod): EarthworkSubMode {
+  switch (method) {
+    case 'grid_cells':
+      return 'grid_cells';
+    case 'section':
+      return 'section';
+    case 'balance':
+      return 'balance';
+    case 'exact':
+    case 'grid':
+    default:
+      return 'tin';
+  }
+}
+
+/**
+ * 为五类算量方案生成高区分度中文徽标与配色样式
+ */
+function getEarthworkTaskBadgeMeta(method: EarthworkTaskMethod): {
+  label: string;
+  cssClass: string;
+} {
+  switch (method) {
+    case 'exact':
+      return { label: '三棱柱', cssClass: 'cyan' };
+    case 'grid':
+      return { label: '微分', cssClass: 'amber' };
+    case 'grid_cells':
+      return { label: '方格网', cssClass: 'green' };
+    case 'section':
+      return { label: '横断面', cssClass: 'purple' };
+    case 'balance':
+      return { label: '平衡Z', cssClass: 'emerald' };
+  }
+}
+
+/**
+ * 生成左侧资源树算量方案节点的精炼副标题摘要
+ */
+function formatEarthworkTaskSubtext(task: EarthworkTaskRecord): string {
+  if (task.method === 'balance' && task.balanceSummary) {
+    return `H*=${task.balanceSummary.balancedGlobalZ.toFixed(2)}m · 挖 ${task.balanceSummary.cutVolumeM3.toFixed(0)} m³`;
+  }
+  if (task.method === 'grid_cells' && task.gridSummary) {
+    return `${task.gridSummary.validCellCount}格 · 挖 ${task.summary.cutVolumeM3.toFixed(1)} / 填 ${task.summary.fillVolumeM3.toFixed(1)} m³`;
+  }
+  if (task.method === 'section' && task.sectionSummary) {
+    return `${task.sectionSummary.stationCount}桩 · 挖 ${task.summary.cutVolumeM3.toFixed(1)} / 填 ${task.summary.fillVolumeM3.toFixed(1)} m³`;
+  }
+  return `挖 ${task.summary.cutVolumeM3.toFixed(1)} / 填 ${task.summary.fillVolumeM3.toFixed(1)} m³`;
+}
+
 export class ProjectExplorerController {
   private readonly ctx: AppSharedContext;
   private readonly hooks: ProjectExplorerHooks;
 
-  // 各资源树分支展开状态（默认全部展开，便于一眼掌握工程全貌）
+  // 各资源树分支展开/折叠状态（默认全部展开，便于第一时间掌握工程全貌）
   private readonly expandedSections: Record<TreeSectionKey, boolean> = {
     points: true,
     surfaces: true,
@@ -59,7 +120,7 @@ export class ProjectExplorerController {
   }
 
   /**
-   * 全量重绘左侧工程资源树（高内聚单向数据流，耗时 < 1ms）
+   * 全量重绘左侧工程资源树（纯 DOM 片段单向渲染，千级以内节点耗时低于 1ms）
    */
   public render(): void {
     const root = document.getElementById('project-explorer-tree');
@@ -68,12 +129,14 @@ export class ProjectExplorerController {
     const overviewBtn = document.getElementById('btn-explorer-overview');
     overviewBtn?.classList.toggle('active', this.ctx.inspectorTarget.kind === 'overview');
 
-    root.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    frag.appendChild(this.buildPointCloudSection());
+    frag.appendChild(this.buildSurfacesSection());
+    frag.appendChild(this.buildCadVectorsSection());
+    frag.appendChild(this.buildEarthworkTasksSection());
 
-    root.appendChild(this.buildPointCloudSection());
-    root.appendChild(this.buildSurfacesSection());
-    root.appendChild(this.buildCadVectorsSection());
-    root.appendChild(this.buildEarthworkTasksSection());
+    root.innerHTML = '';
+    root.appendChild(frag);
   }
 
   // ============================================================================
@@ -249,7 +312,6 @@ export class ProjectExplorerController {
       body.appendChild(row);
     }
 
-    // 派生放坡设计面节点
     if (this.ctx.hasGradingDesignMesh) {
       body.appendChild(
         this.createDerivedSurfaceRow(
@@ -265,7 +327,6 @@ export class ProjectExplorerController {
       );
     }
 
-    // 派生缝合后完整设计地形节点
     if (this.ctx.hasGradingMergedMesh) {
       body.appendChild(
         this.createDerivedSurfaceRow(
@@ -345,7 +406,7 @@ export class ProjectExplorerController {
   }
 
   // ============================================================================
-  // 分支 3：CAD 矢量图层（高程点 POINT / PLINE / 3DPOLY）
+  // 分支 3：CAD 矢量图层（高程点 POINT / PLINE / 3DPOLY + 全套业务角色徽标）
   // ============================================================================
 
   private buildCadVectorsSection(): HTMLElement {
@@ -375,6 +436,7 @@ export class ProjectExplorerController {
         this.ctx.inspectorTarget.entityId === ent.id;
       const isInSelection = selectedIds.has(ent.id);
       const isRoi = ent.id === this.ctx.activeRoiEntityId;
+      const isAlignment = ent.id === this.ctx.activeAlignmentEntityId;
       const isGrading = ent.id === this.ctx.activeGradingEntityId;
 
       const row = document.createElement('div');
@@ -409,6 +471,13 @@ export class ProjectExplorerController {
       row.appendChild(kindTag);
       row.appendChild(labelWrap);
 
+      // 按业务角色清晰标注徽标（支持同时作为 ROI/放坡轮廓 与 中心线 的独立显示）
+      if (isAlignment) {
+        const b = document.createElement('span');
+        b.className = 'tree-badge emerald';
+        b.textContent = '中心线';
+        row.appendChild(b);
+      }
       if (isRoi) {
         const b = document.createElement('span');
         b.className = 'tree-badge green';
@@ -424,7 +493,7 @@ export class ProjectExplorerController {
         b.className = 'tree-badge purple';
         b.textContent = '特征';
         row.appendChild(b);
-      } else if (isInSelection) {
+      } else if (!isAlignment && isInSelection) {
         const b = document.createElement('span');
         b.className = 'tree-badge cyan';
         b.textContent = '已选';
@@ -447,7 +516,7 @@ export class ProjectExplorerController {
   }
 
   // ============================================================================
-  // 分支 4：土方算量方案与报告台账
+  // 分支 4：土方算量方案与报告台账（三棱柱 / 微分 / 方格网 / 横断面 / 平衡标高）
   // ============================================================================
 
   private buildEarthworkTasksSection(): HTMLElement {
@@ -457,7 +526,7 @@ export class ProjectExplorerController {
       '土方算量方案与报告',
       tasks.length,
       '+ 算量',
-      '打开两期土方算量面板执行新计算',
+      '打开四大土方算量工作台执行新计算',
       () => this.hooks.onOpenNewEarthworkTask()
     );
 
@@ -473,13 +542,14 @@ export class ProjectExplorerController {
       const isSelected =
         this.ctx.inspectorTarget.kind === 'earthwork_task' &&
         this.ctx.inspectorTarget.taskId === task.id;
+      const badgeMeta = getEarthworkTaskBadgeMeta(task.method);
 
       const row = document.createElement('div');
       row.className = `tree-item${isSelected ? ' active' : ''}`;
 
       const badge = document.createElement('span');
-      badge.className = `tree-badge ${task.method === 'exact' ? 'cyan' : 'amber'}`;
-      badge.textContent = task.method === 'exact' ? '精确' : '网格';
+      badge.className = `tree-badge ${badgeMeta.cssClass}`;
+      badge.textContent = badgeMeta.label;
 
       const labelWrap = document.createElement('div');
       labelWrap.className = 'tree-label-wrap';
@@ -487,11 +557,11 @@ export class ProjectExplorerController {
       const nameEl = document.createElement('span');
       nameEl.className = 'tree-item-name';
       nameEl.textContent = task.name;
-      nameEl.title = `${task.baseName} → ${task.targetName}\n范围: ${task.roiName}`;
+      nameEl.title = `${task.baseName} → ${task.targetName}\n范围/中心线: ${task.roiName}${task.paramsNote ? `\n参数: ${task.paramsNote}` : ''}`;
 
       const subEl = document.createElement('span');
       subEl.className = 'tree-item-sub';
-      subEl.textContent = `挖 ${task.summary.cutVolumeM3.toFixed(1)} / 填 ${task.summary.fillVolumeM3.toFixed(1)} m³`;
+      subEl.textContent = formatEarthworkTaskSubtext(task);
 
       labelWrap.appendChild(nameEl);
       labelWrap.appendChild(subEl);
@@ -510,7 +580,11 @@ export class ProjectExplorerController {
       row.appendChild(delBtn);
 
       row.addEventListener('click', () => {
-        this.ctx.setInspectorTarget({ kind: 'earthwork_task', taskId: task.id });
+        this.ctx.setInspectorTarget({
+          kind: 'earthwork_task',
+          taskId: task.id,
+          subMode: resolveEarthworkSubMode(task.method),
+        });
       });
 
       body.appendChild(row);

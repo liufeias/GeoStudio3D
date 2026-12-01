@@ -1,27 +1,32 @@
 /**
  * @file project_schema.ts
- * @brief GeoStudio 3D `.geoproj` 工程持久化契约、流程式 Ribbon / 检查器模型与运行时强校验器
+ * @brief GeoStudio 3D `.geoproj` 工程持久化契约、流程式 Ribbon / 检查器模型与运行时强校验器 (v3.1.0)
  *
- * 企业级工程数据规范：
- *   1. `.geoproj` 采用可读、可版本演进的 UTF-8 JSON 格式（`schemaVersion: '1.0'`），
+ * 企业级工程数据规范与向下兼容保障：
+ *   1. `.geoproj` 采用可读、可版本演进的 UTF-8 JSON 格式（`schemaVersion: '1.1'`），
  *      完整保存多期测绘数据路径与显示配置、全部 CAD 矢量实体（高程点/PLINE/3DPOLY）、
- *      放坡设计参数、土方算量方案报告台账以及三维视口渲染配置；
- *   2. 内置严格的运行时结构校验函数 `parseAndValidateProjectFile`，对损坏、截断或手动误改的
- *      `.geoproj` 文件给出精准中文诊断并做合理默认值兜底，绝不因缺字段引发未捕获运行时异常；
- *   3. 统一定义 5 步流程式顶部标签页 (`RibbonTabId`) 与右侧上下文动态检查器目标 (`InspectorTarget`)，
- *      确保左侧工程资源树、顶部功能区与右侧属性面板严格解耦又高度协同。
+ *      放坡设计参数、四大土方算量引擎（三棱柱 / 方格网法 / 横断面法 / 平衡标高试算）的
+ *      配置参数与历史算量方案台账，以及三维视口渲染配置；
+ *   2. 严格向下兼容 v1.0 历史 `.geoproj` 工程文件：通过 `parseAndValidateProjectFile`
+ *      对缺失字段自动安全补齐默认配置，对损坏、截断或非法字段输出精准中文诊断，杜绝运行时崩溃；
+ *   3. 为避免工程文件过度膨胀，`.geoproj` 持久化保存各算量方案的完整汇总指标与参数说明，
+ *      而万级逐格明细与三维断面折线保存在前端内存态缓存中供三维视口即时切换高亮。
  */
 
 import { CadElevationMode, CadPolylineEntity } from '../cad/cad_types';
 import {
+  BalanceElevationSummary,
   EarthworkSummary,
+  GridEarthworkSummary,
   PeriodSourceFormat,
+  SectionEarthworkSummary,
+  SectionVolumeMethod,
   SlopeStageSpec,
   SlotId,
 } from './geo_protocol';
 
-export const GEOPROJ_SCHEMA_VERSION = '1.0';
-export const GEOPROJ_APP_VERSION = '3.0.0';
+export const GEOPROJ_SCHEMA_VERSION = '1.1';
+export const GEOPROJ_APP_VERSION = '3.1.0';
 
 /**
  * 顶部 5 步工程作业流水线标签页枚举
@@ -29,9 +34,28 @@ export const GEOPROJ_APP_VERSION = '3.0.0';
  *   - surface   ：2. 地形曲面（构网/抽稀/长边裁剪、7 大三角网拓扑修编工具）
  *   - cad       ：3. CAD 绘测（SELECT / ERASE / OOPS / POINT / PLINE / 3DPOLY / 转三维线）
  *   - grading   ：4. 场地与放坡（向内/向外多级放坡、最后一级自动延长求交、缝合原地面）
- *   - earthwork ：5. 土方算量（任意两期三棱柱精确算量、网格估算、算量方案台账管理）
+ *   - earthwork ：5. 土方算量（三棱柱法 / 方格网法 / 横断面法 / 平衡标高试算 + 方案台账）
  */
 export type RibbonTabId = 'project' | 'surface' | 'cad' | 'grading' | 'earthwork';
+
+/**
+ * 右侧土方算量工作台子模式选项卡枚举
+ *   - tin        ：两期三角网法（精确三棱柱布尔叠加 / 快速微分估算）
+ *   - grid_cells ：国标方格网法（任意旋转角、零填挖线追踪与逐格明细表）
+ *   - section    ：线性工程横断面法（沿中心线自动切断面、平均断面/棱台法与三维断面线）
+ *   - balance    ：土方零填挖平衡标高自动试算（含压实系数与目标净方量）
+ */
+export type EarthworkSubMode = 'tin' | 'grid_cells' | 'section' | 'balance';
+
+/**
+ * 算量方案归档方法标识（保留 `'exact'` / `'grid'` 以 100% 兼容 v1.0 历史存档）
+ */
+export type EarthworkTaskMethod =
+  | 'exact'
+  | 'grid'
+  | 'grid_cells'
+  | 'section'
+  | 'balance';
 
 /**
  * 右侧上下文动态属性与任务面板 (Context Inspector) 当前展示目标
@@ -43,7 +67,7 @@ export type InspectorTarget =
   | { kind: 'cad_entity'; entityId: string }
   | { kind: 'tin_edit_task' }
   | { kind: 'grading_task' }
-  | { kind: 'earthwork_task'; taskId: string | null };
+  | { kind: 'earthwork_task'; taskId: string | null; subMode?: EarthworkSubMode };
 
 /**
  * 视口悬浮工具条共享三维渲染显示配置
@@ -67,18 +91,27 @@ export interface ViewportDisplaySettings {
 
 /**
  * 持久化保存在工程资源树中的单个土方算量方案与成果报告记录
+ *
+ * 设计说明：
+ *   - `summary` 字段为统一归一化挖/填/净方量与面积摘要，确保工程资源树列表统一展示；
+ *   - `gridSummary` / `sectionSummary` / `balanceSummary` 分别保存对应专项引擎的完整扩展指标，
+ *     点击历史方案即可自动切回对应子选项卡并完整还原报告读数。
  */
 export interface EarthworkTaskRecord {
   id: string;
   name: string;
-  method: 'exact' | 'grid';
+  method: EarthworkTaskMethod;
   baseSlot: SlotId;
   baseName: string;
   targetSlot: SlotId;
   targetName: string;
   roiName: string;
+  paramsNote?: string;
   createdAt: number;
   summary: EarthworkSummary;
+  gridSummary?: GridEarthworkSummary;
+  sectionSummary?: SectionEarthworkSummary;
+  balanceSummary?: BalanceElevationSummary;
 }
 
 /**
@@ -98,7 +131,45 @@ export interface SavedGradingConfig {
 }
 
 /**
- * `.geoproj` 文件中记录的单期测绘数据元数据（保存源路径、样式与构网参数，避免工程文件臃肿）
+ * 方格网法持久化配置快照
+ */
+export interface SavedGridEarthworkConfig {
+  cellSize: number;
+  rotationDeg: number;
+  useUniformDesignElevation: boolean;
+  designGlobalZ: number;
+  showGridOverlay: boolean;
+  showZeroContours: boolean;
+}
+
+/**
+ * 横断面法持久化配置快照
+ */
+export interface SavedSectionEarthworkConfig {
+  startMileage: number;
+  stationInterval: number;
+  includeAlignmentVertices: boolean;
+  leftWidth: number;
+  rightWidth: number;
+  sampleStep: number;
+  useUniformDesignElevation: boolean;
+  designGlobalZ: number;
+  volumeMethod: SectionVolumeMethod;
+  showProfileOverlay: boolean;
+}
+
+/**
+ * 土方零填挖平衡标高自动试算持久化配置快照
+ */
+export interface SavedBalanceElevationConfig {
+  cutToFillRatio: number;
+  targetNetVolumeM3: number;
+  elevationToleranceM: number;
+  showBalancePlaneOverlay: boolean;
+}
+
+/**
+ * `.geoproj` 文件中记录的单期测绘数据元数据
  */
 export interface SavedPeriodEntry {
   savedSlot: SlotId;
@@ -114,7 +185,7 @@ export interface SavedPeriodEntry {
 }
 
 /**
- * `.geoproj` 完整工程文件顶层结构
+ * `.geoproj` 完整工程文件顶层结构 (v1.1)
  */
 export interface GeoProjectFileData {
   schemaVersion: string;
@@ -136,8 +207,12 @@ export interface GeoProjectFileData {
     selectedCadTinSlot: SlotId | null;
     activeRoiEntityId: string | null;
     activeGradingEntityId: string | null;
+    activeAlignmentEntityId: string | null;
   };
   gradingConfig: SavedGradingConfig;
+  gridEarthworkConfig: SavedGridEarthworkConfig;
+  sectionEarthworkConfig: SavedSectionEarthworkConfig;
+  balanceElevationConfig: SavedBalanceElevationConfig;
   earthworkTasks: EarthworkTaskRecord[];
   displaySettings: ViewportDisplaySettings;
 }
@@ -186,6 +261,50 @@ export function createDefaultGradingConfig(): SavedGradingConfig {
   };
 }
 
+/**
+ * 创建标准默认方格网法配置
+ */
+export function createDefaultGridEarthworkConfig(): SavedGridEarthworkConfig {
+  return {
+    cellSize: 10.0,
+    rotationDeg: 0.0,
+    useUniformDesignElevation: false,
+    designGlobalZ: 100.0,
+    showGridOverlay: true,
+    showZeroContours: true,
+  };
+}
+
+/**
+ * 创建标准默认横断面法配置
+ */
+export function createDefaultSectionEarthworkConfig(): SavedSectionEarthworkConfig {
+  return {
+    startMileage: 0.0,
+    stationInterval: 20.0,
+    includeAlignmentVertices: true,
+    leftWidth: 30.0,
+    rightWidth: 30.0,
+    sampleStep: 1.0,
+    useUniformDesignElevation: false,
+    designGlobalZ: 100.0,
+    volumeMethod: 0,
+    showProfileOverlay: true,
+  };
+}
+
+/**
+ * 创建标准默认土方零填挖平衡标高试算配置
+ */
+export function createDefaultBalanceElevationConfig(): SavedBalanceElevationConfig {
+  return {
+    cutToFillRatio: 1.0,
+    targetNetVolumeM3: 0.0,
+    elevationToleranceM: 0.0001,
+    showBalancePlaneOverlay: true,
+  };
+}
+
 function asFiniteNumber(val: unknown, fallback: number): number {
   return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
 }
@@ -198,8 +317,21 @@ function asOptionalSlot(val: unknown): SlotId | null {
   return typeof val === 'number' && Number.isInteger(val) && val >= 0 ? val : null;
 }
 
+function parseTaskMethod(val: unknown): EarthworkTaskMethod {
+  if (
+    val === 'exact' ||
+    val === 'grid' ||
+    val === 'grid_cells' ||
+    val === 'section' ||
+    val === 'balance'
+  ) {
+    return val;
+  }
+  return 'exact';
+}
+
 /**
- * 解析并严格校验 `.geoproj` JSON 字符串，兼容版本升级并对缺失的非关键字段做安全默认补齐
+ * 解析并严格校验 `.geoproj` JSON 字符串，完整兼容 v1.0 与 v1.1，对缺失的非关键字段做安全默认补齐
  */
 export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileData {
   let raw: unknown;
@@ -239,7 +371,7 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
     ];
   }
 
-  // 校验多期测绘数据清单
+  // 1. 校验多期测绘数据清单
   const periods: SavedPeriodEntry[] = [];
   if (Array.isArray(obj.periods)) {
     for (const item of obj.periods) {
@@ -248,7 +380,10 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
       if (typeof p.filePath !== 'string' || p.filePath.trim().length === 0) continue;
       periods.push({
         savedSlot: asOptionalSlot(p.savedSlot) ?? periods.length,
-        name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : `第${periods.length + 1}期`,
+        name:
+          typeof p.name === 'string' && p.name.trim()
+            ? p.name.trim()
+            : `第${periods.length + 1}期`,
         filePath: p.filePath.trim(),
         sourceFormat: p.sourceFormat === 'sjw' ? 'sjw' : 'dat',
         colorHex: typeof p.colorHex === 'string' ? p.colorHex : '#22c55e',
@@ -261,7 +396,7 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
     }
   }
 
-  // 校验 CAD 矢量实体列表（POINT / PLINE / 3DPOLY）
+  // 2. 校验 CAD 矢量实体列表（POINT / PLINE / 3DPOLY）
   const cadEntities: CadPolylineEntity[] = [];
   if (Array.isArray(obj.cadEntities)) {
     for (const item of obj.cadEntities) {
@@ -295,7 +430,10 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
 
       cadEntities.push({
         id: e.id,
-        name: typeof e.name === 'string' && e.name.trim() ? e.name.trim() : `${kind}-${cadEntities.length + 1}`,
+        name:
+          typeof e.name === 'string' && e.name.trim()
+            ? e.name.trim()
+            : `${kind}-${cadEntities.length + 1}`,
         kind,
         closed: kind !== 'POINT' && asBoolean(e.closed, false),
         constantLocalZ: asFiniteNumber(e.constantLocalZ, cleanVerts[0].z),
@@ -314,7 +452,7 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
     }
   }
 
-  // 校验绘制高程采集默认配置
+  // 3. 校验绘制高程采集默认配置与业务绑定
   const rawCadCfg =
     typeof obj.cadDrawConfig === 'object' && obj.cadDrawConfig !== null
       ? (obj.cadDrawConfig as Record<string, unknown>)
@@ -324,13 +462,12 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
       ? rawCadCfg.elevationMode
       : 'tin';
 
-  // 校验槽位与 CAD 实体绑定
   const rawBind =
     typeof obj.bindings === 'object' && obj.bindings !== null
       ? (obj.bindings as Record<string, unknown>)
       : {};
 
-  // 校验多级放坡配置
+  // 4. 校验多级放坡配置
   const defGrad = createDefaultGradingConfig();
   const rawGrad =
     typeof obj.gradingConfig === 'object' && obj.gradingConfig !== null
@@ -350,7 +487,26 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
     }
   }
 
-  // 校验历史土方算量任务记录
+  // 5. 校验第二阶段三大算量配置（v1.0 工程自动回退至安全默认值）
+  const defGridEw = createDefaultGridEarthworkConfig();
+  const rawGridEw =
+    typeof obj.gridEarthworkConfig === 'object' && obj.gridEarthworkConfig !== null
+      ? (obj.gridEarthworkConfig as Record<string, unknown>)
+      : {};
+
+  const defSecEw = createDefaultSectionEarthworkConfig();
+  const rawSecEw =
+    typeof obj.sectionEarthworkConfig === 'object' && obj.sectionEarthworkConfig !== null
+      ? (obj.sectionEarthworkConfig as Record<string, unknown>)
+      : {};
+
+  const defBal = createDefaultBalanceElevationConfig();
+  const rawBal =
+    typeof obj.balanceElevationConfig === 'object' && obj.balanceElevationConfig !== null
+      ? (obj.balanceElevationConfig as Record<string, unknown>)
+      : {};
+
+  // 6. 校验历史土方算量方案记录
   const earthworkTasks: EarthworkTaskRecord[] = [];
   if (Array.isArray(obj.earthworkTasks)) {
     for (const tRaw of obj.earthworkTasks) {
@@ -360,19 +516,32 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
       earthworkTasks.push({
         id: t.id,
         name: typeof t.name === 'string' ? t.name : `算量方案-${earthworkTasks.length + 1}`,
-        method: t.method === 'grid' ? 'grid' : 'exact',
+        method: parseTaskMethod(t.method),
         baseSlot: asOptionalSlot(t.baseSlot) ?? 0,
         baseName: typeof t.baseName === 'string' ? t.baseName : '基准期',
         targetSlot: asOptionalSlot(t.targetSlot) ?? 1,
         targetName: typeof t.targetName === 'string' ? t.targetName : '对比期',
         roiName: typeof t.roiName === 'string' ? t.roiName : '全部重叠区',
+        paramsNote: typeof t.paramsNote === 'string' ? t.paramsNote : undefined,
         createdAt: asFiniteNumber(t.createdAt, Date.now()),
         summary: t.summary as EarthworkSummary,
+        gridSummary:
+          typeof t.gridSummary === 'object' && t.gridSummary !== null
+            ? (t.gridSummary as GridEarthworkSummary)
+            : undefined,
+        sectionSummary:
+          typeof t.sectionSummary === 'object' && t.sectionSummary !== null
+            ? (t.sectionSummary as SectionEarthworkSummary)
+            : undefined,
+        balanceSummary:
+          typeof t.balanceSummary === 'object' && t.balanceSummary !== null
+            ? (t.balanceSummary as BalanceElevationSummary)
+            : undefined,
       });
     }
   }
 
-  // 校验视口显示设置
+  // 7. 校验视口显示设置
   const defView = createDefaultDisplaySettings();
   const rawView =
     typeof obj.displaySettings === 'object' && obj.displaySettings !== null
@@ -401,6 +570,10 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
         typeof rawBind.activeRoiEntityId === 'string' ? rawBind.activeRoiEntityId : null,
       activeGradingEntityId:
         typeof rawBind.activeGradingEntityId === 'string' ? rawBind.activeGradingEntityId : null,
+      activeAlignmentEntityId:
+        typeof rawBind.activeAlignmentEntityId === 'string'
+          ? rawBind.activeAlignmentEntityId
+          : null,
     },
     gradingConfig: {
       direction: rawGrad.direction === 1 ? 1 : 0,
@@ -417,6 +590,53 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
       ),
       stitchTerrain: asBoolean(rawGrad.stitchTerrain, defGrad.stitchTerrain),
       stages: stages.length > 0 ? stages : defGrad.stages,
+    },
+    gridEarthworkConfig: {
+      cellSize: Math.max(0.5, Math.min(500.0, asFiniteNumber(rawGridEw.cellSize, defGridEw.cellSize))),
+      rotationDeg: asFiniteNumber(rawGridEw.rotationDeg, defGridEw.rotationDeg),
+      useUniformDesignElevation: asBoolean(
+        rawGridEw.useUniformDesignElevation,
+        defGridEw.useUniformDesignElevation
+      ),
+      designGlobalZ: asFiniteNumber(rawGridEw.designGlobalZ, defGridEw.designGlobalZ),
+      showGridOverlay: asBoolean(rawGridEw.showGridOverlay, defGridEw.showGridOverlay),
+      showZeroContours: asBoolean(rawGridEw.showZeroContours, defGridEw.showZeroContours),
+    },
+    sectionEarthworkConfig: {
+      startMileage: asFiniteNumber(rawSecEw.startMileage, defSecEw.startMileage),
+      stationInterval: Math.max(
+        0.5,
+        asFiniteNumber(rawSecEw.stationInterval, defSecEw.stationInterval)
+      ),
+      includeAlignmentVertices: asBoolean(
+        rawSecEw.includeAlignmentVertices,
+        defSecEw.includeAlignmentVertices
+      ),
+      leftWidth: Math.max(0, asFiniteNumber(rawSecEw.leftWidth, defSecEw.leftWidth)),
+      rightWidth: Math.max(0, asFiniteNumber(rawSecEw.rightWidth, defSecEw.rightWidth)),
+      sampleStep: Math.max(0.1, asFiniteNumber(rawSecEw.sampleStep, defSecEw.sampleStep)),
+      useUniformDesignElevation: asBoolean(
+        rawSecEw.useUniformDesignElevation,
+        defSecEw.useUniformDesignElevation
+      ),
+      designGlobalZ: asFiniteNumber(rawSecEw.designGlobalZ, defSecEw.designGlobalZ),
+      volumeMethod: rawSecEw.volumeMethod === 1 ? 1 : 0,
+      showProfileOverlay: asBoolean(rawSecEw.showProfileOverlay, defSecEw.showProfileOverlay),
+    },
+    balanceElevationConfig: {
+      cutToFillRatio: Math.max(
+        0.05,
+        Math.min(10.0, asFiniteNumber(rawBal.cutToFillRatio, defBal.cutToFillRatio))
+      ),
+      targetNetVolumeM3: asFiniteNumber(rawBal.targetNetVolumeM3, defBal.targetNetVolumeM3),
+      elevationToleranceM: Math.max(
+        1e-6,
+        asFiniteNumber(rawBal.elevationToleranceM, defBal.elevationToleranceM)
+      ),
+      showBalancePlaneOverlay: asBoolean(
+        rawBal.showBalancePlaneOverlay,
+        defBal.showBalancePlaneOverlay
+      ),
     },
     earthworkTasks,
     displaySettings: {

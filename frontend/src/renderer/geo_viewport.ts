@@ -1,22 +1,23 @@
 /**
  * @file geo_viewport.ts
- * @brief Z-up 多期测绘三维交互主视口（统一 AutoCAD 导航规范 + 全通道渲染 + 选区/高程点高亮引擎）
+ * @brief Z-up 多期测绘三维交互主视口（统一 AutoCAD 导航 + 四大算量三维成果可视化引擎 v3.1.0）
  *
- * 本次第一阶段核心交互架构统一：
- *   1. 【彻底根治鼠标模态冲突 — 统一 AutoCAD 3D 导航键位规范】：
- *      - **滚轮**：缩放视口（任意命令下恒定不变）；
- *      - **中键拖拽**：平移视口（任意命令下恒定不变）；
- *      - **右键拖拽 / Shift + 中键拖拽**：3D 模式下自由轨道旋转，2D 模式下平移（即使处于
- *        `PLINE` / `3DPOLY` / `SELECT` / `ERASE` 命令中也可随时顺滑调整视角而不打断命令！）；
- *      - **左键**：完全释放 `OrbitControls` 占用，100% 专用于当前命令（空闲浏览态支持 AutoCAD
- *        Pickfirst 单击预选与左键拉框预选：左→右蓝实线窗选 Window，右→左绿虚线窗交 Crossing；
- *        绘图态专用于落点；拓扑编辑态专用于拾取顶点/边/面）；
- *      - **右键短按（位移 <= 5px）**：绘图态或选择态下等同 AutoCAD 回车确认/完成。
- *   2. 【统一显示配置批量同步 (`applyDisplaySettings`)】：
- *      - 接收 `ViewportDisplaySettings` 快照，一键同步全部 14 项视口与着色器参数，
- *        无缝支撑视口悬浮控制条与 `.geoproj` 工程存档恢复。
- *   3. 【多期点云 EDL 真实深度混合 + 真实去重拓扑格网 + 高程夸张精确射线反算】：
- *      - 完整保留高程夸张倍率 (1.0x ~ 5.0x) 与精确逆缩放拾取、四平面视锥体反算及选中三角形高亮。
+ * 第二阶段核心三维可视化能力升级（全部挂载于 `terrainWorldGroup`，与高程立体夸张倍率 100% 同步）：
+ *   1. 【方格网法三维成果合批叠加 (`updateGridEarthworkOverlay`)】：
+ *      - 将全部有效方格单元边线合批为单一 `THREE.LineSegments` 缓冲（1 次 DrawCall 流畅渲染数万格），
+ *        按各格净挖填属性以顶点色直观区分：挖方格（珊瑚红 `#f87171`）、填方格（天蓝 `#38bdf8`）、
+ *        跨零混合格（琥珀金 `#fbbf24`）、残缺边缘格（青灰 `#94a3b8`）；
+ *      - 将 Marching Squares 提取的全部**零填挖分界线段**合批为独立高对比亮品红折线层
+ *        (`#ff2e93`)，可一键独立开关显示而不重算缓冲区。
+ *   2. 【横断面法三维断面线与单桩高亮 (`updateSectionEarthworkOverlay` / `highlightSectionStation`)】：
+ *      - 同步叠加路线中心线（翡翠绿 `#10b981`）、各桩号原地面三维横断面线（亮橙 `#fb923c`）、
+ *        各桩号设计面三维横断面线（亮青 `#38bdf8`）及中桩位置标记点；
+ *      - 点击右侧桩号明细表任意一行时，三维视口即时以加粗高亮白/金线锁定该桩号断面便于精准核查。
+ *   3. 【土方零填挖平衡标高三维参考平面 (`updateBalanceElevationPlane`)】：
+ *      - 利用 `THREE.ShapeUtils.triangulateShape` 对任意凸/凹 ROI 范围线精确耳切三角化，
+ *        在试算得到的最优平衡标高 $H^*$ 处渲染半透明翠绿参考水平面与发光边界环，直观呈现“削峰填谷”效果。
+ *   4. 【完整保留第一阶段统一 AutoCAD 3D 鼠标导航与多期点云/TIN/选区高亮】：
+ *      - 滚轮缩放 | 中键拖拽平移 | 右键拖拽或 Shift+中键旋转 | 左键专用于选择、拉框与当前命令。
  */
 
 import * as THREE from 'three';
@@ -32,7 +33,9 @@ import {
   tessellateEntityToPoints,
 } from '../cad/cad_types';
 import {
+  GridCellDetail,
   RayHitResult,
+  SectionStationRecord,
   SlotId,
   SurfaceSlot,
   isSystemDerivedSlot,
@@ -67,7 +70,7 @@ export interface ViewportStatsSummary {
 }
 
 /**
- * 释放 Three.js Group 内全部子对象的几何体与材质显存资源
+ * 彻底释放 Three.js Group 内全部子对象的几何体与材质 GPU 显存资源
  */
 function clearThreeGroupResources(group: THREE.Group): void {
   while (group.children.length > 0) {
@@ -154,6 +157,12 @@ export class GeoViewport3D {
   private readonly cadSnapMarkerObj: THREE.LineLoop;
   private readonly cadFocusVertexObj: THREE.Mesh;
 
+  // 第二阶段新增：方格网法、横断面法（含单桩高亮）与平衡标高三维参考平面叠加组
+  private readonly gridEarthworkOverlayGroup: THREE.Group;
+  private readonly sectionEarthworkOverlayGroup: THREE.Group;
+  private readonly sectionHighlightGroup: THREE.Group;
+  private readonly balancePlaneOverlayGroup: THREE.Group;
+
   // AutoCAD 命令交互态标志
   private cadDrawingActive = false;
   private cadSelectionCommandActive = false;
@@ -164,7 +173,7 @@ export class GeoViewport3D {
   private cadSnapWorldPos: [number, number, number] | null = null;
   private cadFocusWorldPos: [number, number, number] | null = null;
 
-  // AutoCAD 窗选/窗交拉框状态（同时支持拖拽拉框与两点依次点击拉框）
+  // AutoCAD 窗选/窗交拉框状态
   private isPointerDownLeft = false;
   private pointerDownOffset = new THREE.Vector2();
   private selectionBoxDragActive = false;
@@ -215,7 +224,7 @@ export class GeoViewport3D {
   constructor(canvas: HTMLCanvasElement, bridge: IGeoKernelBridge) {
     this.canvas = canvas;
     this.bridge = bridge;
-    frontendLogger.info('VIEWPORT', '正在初始化 WebGL2 Z-up 统一 AutoCAD 导航三维主视口...');
+    frontendLogger.info('VIEWPORT', '正在初始化 WebGL2 Z-up 四大土方算量三维主视口 (v3.1)...');
 
     this.renderer = new THREE.WebGLRenderer({
       canvas: this.canvas,
@@ -230,10 +239,6 @@ export class GeoViewport3D {
     this.camera.up.set(0, 0, 1);
     this.camera.position.set(0, -350, 280);
 
-    // 统一 AutoCAD 3D 鼠标导航配置：
-    //   - LEFT  = null（完全交给左键选择、拉框、CAD 落点与拓扑拾取，绝不打架）
-    //   - MIDDLE = 平移（按住 Shift+中键 时在捕获阶段自动切换为 3D 旋转）
-    //   - RIGHT  = 3D 旋转（短按不拖拽时自动作为 AutoCAD 确认/完成）
     this.controls = new OrbitControls(this.camera, this.canvas);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
@@ -347,6 +352,23 @@ export class GeoViewport3D {
     this.wholeTinHighlightGroup.name = 'WholeTinSelectionHighlight';
     this.terrainWorldGroup.add(this.wholeTinHighlightGroup);
 
+    // 初始化第二阶段三大算量三维成果可视化容器（全部挂于 terrainWorldGroup 实现 Z 夸张联动）
+    this.gridEarthworkOverlayGroup = new THREE.Group();
+    this.gridEarthworkOverlayGroup.name = 'GridEarthworkOverlay';
+    this.terrainWorldGroup.add(this.gridEarthworkOverlayGroup);
+
+    this.sectionEarthworkOverlayGroup = new THREE.Group();
+    this.sectionEarthworkOverlayGroup.name = 'SectionEarthworkOverlay';
+    this.terrainWorldGroup.add(this.sectionEarthworkOverlayGroup);
+
+    this.sectionHighlightGroup = new THREE.Group();
+    this.sectionHighlightGroup.name = 'SectionStationHighlight';
+    this.terrainWorldGroup.add(this.sectionHighlightGroup);
+
+    this.balancePlaneOverlayGroup = new THREE.Group();
+    this.balancePlaneOverlayGroup.name = 'BalanceElevationPlaneOverlay';
+    this.terrainWorldGroup.add(this.balancePlaneOverlayGroup);
+
     const snapSquareGeo = new THREE.BufferGeometry();
     snapSquareGeo.setAttribute(
       'position',
@@ -370,7 +392,6 @@ export class GeoViewport3D {
     this.canvas.addEventListener('contextmenu', this.handleCanvasContextMenu);
     this.canvas.addEventListener('webglcontextlost', this.handleContextLost);
     this.canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
-    // 捕获阶段优先调整中键/右键的 Shift 旋转与平移映射，确保先于 OrbitControls 生效
     this.canvas.addEventListener('pointerdown', this.handlePointerDownCapture, { capture: true });
     this.canvas.addEventListener('pointerdown', this.handlePointerDown);
     this.canvas.addEventListener('pointermove', this.handlePointerMove);
@@ -379,11 +400,6 @@ export class GeoViewport3D {
     this.startRenderLoop();
   }
 
-  /**
-   * 捕获阶段动态设置中键/右键导航映射：
-   *   - 中键直接拖拽 = 平移；Shift + 中键拖拽（3D 模式）= 轨道旋转；
-   *   - 右键拖拽（3D 模式）= 轨道旋转；右键拖拽（2D 模式）= 平移。
-   */
   private handlePointerDownCapture = (e: PointerEvent): void => {
     if (e.button === 1) {
       this.controls.mouseButtons.MIDDLE =
@@ -480,12 +496,421 @@ export class GeoViewport3D {
   }
 
   // ============================================================================
-  // 一、统一显示配置同步 & AutoCAD 交互模式管理
+  // 一、第二阶段三大土方算量三维叠加可视化引擎（方格网 / 横断面 / 平衡标高面）
   // ============================================================================
 
   /**
-   * 一次性将工程级 `ViewportDisplaySettings` 完整应用至全部渲染通道与相机视角
+   * 渲染国标方格网法三维分色格网线与 Marching Squares 零填挖分界线（全量合批为 2 个 DrawCall）
+   *
+   * 设色规范：
+   *   - 纯挖方格（珊瑚红 `#f87171`）
+   *   - 纯填方格（天蓝 `#38bdf8`）
+   *   - 跨零挖填混合格（琥珀金 `#fbbf24`）
+   *   - 零填挖分界线（高亮品红 `#ff2e93`，`depthTest: false` 清晰穿透显示）
    */
+  public updateGridEarthworkOverlay(
+    cells: readonly GridCellDetail[],
+    zeroContours: ReadonlyArray<[number, number, number, number, number, number]>,
+    showGrid: boolean,
+    showZeroContours: boolean
+  ): void {
+    clearThreeGroupResources(this.gridEarthworkOverlayGroup);
+
+    // 1. 合批构建全部有效方格边线（每格 4 条边 = 8 顶点 = 24 floats）
+    const cellCount = cells.length;
+    if (cellCount > 0) {
+      const posArr = new Float32Array(cellCount * 24);
+      const colArr = new Float32Array(cellCount * 24);
+      const cCut = new THREE.Color(0xf87171);
+      const cFill = new THREE.Color(0x38bdf8);
+      const cMix = new THREE.Color(0xfbbf24);
+      const cNeutral = new THREE.Color(0x94a3b8);
+
+      let pOff = 0;
+      let cOff = 0;
+
+      for (let i = 0; i < cellCount; ++i) {
+        const cell = cells[i];
+        let color = cNeutral;
+        if (cell.cutVolumeM3 > 1e-4 && cell.fillVolumeM3 > 1e-4) {
+          color = cMix;
+        } else if (cell.cutVolumeM3 > 1e-4) {
+          color = cCut;
+        } else if (cell.fillVolumeM3 > 1e-4) {
+          color = cFill;
+        }
+
+        // 计算四个角点安全贴地抬升 Z（避免无效边缘角点落到 0 引发竖直尖刺）
+        let sumValidZ = 0;
+        let validCnt = 0;
+        for (let k = 0; k < 4; ++k) {
+          if ((cell.validCornerMask & (1 << k)) !== 0) {
+            sumValidZ += Math.max(cell.origZ[k], cell.designZ[k]);
+            ++validCnt;
+          }
+        }
+        const fallbackZ =
+          validCnt > 0 ? sumValidZ / validCnt : 0.5 * (this.globalMinZ + this.globalMaxZ);
+
+        const cz: [number, number, number, number] = [0, 0, 0, 0];
+        for (let k = 0; k < 4; ++k) {
+          const zBase =
+            (cell.validCornerMask & (1 << k)) !== 0
+              ? Math.max(cell.origZ[k], cell.designZ[k])
+              : fallbackZ;
+          cz[k] = zBase + 0.14;
+        }
+
+        // 依次写入 4 条边: (0-1), (1-2), (2-3), (3-0)
+        for (let e = 0; e < 4; ++e) {
+          const a = e;
+          const b = (e + 1) & 3;
+          posArr[pOff++] = cell.cornerX[a];
+          posArr[pOff++] = cell.cornerY[a];
+          posArr[pOff++] = cz[a];
+          posArr[pOff++] = cell.cornerX[b];
+          posArr[pOff++] = cell.cornerY[b];
+          posArr[pOff++] = cz[b];
+
+          colArr[cOff++] = color.r;
+          colArr[cOff++] = color.g;
+          colArr[cOff++] = color.b;
+          colArr[cOff++] = color.r;
+          colArr[cOff++] = color.g;
+          colArr[cOff++] = color.b;
+        }
+      }
+
+      const gridGeo = new THREE.BufferGeometry();
+      gridGeo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+      gridGeo.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
+      const gridMat = new THREE.LineBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: 0.78,
+        depthTest: true,
+      });
+      const gridLines = new THREE.LineSegments(gridGeo, gridMat);
+      gridLines.name = 'GridCellsWire';
+      gridLines.visible = showGrid;
+      gridLines.renderOrder = 930;
+      this.gridEarthworkOverlayGroup.add(gridLines);
+    }
+
+    // 2. 合批构建全部 Marching Squares 零填挖分界线段
+    const segCount = zeroContours.length;
+    if (segCount > 0) {
+      const zeroArr = new Float32Array(segCount * 6);
+      for (let i = 0; i < segCount; ++i) {
+        const s = zeroContours[i];
+        const b = i * 6;
+        zeroArr[b + 0] = s[0];
+        zeroArr[b + 1] = s[1];
+        zeroArr[b + 2] = s[2] + 0.24;
+        zeroArr[b + 3] = s[3];
+        zeroArr[b + 4] = s[4];
+        zeroArr[b + 5] = s[5] + 0.24;
+      }
+      const zeroGeo = new THREE.BufferGeometry();
+      zeroGeo.setAttribute('position', new THREE.BufferAttribute(zeroArr, 3));
+      const zeroMat = new THREE.LineBasicMaterial({
+        color: 0xff2e93,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.96,
+      });
+      const zeroLines = new THREE.LineSegments(zeroGeo, zeroMat);
+      zeroLines.name = 'GridZeroContours';
+      zeroLines.visible = showZeroContours;
+      zeroLines.renderOrder = 965;
+      this.gridEarthworkOverlayGroup.add(zeroLines);
+    }
+  }
+
+  /**
+   * O(1) 切换方格网边线与零填挖分界线可见性（不重建 GPU 缓冲）
+   */
+  public setGridEarthworkOverlayVisible(showGrid: boolean, showZeroContours: boolean): void {
+    const gridObj = this.gridEarthworkOverlayGroup.getObjectByName('GridCellsWire');
+    if (gridObj) gridObj.visible = showGrid;
+    const zeroObj = this.gridEarthworkOverlayGroup.getObjectByName('GridZeroContours');
+    if (zeroObj) zeroObj.visible = showZeroContours;
+  }
+
+  /**
+   * 渲染线性工程横断面法三维成果：中心线 + 全桩号原地面断面线(橙) + 设计面断面线(青) + 中桩点(黄)
+   */
+  public updateSectionEarthworkOverlay(
+    stations: readonly SectionStationRecord[],
+    alignmentPts: ReadonlyArray<[number, number, number]>,
+    showOverlay: boolean
+  ): void {
+    clearThreeGroupResources(this.sectionEarthworkOverlayGroup);
+    clearThreeGroupResources(this.sectionHighlightGroup);
+
+    // 1. 中心线高亮折线
+    if (alignmentPts.length >= 2) {
+      const aVerts: number[] = [];
+      for (const p of alignmentPts) {
+        aVerts.push(p[0], p[1], p[2] + 0.26);
+      }
+      const aGeo = new THREE.BufferGeometry();
+      aGeo.setAttribute('position', new THREE.Float32BufferAttribute(aVerts, 3));
+      const aLine = new THREE.Line(
+        aGeo,
+        new THREE.LineBasicMaterial({ color: 0x10b981, depthTest: false })
+      );
+      aLine.renderOrder = 962;
+      this.sectionEarthworkOverlayGroup.add(aLine);
+    }
+
+    // 2. 合批全部桩号的原地面三维断面折线与设计面三维断面折线
+    const origSegs: number[] = [];
+    const designSegs: number[] = [];
+    const stakePts: number[] = [];
+
+    for (const st of stations) {
+      if (st.centerValid) {
+        stakePts.push(
+          st.centerLocalPos[0],
+          st.centerLocalPos[1],
+          Math.max(st.centerOrigZ, st.centerDesignZ) + 0.28
+        );
+      }
+
+      const op = st.origProfile3d;
+      for (let i = 1; i < op.length; ++i) {
+        origSegs.push(
+          op[i - 1][0], op[i - 1][1], op[i - 1][2] + 0.16,
+          op[i][0], op[i][1], op[i][2] + 0.16
+        );
+      }
+
+      const dp = st.designProfile3d;
+      for (let i = 1; i < dp.length; ++i) {
+        designSegs.push(
+          dp[i - 1][0], dp[i - 1][1], dp[i - 1][2] + 0.19,
+          dp[i][0], dp[i][1], dp[i][2] + 0.19
+        );
+      }
+    }
+
+    if (origSegs.length >= 6) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(origSegs, 3));
+      const lines = new THREE.LineSegments(
+        geo,
+        new THREE.LineBasicMaterial({
+          color: 0xf97316,
+          transparent: true,
+          opacity: 0.9,
+        })
+      );
+      lines.renderOrder = 942;
+      this.sectionEarthworkOverlayGroup.add(lines);
+    }
+
+    if (designSegs.length >= 6) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(designSegs, 3));
+      const lines = new THREE.LineSegments(
+        geo,
+        new THREE.LineBasicMaterial({
+          color: 0x38bdf8,
+          transparent: true,
+          opacity: 0.92,
+        })
+      );
+      lines.renderOrder = 944;
+      this.sectionEarthworkOverlayGroup.add(lines);
+    }
+
+    if (stakePts.length >= 3) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(stakePts, 3));
+      const pts = new THREE.Points(
+        geo,
+        new THREE.PointsMaterial({
+          color: 0xfde047,
+          size: 5.5,
+          sizeAttenuation: false,
+          depthTest: false,
+        })
+      );
+      pts.renderOrder = 964;
+      this.sectionEarthworkOverlayGroup.add(pts);
+    }
+
+    this.sectionEarthworkOverlayGroup.visible = showOverlay;
+    this.sectionHighlightGroup.visible = showOverlay;
+  }
+
+  public setSectionEarthworkOverlayVisible(visible: boolean): void {
+    this.sectionEarthworkOverlayGroup.visible = visible;
+    this.sectionHighlightGroup.visible = visible;
+  }
+
+  /**
+   * 高亮右侧桩号明细表中用户点击选中的单个横断面（亮白设计线 + 亮金原地面线 + 中桩红点）
+   */
+  public highlightSectionStation(station: SectionStationRecord | null): void {
+    clearThreeGroupResources(this.sectionHighlightGroup);
+    if (!station) return;
+
+    if (station.origProfile3d.length >= 2) {
+      const verts: number[] = [];
+      for (const p of station.origProfile3d) verts.push(p[0], p[1], p[2] + 0.30);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+      const line = new THREE.Line(
+        geo,
+        new THREE.LineBasicMaterial({ color: 0xfef08a, depthTest: false })
+      );
+      line.renderOrder = 982;
+      this.sectionHighlightGroup.add(line);
+    }
+
+    if (station.designProfile3d.length >= 2) {
+      const verts: number[] = [];
+      for (const p of station.designProfile3d) verts.push(p[0], p[1], p[2] + 0.34);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+      const line = new THREE.Line(
+        geo,
+        new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: false })
+      );
+      line.renderOrder = 984;
+      this.sectionHighlightGroup.add(line);
+    }
+
+    const ptGeo = new THREE.BufferGeometry();
+    ptGeo.setAttribute(
+      'position',
+      new THREE.Float32BufferAttribute(
+        [
+          station.centerLocalPos[0],
+          station.centerLocalPos[1],
+          Math.max(station.centerOrigZ, station.centerDesignZ) + 0.36,
+        ],
+        3
+      )
+    );
+    const pt = new THREE.Points(
+      ptGeo,
+      new THREE.PointsMaterial({
+        color: 0xf43f5e,
+        size: 10.0,
+        sizeAttenuation: false,
+        depthTest: false,
+      })
+    );
+    pt.renderOrder = 986;
+    this.sectionHighlightGroup.add(pt);
+  }
+
+  /**
+   * 渲染土方零填挖平衡标高半透明三维水平参考面（自动按任意凹凸 ROI 耳切裁剪或对齐地形外包矩形）
+   */
+  public updateBalanceElevationPlane(
+    localZ: number | null,
+    boundsMin: [number, number, number],
+    boundsMax: [number, number, number],
+    roiPolygon?: ReadonlyArray<[number, number, number]>,
+    visible = true
+  ): void {
+    clearThreeGroupResources(this.balancePlaneOverlayGroup);
+    if (localZ === null || !Number.isFinite(localZ)) return;
+
+    // 1. 准备平面轮廓顶点（优先使用闭合 ROI，否则使用地形外包矩形）
+    const contour2D: THREE.Vector2[] = [];
+    if (roiPolygon && roiPolygon.length >= 3) {
+      for (const p of roiPolygon) {
+        if (
+          contour2D.length === 0 ||
+          Math.hypot(
+            p[0] - contour2D[contour2D.length - 1].x,
+            p[1] - contour2D[contour2D.length - 1].y
+          ) > 1e-4
+        ) {
+          contour2D.push(new THREE.Vector2(p[0], p[1]));
+        }
+      }
+      if (
+        contour2D.length >= 2 &&
+        contour2D[0].distanceTo(contour2D[contour2D.length - 1]) < 1e-4
+      ) {
+        contour2D.pop();
+      }
+    }
+
+    if (contour2D.length < 3) {
+      contour2D.length = 0;
+      contour2D.push(
+        new THREE.Vector2(boundsMin[0], boundsMin[1]),
+        new THREE.Vector2(boundsMax[0], boundsMin[1]),
+        new THREE.Vector2(boundsMax[0], boundsMax[1]),
+        new THREE.Vector2(boundsMin[0], boundsMax[1])
+      );
+    }
+
+    // 2. 利用 Three.js 内置耳切算法安全三角化任意凹凸平面轮廓
+    const faces = THREE.ShapeUtils.triangulateShape(contour2D, []);
+    if (faces.length > 0) {
+      const meshVerts: number[] = [];
+      for (const [i0, i1, i2] of faces) {
+        const a = contour2D[i0];
+        const b = contour2D[i1];
+        const c = contour2D[i2];
+        meshVerts.push(a.x, a.y, localZ, b.x, b.y, localZ, c.x, c.y, localZ);
+      }
+      const planeGeo = new THREE.BufferGeometry();
+      planeGeo.setAttribute('position', new THREE.Float32BufferAttribute(meshVerts, 3));
+      const planeMat = new THREE.MeshBasicMaterial({
+        color: 0x10b981,
+        transparent: true,
+        opacity: 0.34,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const planeMesh = new THREE.Mesh(planeGeo, planeMat);
+      planeMesh.renderOrder = 925;
+      this.balancePlaneOverlayGroup.add(planeMesh);
+    }
+
+    // 3. 绘制平衡面发光外轮廓边框
+    const borderVerts: number[] = [];
+    for (const p of contour2D) borderVerts.push(p.x, p.y, localZ + 0.04);
+    borderVerts.push(contour2D[0].x, contour2D[0].y, localZ + 0.04);
+    const borderGeo = new THREE.BufferGeometry();
+    borderGeo.setAttribute('position', new THREE.Float32BufferAttribute(borderVerts, 3));
+    const borderLine = new THREE.Line(
+      borderGeo,
+      new THREE.LineBasicMaterial({ color: 0x34d399, depthTest: false })
+    );
+    borderLine.renderOrder = 960;
+    this.balancePlaneOverlayGroup.add(borderLine);
+
+    this.balancePlaneOverlayGroup.visible = visible;
+  }
+
+  public setBalancePlaneOverlayVisible(visible: boolean): void {
+    this.balancePlaneOverlayGroup.visible = visible;
+  }
+
+  /**
+   * 一次性清空全部第二阶段算量叠加层（方格网、零填挖线、横断面线与平衡参考平面）
+   */
+  public clearAllEarthworkAnalysisOverlays(): void {
+    clearThreeGroupResources(this.gridEarthworkOverlayGroup);
+    clearThreeGroupResources(this.sectionEarthworkOverlayGroup);
+    clearThreeGroupResources(this.sectionHighlightGroup);
+    clearThreeGroupResources(this.balancePlaneOverlayGroup);
+  }
+
+  // ============================================================================
+  // 二、统一显示配置同步 & AutoCAD 交互模式管理
+  // ============================================================================
+
   public applyDisplaySettings(settings: ViewportDisplaySettings): void {
     this.setAllTinSurfaceVisible(settings.showSurface);
     this.setAllTinWireframe(settings.showWireframe);
@@ -644,7 +1069,7 @@ export class GeoViewport3D {
   }
 
   // ============================================================================
-  // 二、CAD 持久化实体、高程点、选中三角形与整幅三角网三维高亮渲染
+  // 三、CAD 持久化实体、高程点、选中三角形与整幅三角网三维高亮渲染
   // ============================================================================
 
   public syncCadEntities(
@@ -652,7 +1077,8 @@ export class GeoViewport3D {
     focusedEntityId: string | null,
     selectedEntityIds: ReadonlySet<string>,
     activeRoiId: string | null,
-    gradingContourId: string | null
+    gradingContourId: string | null,
+    activeAlignmentId: string | null = null
   ): void {
     clearThreeGroupResources(this.cadEntitiesGroup);
     const crossHalf = Math.max(0.45, Math.min(2.2, this.getWorldSnapRadius() * 0.35));
@@ -664,6 +1090,7 @@ export class GeoViewport3D {
       const isFocused = ent.id === focusedEntityId;
       const isRoi = ent.id === activeRoiId;
       const isGrading = ent.id === gradingContourId;
+      const isAlignment = ent.id === activeAlignmentId;
 
       if (ent.kind === 'POINT') {
         const v = ent.vertices[0];
@@ -721,6 +1148,7 @@ export class GeoViewport3D {
       let lineColor = new THREE.Color(ent.colorHex);
       if (isInSelection) lineColor = new THREE.Color(0x00f5ff);
       else if (isFocused) lineColor = new THREE.Color(0xfff04d);
+      else if (isAlignment) lineColor = new THREE.Color(0x10b981);
       else if (isRoi) lineColor = new THREE.Color(0x22d3ee);
       else if (isGrading) lineColor = new THREE.Color(0xf97316);
 
@@ -728,15 +1156,15 @@ export class GeoViewport3D {
         lineGeo,
         new THREE.LineBasicMaterial({
           color: lineColor,
-          depthTest: !(isInSelection || isFocused),
+          depthTest: !(isInSelection || isFocused || isAlignment),
           transparent: true,
-          opacity: isInSelection || isFocused ? 1.0 : 0.94,
+          opacity: isInSelection || isFocused || isAlignment ? 1.0 : 0.94,
         })
       );
       lineObj.renderOrder = isInSelection ? 970 : isFocused ? 960 : 920;
       this.cadEntitiesGroup.add(lineObj);
 
-      if (isInSelection || isFocused || ent.kind === '3DPOLY') {
+      if (isInSelection || isFocused || isAlignment || ent.kind === '3DPOLY') {
         const vPositions: number[] = [];
         for (const v of ent.vertices) {
           const vz = ent.kind === 'PLINE' ? ent.constantLocalZ : v.z;
@@ -970,7 +1398,7 @@ export class GeoViewport3D {
   }
 
   // ============================================================================
-  // 三、多期渲染图层池与独立显示通道控制
+  // 四、多期渲染图层池与独立显示通道控制
   // ============================================================================
 
   registerPeriodLayer(
@@ -1074,6 +1502,7 @@ export class GeoViewport3D {
     this.updateGradingOverlayLines([], []);
     this.setSelectedTinTrianglesHighlight([]);
     this.setWholeTinSelectedBounds([]);
+    this.clearAllEarthworkAnalysisOverlays();
   }
 
   getOctreeManager(slot: SlotId): OctreeLodManager | undefined {
@@ -1336,7 +1765,7 @@ export class GeoViewport3D {
   }
 
   // ============================================================================
-  // 四、射线计算、AutoCAD 选框与统一鼠标事件路由
+  // 五、射线计算、AutoCAD 选框与统一鼠标事件路由
   // ============================================================================
 
   private getCanvasOffset(clientX: number, clientY: number): { x: number; y: number } {
@@ -1432,7 +1861,6 @@ export class GeoViewport3D {
   private handlePointerMove = (e: PointerEvent): void => {
     const off = this.getCanvasOffset(e.clientX, e.clientY);
 
-    // 1. AutoCAD 左键拖拽拉框（在 SELECT/ERASE 态与空闲浏览 Pickfirst 态均无缝支持）
     if (this.isLeftBoxSelectionPermitted()) {
       if (this.selectionBoxTwoClickAnchor) {
         this.activeSelectionRect = this.buildAutoCadSelectionRect(
@@ -1463,7 +1891,6 @@ export class GeoViewport3D {
     const ray = this.computeUnscaledLocalRayFromOffset(off.x, off.y);
     const targetSlot = this.resolvePickTargetSlot();
 
-    // 2. CAD 绘图态：零延迟工作面交点驱动 60FPS 橡皮筋
     if (this.cadDrawingActive) {
       const planePt = this.intersectWorkingPlane(
         ray.origin,
@@ -1478,7 +1905,6 @@ export class GeoViewport3D {
       }
     }
 
-    // 3. 30ms 节流向 C++ 内核查询精确三维地形交点与大地坐标读数
     const now = performance.now();
     if (now - this.lastRayPickTime < 30) return;
     this.lastRayPickTime = now;
@@ -1536,9 +1962,6 @@ export class GeoViewport3D {
       this.isPointerDownLeft = false;
     }
 
-    // ------------------------------------------------------------------------
-    // 分支 0：左键拖拽拉框松手（SELECT/ERASE 态与空闲 Pickfirst 态共用）
-    // ------------------------------------------------------------------------
     if (e.button === 0 && this.selectionBoxDragActive && this.activeSelectionRect) {
       const finishedRect = { ...this.activeSelectionRect };
       this.cancelActiveSelectionBoxOverlay();
@@ -1550,11 +1973,7 @@ export class GeoViewport3D {
       return;
     }
 
-    // ------------------------------------------------------------------------
-    // 分支 A：AutoCAD SELECT / ERASE 命令态
-    // ------------------------------------------------------------------------
     if (this.cadSelectionCommandActive) {
-      // 右键短按（未拖拽旋转）：先取消未完选框，否则确认结束 SELECT / ERASE 命令
       if (e.button === 2 && moveDist <= 5.0) {
         if (this.selectionBoxTwoClickAnchor) {
           this.cancelActiveSelectionBoxOverlay();
@@ -1603,15 +2022,11 @@ export class GeoViewport3D {
       return;
     }
 
-    // 过滤右键拖拽旋转/中键拖拽平移后的抬起事件
     if (moveDist > 5.0) return;
 
     const ray = this.computeUnscaledLocalRayFromOffset(off.x, off.y);
     const targetSlot = this.resolvePickTargetSlot();
 
-    // ------------------------------------------------------------------------
-    // 分支 B：AutoCAD POINT / PLINE / 3DPOLY 绘图命令态
-    // ------------------------------------------------------------------------
     if (this.cadDrawingActive) {
       if (e.button === 2) {
         this.onCadPointerClick?.([0, 0, this.cadFallbackLocalZ], false, 2);
@@ -1650,9 +2065,6 @@ export class GeoViewport3D {
       return;
     }
 
-    // ------------------------------------------------------------------------
-    // 分支 C：空闲浏览态（优先 Pickfirst 预选 CAD 对象，否则透传常规地形/拓扑编辑拾取）
-    // ------------------------------------------------------------------------
     const dispatchTerrainPick = (): void => {
       if (targetSlot === null) {
         this.onViewportClickPick?.({
@@ -1713,7 +2125,7 @@ export class GeoViewport3D {
   };
 
   // ============================================================================
-  // 五、60FPS 双通道深度混合主渲染循环
+  // 六、60FPS 双通道深度混合主渲染循环与资源销毁
   // ============================================================================
 
   private startRenderLoop(): void {
@@ -1785,6 +2197,10 @@ export class GeoViewport3D {
     clearThreeGroupResources(this.cadPreviewGroup);
     clearThreeGroupResources(this.selectedTrianglesGroup);
     clearThreeGroupResources(this.wholeTinHighlightGroup);
+    clearThreeGroupResources(this.gridEarthworkOverlayGroup);
+    clearThreeGroupResources(this.sectionEarthworkOverlayGroup);
+    clearThreeGroupResources(this.sectionHighlightGroup);
+    clearThreeGroupResources(this.balancePlaneOverlayGroup);
 
     this.cadSnapMarkerObj.geometry.dispose();
     (this.cadSnapMarkerObj.material as THREE.Material).dispose();

@@ -1,24 +1,22 @@
 /**
  * @file inspector_controller.ts
- * @brief 顶部 5 步流程功能区 (Ribbon)、视口悬浮视图条与右侧上下文动态属性面板 (Context Inspector) 控制器
+ * @brief 顶部 5 步流程功能区 (Ribbon)、视口悬浮视图条与右侧上下文动态属性面板 (Context Inspector) 控制器 (v3.1.0)
  *
- * 核心交互价值：
- *   1. 【5 步工程流水线 Ribbon】：将全软件功能按「工程与数据 → 地形曲面 → CAD 绘测 → 场地与放坡 → 土方算量」
- *      清晰归类，每次只呈现当前工序的专属工具，彻底消除旧版满屏按钮堆砌的混乱感；
- *   2. 【视口悬浮视图控制条】：将 3D/2D 视角、三维实体面、格网线、独立等高线、立体光照、点云 EDL、
- *      基准网格、设色方案与高程立体夸张倍率从业务面板彻底剥离，随时随地一键调节视图；
- *   3. 【上下文动态属性与任务面板】：
- *      - 选中工程总览 → 展示工程名称编辑、文件存档状态、坐标原点与五步操作导引；
- *      - 选中某个曲面/期数 → 展示该期属性、配色、透明度、抽稀/长边重建、导出 `.sjw` 与卸载；
- *      - 选中某条 CAD 多段线或高程点 → 展示几何指标、业务绑定按钮，并提供**可交互逐节点坐标高程表**
- *        （可直接表内修改任意节点 E/N/H 或一键从三角网采样该节点高程）；
- *      - 启动“拓扑编辑 / 多级放坡 / 土方算量”任务 → 自动切至专属任务配置与成果报告视图。
+ * 第二阶段核心升级要点：
+ *   1. 【CAD 矢量属性面板新增“设中心线 / 取消中心线”一键绑定】：
+ *      - 选中任意开放或闭合 `PLINE` / `3DPOLY` 时，直接在右侧属性动作网格中提供“设中心线 / 取消中心线”
+ *        按钮，与“设算量范围(ROI)”、“设放坡轮廓”、“嵌特征线”、“裁剪 TIN”构成完整工程矢量闭环；
+ *   2. 【四大土方算量工作台动态标题与子模式无缝协同】：
+ *      - 当从顶部 Ribbon、左侧资源树或平衡标高回填按钮跳转至土方算量工作台时，自动同步激活对应的
+ *        子选项卡（三角网法 / 方格网法 / 横断面法 / 平衡标高试算）并刷新面板头部标题与历史成果摘要；
+ *   3. 【工程总览导引同步更新】：
+ *      - 第 5 步作业导引清晰呈现四大标准土方算量引擎与一键平衡标高联动流程。
  */
 
 import { CadPolylineEntity, computeEntityMetrics } from '../cad/cad_types';
 import { TinRenderMode } from '../shaders/terrain_tin_shader';
 import { SlotId, SurfaceSlot } from '../types/geo_protocol';
-import { RibbonTabId } from '../types/project_schema';
+import { EarthworkSubMode, RibbonTabId } from '../types/project_schema';
 import { AppSharedContext } from './app_state';
 
 export interface InspectorControllerHooks {
@@ -26,7 +24,11 @@ export interface InspectorControllerHooks {
   onRenameProject: (newName: string) => void;
   onRenamePeriod: (slot: SlotId, newName: string) => void;
   onChangePeriodColor: (slot: SlotId, colorHex: string) => void;
-  onRebuildPeriodTin: (slot: SlotId, decimationStep: number, maxEdgeLength: number) => Promise<void>;
+  onRebuildPeriodTin: (
+    slot: SlotId,
+    decimationStep: number,
+    maxEdgeLength: number
+  ) => Promise<void>;
   onSetActiveEditSlot: (slot: SlotId) => void;
   onExportSlotSjw: (slot: SlotId, label: string) => Promise<void>;
   onRemovePeriod: (slot: SlotId) => Promise<void>;
@@ -35,6 +37,7 @@ export interface InspectorControllerHooks {
   onDeleteCadEntity: (id: string) => void;
   onOpenConvertPlineModal: (id: string) => void;
   onToggleCadRoi: (id: string) => void;
+  onToggleCadAlignment: (id: string) => void;
   onToggleCadGradingContour: (id: string) => void;
   onApplyCadBreakline: (id: string) => Promise<void>;
   onApplyCadClipTin: (id: string) => Promise<void>;
@@ -47,6 +50,7 @@ export interface InspectorControllerHooks {
     elevH: number
   ) => void;
   onSampleCadVertexFromTin: (entityId: string, vertexIndex: number) => Promise<void>;
+  onSwitchEarthworkSubMode: (mode: EarthworkSubMode) => void;
   onDisplayHistoricalEarthworkTask: (taskId: string) => void;
 }
 
@@ -96,7 +100,11 @@ export class InspectorController {
       } else if (tab === 'grading') {
         this.ctx.setInspectorTarget({ kind: 'grading_task' });
       } else if (tab === 'earthwork') {
-        this.ctx.setInspectorTarget({ kind: 'earthwork_task', taskId: null });
+        this.ctx.setInspectorTarget({
+          kind: 'earthwork_task',
+          taskId: null,
+          subMode: this.ctx.activeEarthworkSubMode,
+        });
       }
     }
   }
@@ -108,7 +116,6 @@ export class InspectorController {
   private bindViewportFloatingBarEvents(): void {
     const ds = (): typeof this.ctx.displaySettings => this.ctx.displaySettings;
 
-    // 视图设置高级抽屉展开/收起按钮
     document.getElementById('btn-toggle-view-drawer')?.addEventListener('click', () => {
       const drawer = document.getElementById('viewport-view-drawer');
       const btn = document.getElementById('btn-toggle-view-drawer');
@@ -131,7 +138,7 @@ export class InspectorController {
       this.ctx.viewport.setViewMode('2d');
       this.syncViewModeButtons();
       this.ctx.markProjectDirty();
-      this.ctx.setStatus('已切换至 2D 正射俯视模式（北朝上，最适合 AutoCAD 绘线与框选）');
+      this.ctx.setStatus('已切换至 2D 正射俯视模式（北朝上，最适合 AutoCAD 绘线、框选与核对方格网）');
     });
 
     document.getElementById('chk-show-3d-surface')?.addEventListener('change', (e) => {
@@ -204,7 +211,7 @@ export class InspectorController {
       this.ctx.setStatus(
         ds().showSurface
           ? `三维实体设色方案已切换为: ${label}`
-          : `已切换设色方案为 [${label}]（请勾选“实体面”以查看着色曲面）`
+          : `已切换设色方案为 [${label}]（请勾选“实体”以查看着色曲面）`
       );
     });
 
@@ -245,7 +252,7 @@ export class InspectorController {
   }
 
   /**
-   * 从 `ctx.displaySettings` 反向刷新全部视口悬浮条控件并应用至 WebGL2 渲染器（启动与打开工程时调用）
+   * 从 `ctx.displaySettings` 反向刷新全部视口悬浮条控件并应用至 WebGL2 渲染器
    */
   public syncDisplayControlsFromState(): void {
     const s = this.ctx.displaySettings;
@@ -330,16 +337,25 @@ export class InspectorController {
         showOnly('grading');
         return;
 
-      case 'earthwork_task':
+      case 'earthwork_task': {
+        if (target.subMode) {
+          this.hooks.onSwitchEarthworkSubMode(target.subMode);
+        }
+        const hist = this.ctx.findEarthworkTask(target.taskId);
         if (titleEl) {
-          const hist = this.ctx.findEarthworkTask(target.taskId);
-          titleEl.textContent = hist ? `算量报告 · ${hist.name}` : '任意两期三角网土方算量';
+          titleEl.textContent = hist
+            ? `算量报告 · ${hist.name}`
+            : this.getEarthworkModeTitle(this.ctx.activeEarthworkSubMode);
         }
         showOnly('earthwork');
         if (target.taskId) {
           this.hooks.onDisplayHistoricalEarthworkTask(target.taskId);
+        } else {
+          const metaBox = document.getElementById('ew-active-task-meta');
+          if (metaBox) metaBox.style.display = 'none';
         }
         return;
+      }
 
       case 'overview':
         if (titleEl) titleEl.textContent = '工程概况与作业导引';
@@ -364,6 +380,20 @@ export class InspectorController {
         showOnly('dynamic');
         if (dynView) this.renderCadEntityInspector(dynView, target.entityId);
         return;
+    }
+  }
+
+  private getEarthworkModeTitle(mode: EarthworkSubMode): string {
+    switch (mode) {
+      case 'grid_cells':
+        return '土方算量 · 国标方格网法';
+      case 'section':
+        return '土方算量 · 线性工程横断面法';
+      case 'balance':
+        return '土方算量 · 零填挖平衡标高试算';
+      case 'tin':
+      default:
+        return '土方算量 · 两期三角网三棱柱法';
     }
   }
 
@@ -411,11 +441,11 @@ export class InspectorController {
     guide.innerHTML = `
       <h3 class="card-title">五步标准化土方作业流程</h3>
       <ol class="workflow-guide-list">
-        <li><strong>1. 工程与数据</strong>：导入多期 <code>.dat</code> 点云或 <code>.sjw</code> 三角网，系统自动统一对齐坐标原点。</li>
-        <li><strong>2. 地形曲面</strong>：在左侧资源树选择目标曲面，切换至【地形曲面】执行抽稀重构、翻转边、特征线嵌入或删面修编。</li>
-        <li><strong>3. CAD 绘测</strong>：使用 AutoCAD 风格 <code>PLINE</code> / <code>3DPOLY</code> / <code>POINT</code> 绘测范围线与特征线，支持 <code>SELECT</code> 框选与 <code>ERASE</code> 删除。</li>
-        <li><strong>4. 场地与放坡</strong>：设置设计标高与多级边坡（支持最后一级自动延长至原地面相交），一键生成坡体与缝合地形。</li>
-        <li><strong>5. 土方算量</strong>：任选两期与范围线计算精确挖填土方量，归档对比方案并无损导出 <code>.sjw</code> 与 <code>.geoproj</code> 工程。</li>
+        <li><strong>1. 工程与数据</strong>：导入多期 <code>.dat</code> 点云或 <code>.sjw</code> 三角网，系统自动统一对齐全局主坐标原点。</li>
+        <li><strong>2. 地形曲面</strong>：在左侧资源树选中目标曲面，切换至【地形曲面】执行抽稀重构、翻转边、嵌入特征线或框选删面。</li>
+        <li><strong>3. CAD 绘测</strong>：使用 AutoCAD <code>PLINE</code> / <code>3DPOLY</code> / <code>POINT</code> 绘测范围线 (ROI)、路线中心线与放坡轮廓，支持 <code>SELECT</code> / <code>ERASE</code>。</li>
+        <li><strong>4. 场地与放坡</strong>：配置向内/向外多级边坡（支持最后一级自动延长至与原地面相交），一键生成坡体与无缝缝合地形。</li>
+        <li><strong>5. 四大土方算量</strong>：内置<strong>三角网三棱柱法</strong>、<strong>国标方格网法</strong>（含零填挖线）、<strong>横断面法</strong>（含三维断面线）与<strong>零填挖平衡标高自动试算</strong>，结果自动归档并可一键回填放坡标高。</li>
       </ol>
     `;
     container.appendChild(guide);
@@ -495,7 +525,6 @@ export class InspectorController {
       void this.hooks.onRemovePeriod(slot);
     });
 
-    // 构网参数与重构卡片
     const buildCard = document.createElement('div');
     buildCard.className = 'panel-card';
     buildCard.innerHTML = `
@@ -567,11 +596,12 @@ export class InspectorController {
     const rtc = this.ctx.masterRtcOrigin ?? [0, 0, 0];
     const metrics = computeEntityMetrics(ent, 1.0);
     const isRoi = ent.id === this.ctx.activeRoiEntityId;
+    const isAlignment = ent.id === this.ctx.activeAlignmentEntityId;
     const isGrading = ent.id === this.ctx.activeGradingEntityId;
 
     container.innerHTML = '';
 
-    // 1. CAD 矢量基础属性与工程动作卡片
+    // 1. CAD 矢量基础属性与工程角色绑定卡片
     const card = document.createElement('div');
     card.className = 'panel-card';
 
@@ -606,12 +636,14 @@ export class InspectorController {
       text: string,
       cls: string,
       disabled: boolean,
-      onClick: () => void
+      onClick: () => void,
+      title?: string
     ): void => {
       const b = document.createElement('button');
-      b.className = `btn btn-xs ${cls}`;
+      b.className = `btn btn-xs ${cls}`.trim();
       b.textContent = text;
       b.disabled = disabled;
+      if (title) b.title = title;
       b.addEventListener('click', onClick);
       actGrid.appendChild(b);
     };
@@ -622,18 +654,32 @@ export class InspectorController {
       if (ent.kind === 'PLINE') {
         addActBtn('转3DPOLY', 'btn-cad', false, () => this.hooks.onOpenConvertPlineModal(ent.id));
       }
-      addActBtn(isRoi ? '取消ROI' : '设算量范围', '', !ent.closed, () =>
-        this.hooks.onToggleCadRoi(ent.id)
+      addActBtn(
+        isRoi ? '取消ROI' : '设算量范围',
+        isRoi ? 'btn-cad active' : '',
+        !ent.closed,
+        () => this.hooks.onToggleCadRoi(ent.id),
+        '闭合多段线可设为三棱柱、方格网与平衡标高试算的场地范围线 (ROI)'
       );
-      addActBtn(isGrading ? '取消放坡' : '设放坡轮廓', '', !ent.closed, () =>
-        this.hooks.onToggleCadGradingContour(ent.id)
+      addActBtn(
+        isAlignment ? '取消中心线' : '设中心线',
+        isAlignment ? 'btn-cad active' : '',
+        ent.vertices.length < 2,
+        () => this.hooks.onToggleCadAlignment(ent.id),
+        '设为横断面法路线中心线（道路/河道/管沟轴线）'
+      );
+      addActBtn(
+        isGrading ? '取消放坡' : '设放坡轮廓',
+        isGrading ? 'btn-cad active' : '',
+        !ent.closed,
+        () => this.hooks.onToggleCadGradingContour(ent.id)
       );
       addActBtn('嵌特征线', '', false, () => void this.hooks.onApplyCadBreakline(ent.id));
       addActBtn('裁剪TIN', '', !ent.closed, () => void this.hooks.onApplyCadClipTin(ent.id));
     }
     addActBtn('删除对象', 'btn-danger-ghost', false, () => this.hooks.onDeleteCadEntity(ent.id));
 
-    // 2. 逐节点坐标与高程表内交互编辑器（可直接改值或一键采当前三角网高程）
+    // 2. 逐节点坐标与高程表内交互编辑器
     const tableCard = document.createElement('div');
     tableCard.className = 'panel-card';
     const shownCount = Math.min(ent.vertices.length, MAX_INLINE_VERTEX_TABLE_ROWS);

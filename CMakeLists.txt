@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 # ==============================================================================
-# 项目名称：GeoKernelCore（三维测绘点云、多期三角网土方、SJW 读写与多级放坡空间几何内核）
-# 版本：2.5.0（模块化架构 + SJW 无损双向导入导出 + AutoCAD 选区与批量删面 + 全链路崩溃诊断）
+# 项目名称：GeoKernelCore（三维测绘点云、多期三角网、四大土方算量与多级放坡空间几何内核）
+# 版本：2.6.0（第二阶段：新增方格网法、横断面法与土方零填挖平衡标高自动试算引擎）
 # ==============================================================================
 project(GeoKernelCore
-    VERSION 2.5.0
-    DESCRIPTION "Enterprise C++20 Geospatial Point Cloud, SJW TIN I/O, Selection, Earthwork & Grading Kernel"
+    VERSION 2.6.0
+    DESCRIPTION "Enterprise C++20 Geospatial Point Cloud, SJW TIN, Multi-Method Earthwork & Grading Kernel"
     LANGUAGES CXX C
 )
 
@@ -82,6 +82,9 @@ set(GEO_KERNEL_HEADERS
     include/geo_kernel/tin_editor.hpp
     include/geo_kernel/tin_selection_ops.hpp
     include/geo_kernel/earthwork_calculator.hpp
+    include/geo_kernel/grid_earthwork.hpp
+    include/geo_kernel/section_earthwork.hpp
+    include/geo_kernel/balance_elevation.hpp
     include/geo_kernel/slope_grading.hpp
     include/geo_kernel/geo_kernel_c_api.h
     src/slope_grading_internal.hpp
@@ -98,6 +101,9 @@ set(GEO_KERNEL_SOURCES
     src/tin_editor.cpp
     src/tin_selection_ops.cpp
     src/earthwork_calculator.cpp
+    src/grid_earthwork.cpp
+    src/section_earthwork.cpp
+    src/balance_elevation.cpp
     src/slope_grading_geometry.cpp
     src/slope_grading_daylight.cpp
     src/slope_grading.cpp

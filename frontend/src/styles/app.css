@@ -1,6 +1,10 @@
 /* ============================================================================
- * GeoStudio 3D v3.0 专业 CAD/BIM 四区工程界面主样式表
- * 包含：5步流程 Ribbon、左侧工程资源树、视口悬浮视图条、右侧上下文属性面板与 AutoCAD 命令行
+ * GeoStudio 3D v3.1 专业 CAD/BIM 四区工程界面主样式表（第二阶段四大算量工作台完整版）
+ * 包含：
+ *   1. 5步工程流水线 Ribbon 顶部功能区
+ *   2. 左侧唯一真相工程资源树（含中心线与五大算量方案徽标）
+ *   3. 右侧上下文动态属性面板、逐节点高程表及四大土方算量工作台（含方格网/横断面明细表与平衡标高卡）
+ *   4. 中央三维主视口、悬浮视图控制条、AutoCAD 选框与命令行停靠栏
  * ============================================================================ */
 
 :root {
@@ -15,6 +19,7 @@
   --accent-hover: #1d4ed8;
   --accent-cyan: #0ea5e9;
   --accent-cad: #0891b2;
+  --accent-emerald: #10b981;
   --accent-amber: #f59e0b;
   --accent-green: #22c55e;
   --accent-danger: #ef4444;
@@ -275,6 +280,18 @@ body,
   color: #ffffff;
 }
 
+.btn-emerald {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: rgba(16, 185, 129, 0.6);
+  color: #6ee7b7;
+}
+
+.btn-emerald:hover:not(:disabled) {
+  background: #059669;
+  border-color: #34d399;
+  color: #ffffff;
+}
+
 .btn-danger-ghost {
   background: rgba(239, 68, 68, 0.12);
   border-color: rgba(239, 68, 68, 0.38);
@@ -310,6 +327,7 @@ body,
   font-size: 11px;
   cursor: pointer;
   padding: 0 2px;
+  flex-shrink: 0;
 }
 
 .link-btn:hover {
@@ -408,12 +426,12 @@ input[type='range'] {
 }
 
 .explorer-panel {
-  width: 276px;
+  width: 280px;
   border-right: 1px solid var(--border-subtle);
 }
 
 .inspector-panel {
-  width: 340px;
+  width: 356px;
   border-left: 1px solid var(--border-subtle);
 }
 
@@ -581,6 +599,11 @@ input[type='range'] {
   color: #86efac;
 }
 
+.tree-badge.emerald {
+  background: rgba(16, 185, 129, 0.24);
+  color: #6ee7b7;
+}
+
 .tree-badge.amber {
   background: rgba(245, 158, 11, 0.22);
   color: #fcd34d;
@@ -637,7 +660,7 @@ input[type='range'] {
 }
 
 /* ============================================================================
- * 4. 右侧上下文属性与任务面板 (Context Inspector)
+ * 4. 右侧上下文属性面板与四大土方算量工作台
  * ============================================================================ */
 
 .inspector-scroll {
@@ -699,12 +722,159 @@ input[type='range'] {
   color: #cbd5e1;
 }
 
-.workflow-guide-list code {
+.workflow-guide-list code,
+.hint-text code {
   font-family: var(--font-mono);
   background: var(--bg-input);
   padding: 1px 4px;
   border-radius: 3px;
   color: #7dd3fc;
+}
+
+/* 四大土方算量引擎子选项卡 */
+.ew-subtabs-bar {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  margin-bottom: 8px;
+  background: var(--bg-input);
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+
+.ew-subtab-btn {
+  padding: 5px 4px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.ew-subtab-btn:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.ew-subtab-btn.active {
+  background: rgba(14, 165, 233, 0.24);
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #7dd3fc;
+}
+
+.ew-overlay-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 6px;
+  margin-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+/* 算量明细表（方格网逐格明细 & 横断面逐桩号明细） */
+.ew-table-note {
+  margin-top: 10px;
+  margin-bottom: 5px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.ew-detail-table-wrap {
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-input);
+}
+
+.ew-detail-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.ew-detail-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #141e2c;
+  color: #93a4b8;
+  padding: 5px 4px;
+  text-align: right;
+  border-bottom: 1px solid var(--border-subtle);
+  font-weight: 600;
+}
+
+.ew-detail-table th:first-child {
+  text-align: left;
+  padding-left: 6px;
+}
+
+.ew-detail-table td {
+  padding: 4px 4px;
+  text-align: right;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+}
+
+.ew-detail-table td:first-child {
+  text-align: left;
+  padding-left: 6px;
+  color: #e2e8f0;
+  font-weight: 600;
+}
+
+.detail-row-clickable {
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+
+.detail-row-clickable:hover {
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.detail-row-clickable.selected-row {
+  background: rgba(16, 185, 129, 0.22);
+  box-shadow: inset 2px 0 0 #34d399;
+}
+
+.num-cut {
+  color: #fca5a5 !important;
+}
+
+.num-fill {
+  color: #7dd3fc !important;
+}
+
+/* 零填挖平衡标高醒目结果卡片 */
+.balance-hero-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.18), rgba(14, 165, 233, 0.12));
+  border: 1px solid rgba(52, 211, 153, 0.55);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+
+.balance-hero-label {
+  font-size: 11px;
+  color: #a7f3d0;
+}
+
+.balance-hero-val {
+  font-family: var(--font-mono);
+  font-size: 20px;
+  font-weight: 700;
+  color: #34d399;
+  letter-spacing: 0.5px;
 }
 
 /* 逐节点坐标高程表内编辑器 */
@@ -783,12 +953,14 @@ input[type='range'] {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: #86efac;
+  word-break: break-word;
 }
 
 .roi-status-bar {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 6px;
   background: rgba(14, 165, 233, 0.1);
   border: 1px solid rgba(14, 165, 233, 0.28);
   border-radius: 4px;
@@ -796,6 +968,20 @@ input[type='range'] {
   margin-bottom: 8px;
   font-size: 11px;
   color: #7dd3fc;
+}
+
+.align-status-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  border-radius: 4px;
+  padding: 4px 8px;
+  margin-bottom: 6px;
+  font-size: 11px;
+  color: #6ee7b7;
 }
 
 .tool-grid {
@@ -876,7 +1062,6 @@ input[type='range'] {
   cursor: crosshair;
 }
 
-/* 视口右上角独立悬浮视图控制条 */
 .viewport-float-bar {
   position: absolute;
   top: 10px;
@@ -950,7 +1135,7 @@ input[type='range'] {
   border: 1px solid var(--border-subtle);
   border-radius: 5px;
   padding: 6px 8px;
-  margin-bottom: 4px;
+  margin-bottom: 6px;
 }
 
 .toggle-grid-2 .checkbox-row {
@@ -958,7 +1143,6 @@ input[type='range'] {
   font-size: 11px;
 }
 
-/* AutoCAD 选框与 HUD */
 .cad-selection-box {
   position: absolute;
   pointer-events: none;
@@ -1342,6 +1526,7 @@ input[type='range'] {
   font-family: var(--font-mono);
   font-size: 12px;
   color: #38bdf8;
+  word-break: break-word;
 }
 
 .stages-header {
