@@ -1,15 +1,14 @@
 # ==============================================================================
 # 文件路径：.github/workflows/manual-cross-platform-build.yml
-# 工作流名称：GeoStudio 3D 跨平台手动构建与全链路诊断流水线 (v2.5 完整同步版)
+# 工作流名称：GeoStudio 3D 跨平台手动构建与全链路诊断流水线 (v3.0 工程架构同步版)
 #
 # 核心设计规范：
 #   1. 严格手动触发（仅 workflow_dispatch）：在 Actions 页面点击 "Run workflow" 启动。
 #   2. 可视化自由勾选构建平台：支持 Windows、Linux、macOS、WebAssembly (WASM) 任意组合。
 #   3. 全链路原生 Node 24 Actions (checkout@v5 / setup-node@v5 / cache@v5 / upload-artifact@v6)
 #      + 原生 vswhere/vcvars64 批处理激活，明确锁定 cl.exe 编译器，避免 LLVM/Clang 混用。
-#   4. 同步严格路径校验清单（含 SJW 双向无损读写、视锥体三角形选择与批量删面、崩溃诊断、
-#      模块化多级放坡及前端 CAD 控制器），并在 WASM 构建中完整导出全部 v2.5.0 C ABI 符号。
-#   5. 规范化输出三大独立 ZIP 产物包 + 强制诊断日志包（if: always()）。
+#   4. 同步校验第一阶段新增的工程契约 (`project_schema.ts`)、工程资源树、上下文属性检查器
+#      与 `.geoproj` 持久化引擎全部路径。
 # ==============================================================================
 name: Manual Cross-Platform Build & Diagnostics
 
@@ -109,7 +108,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "=================================================================="
-          echo "  GeoStudio 3D v2.5 手动构建任务参数总览"
+          echo "  GeoStudio 3D v3.0 手动构建任务参数总览"
           echo "  - Windows 桌面端 : ${IN_WIN}"
           echo "  - Linux 桌面端   : ${IN_LINUX}"
           echo "  - macOS 桌面端   : ${IN_MACOS}"
@@ -165,6 +164,7 @@ jobs:
                   "frontend/tsconfig.json",
                   "frontend/index.html",
                   "frontend/src/types/geo_protocol.ts",
+                  "frontend/src/types/project_schema.ts",
                   "frontend/src/bridge/kernel_bridge.ts",
                   "frontend/src/cad/cad_types.ts",
                   "frontend/src/cad/cad_command_engine.ts",
@@ -172,6 +172,9 @@ jobs:
                   "frontend/src/controllers/period_controller.ts",
                   "frontend/src/controllers/cad_controller.ts",
                   "frontend/src/controllers/earthwork_grading_controller.ts",
+                  "frontend/src/controllers/project_explorer_controller.ts",
+                  "frontend/src/controllers/inspector_controller.ts",
+                  "frontend/src/controllers/project_io_controller.ts",
                   "frontend/src/shaders/point_cloud_edl.ts",
                   "frontend/src/shaders/terrain_tin_shader.ts",
                   "frontend/src/renderer/octree_lod_manager.ts",
@@ -745,14 +748,14 @@ jobs:
               conf = {
                   "$schema": "https://schema.tauri.app/config/2",
                   "productName": "GeoStudio3D",
-                  "version": "2.5.0",
+                  "version": "3.0.0",
                   "identifier": "com.geokernel.geostudio3d",
                   "build": {"frontendDist": "../frontend/dist"},
                   "app": {
                       "withGlobalTauri": True,
                       "windows": [{
                           "label": "main",
-                          "title": "GeoStudio 3D - 多期三维点云、SJW 三角网与 AutoCAD 土方放坡系统",
+                          "title": "GeoStudio 3D v3.0 — 三维土方计量与场地放坡设计系统",
                           "width": 1440,
                           "height": 900,
                           "resizable": True
@@ -839,11 +842,11 @@ jobs:
             fi
           } > "${LOG_DIR}/98_binary_diagnostics.log" 2>&1
           {
-            echo "# GeoStudio 3D v2.5 构建与诊断汇总报告 (${PLATFORM_ID})"
+            echo "# GeoStudio 3D v3.0 构建与诊断汇总报告 (${PLATFORM_ID})"
             echo ""
             echo "- **任务最终状态**: \`${JOB_STATUS}\`"
             echo "- **目标运行环境**: \`${{ matrix.os }}\`"
-            echo "- **构建范围**: \`${BUILD_SCOPE}\` \vert{} **优化级别**: \`${BUILD_TYPE}\`"
+            echo "- **构建范围**: \`${BUILD_SCOPE}\` | **优化级别**: \`${BUILD_TYPE}\`"
             echo "- **报告生成时间**: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
             echo ""
             echo "## 各阶段执行轨迹"
@@ -927,11 +930,11 @@ jobs:
 
           exe_readme = (
               "======================================================================\n"
-              f"  GeoStudio 3D ({plat}) 可执行程序绿色发行包 (v2.5)\n"
+              f"  GeoStudio 3D ({plat}) 可执行程序绿色发行包 (v3.0)\n"
               "======================================================================\n"
               f"1. 桌面三维主程序：直接双击运行 {app_exe}（核心动态库 {shared_lib} 已置于同级目录）。\n"
-              "   支持多期 .dat 点云与 .sjw 三角网双向无损导入导出、AutoCAD 风格 SELECT/ERASE/OOPS/\n"
-              "   POINT/PLINE/3DPOLY 及自动延长至原地面的多级放坡建模。\n"
+              "   采用五步工程流水线 Ribbon + 工程资源树 + 上下文属性面板 + .geoproj 工程存档。\n"
+              "   鼠标导航：滚轮缩放 | 中键拖拽平移 | 右键拖拽或 Shift+中键旋转 | 左键选择/执行命令。\n"
               f"2. 命令行压测工具：在终端运行 {bench_exe} --points 1000000 --grid 0.5。\n"
               "3. 详细运行日志与异常堆栈自动保存在同级 logs/geostudio3d.log 中。\n"
               "======================================================================\n"
@@ -958,7 +961,7 @@ jobs:
 
           sdk_readme = (
               "======================================================================\n"
-              f"  GeoKernelCore ({plat}) 二次开发导入库与头文件 SDK 包 (v2.5)\n"
+              f"  GeoKernelCore ({plat}) 二次开发导入库与头文件 SDK 包 (v3.0)\n"
               "======================================================================\n"
               "  - include/geo_kernel/geo_kernel_c_api.h : 跨语言标准扁平 C ABI 接口\n"
               "  - include/geo_kernel/*.hpp              : C++20 空间几何内核类头文件\n"

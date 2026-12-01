@@ -1,13 +1,11 @@
 /**
  * @file kernel_bridge.ts
- * @brief 多平台解耦几何内核通信抽象层与前端高精度调试日志器 (v2.5.0)
+ * @brief 多平台解耦几何内核通信抽象层与前端高精度调试日志器 (v3.0.0)
  *
- * 新增能力：
- *   1. 原生文件选择与另存为对话框：`pickSjwFilesDialog`、`pickSaveSjwFileDialog`，
- *      同时支持在常规导入框中直接多选 `.dat` / `.txt` / `.csv` / `.sjw` 文件；
- *   2. `.sjw` 测绘三角网双向无损读写：`loadSjwFile`、`exportSjwFile`；
- *   3. AutoCAD 风格视锥体三角形选区与批量删除：
- *      `selectTinTrianglesInFrustum`、`getTinTrianglesXyz`、`deleteTinTriangles`、`clearTinSurface`。
+ * 本次扩展能力：
+ *   - 新增 `.geoproj` 工程文件原生打开/保存对话框与原子读写接口
+ *     (`pickOpenProjectDialog`、`pickSaveProjectDialog`、`saveProjectFile`、`readProjectFile`)，
+ *     完整支撑 Tauri v2 桌面端本地持久化与 Web 远程模式回退兼容。
  */
 
 import {
@@ -218,7 +216,7 @@ export class FrontendDebugLogger {
 export const frontendLogger = new FrontendDebugLogger();
 
 /**
- * 空间几何内核跨平台异步通信统一契约接口
+ * 空间几何内核与工程文件系统跨平台异步通信契约接口
  */
 export interface IGeoKernelBridge {
   readonly backendName: string;
@@ -226,7 +224,13 @@ export interface IGeoKernelBridge {
   isDebugMode(): Promise<boolean>;
   writeDebugLog(level: LogLevel, module: string, message: string): Promise<void>;
 
-  /** 原生文件打开与另存为对话框 */
+  /** `.geoproj` 工程文件对话框与原子防损读写 */
+  pickOpenProjectDialog(title: string): Promise<string | null>;
+  pickSaveProjectDialog(title: string, defaultFileName?: string): Promise<string | null>;
+  saveProjectFile(filePath: string, content: string): Promise<number>;
+  readProjectFile(filePath: string): Promise<string>;
+
+  /** 测绘数据文件打开与保存对话框 */
   pickDatFilesDialog(title: string, allowMultiple?: boolean): Promise<string[]>;
   pickDatFileDialog(title: string): Promise<string | null>;
   pickSjwFilesDialog(title: string, allowMultiple?: boolean): Promise<string[]>;
@@ -342,7 +346,7 @@ export interface IGeoKernelBridge {
 // 实现 1：Tauri v2 原生桌面桥接器
 // ==============================================================================
 export class TauriNativeKernelBridge implements IGeoKernelBridge {
-  readonly backendName = 'Tauri v2 Native C++20 Multi-Period + SJW Kernel';
+  readonly backendName = 'Tauri v2 Native C++20 Kernel v3.0';
   private fetchSeq = 0;
 
   private buildGeoTileUrl(path: string, queryParams?: Record<string, string | number>): string {
@@ -401,6 +405,54 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
     await this.invokeCmd<void>('cmd_write_frontend_log', { level, module, message }, true);
   }
 
+  async pickOpenProjectDialog(title: string): Promise<string | null> {
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog');
+      const selected = await open({
+        title,
+        multiple: false,
+        filters: [
+          { name: 'GeoStudio 3D 工程文件 (*.geoproj)', extensions: ['geoproj'] },
+          { name: '所有文件', extensions: ['*'] },
+        ],
+      });
+      return typeof selected === 'string' && selected.trim().length > 0 ? selected.trim() : null;
+    } catch (err) {
+      frontendLogger.error('DIALOG', () => `工程打开对话框异常 (${title})`, err);
+      throw err;
+    }
+  }
+
+  async pickSaveProjectDialog(
+    title: string,
+    defaultFileName = '未命名土方工程.geoproj'
+  ): Promise<string | null> {
+    try {
+      const { save } = await import('@tauri-apps/plugin-dialog');
+      const selected = await save({
+        title,
+        defaultPath: defaultFileName,
+        filters: [{ name: 'GeoStudio 3D 工程文件 (*.geoproj)', extensions: ['geoproj'] }],
+      });
+      if (typeof selected === 'string' && selected.trim().length > 0) {
+        const trimmed = selected.trim();
+        return trimmed.toLowerCase().endsWith('.geoproj') ? trimmed : `${trimmed}.geoproj`;
+      }
+      return null;
+    } catch (err) {
+      frontendLogger.error('DIALOG', () => `工程保存对话框异常 (${title})`, err);
+      throw err;
+    }
+  }
+
+  async saveProjectFile(filePath: string, content: string): Promise<number> {
+    return this.invokeCmd<number>('cmd_save_project_file', { filePath, content });
+  }
+
+  async readProjectFile(filePath: string): Promise<string> {
+    return this.invokeCmd<string>('cmd_read_project_file', { filePath });
+  }
+
   async pickDatFilesDialog(title: string, allowMultiple = true): Promise<string[]> {
     try {
       const { open } = await import('@tauri-apps/plugin-dialog');
@@ -425,7 +477,7 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
       }
       return [];
     } catch (err) {
-      frontendLogger.error('DIALOG', () => `文件打开对话框调用异常 (${title})`, err);
+      frontendLogger.error('DIALOG', () => `文件打开对话框异常 (${title})`, err);
       throw err;
     }
   }
@@ -454,7 +506,7 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
       }
       return [];
     } catch (err) {
-      frontendLogger.error('DIALOG', () => `SJW 打开对话框调用异常 (${title})`, err);
+      frontendLogger.error('DIALOG', () => `SJW 打开对话框异常 (${title})`, err);
       throw err;
     }
   }
@@ -475,7 +527,7 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
       }
       return null;
     } catch (err) {
-      frontendLogger.error('DIALOG', () => `SJW 导出保存对话框调用异常 (${title})`, err);
+      frontendLogger.error('DIALOG', () => `SJW 导出保存对话框异常 (${title})`, err);
       throw err;
     }
   }
@@ -759,11 +811,12 @@ export class TauriNativeKernelBridge implements IGeoKernelBridge {
 }
 
 // ==============================================================================
-// 实现 2：Web HTTP/Binary 远程计算服务器桥接器
+// 实现 2：Web HTTP/Binary 远程计算服务器桥接器（兼容纯浏览器离线存档）
 // ==============================================================================
 export class HttpBinaryKernelBridge implements IGeoKernelBridge {
-  readonly backendName = 'Web Remote C++20 Multi-Period Compute Server';
+  readonly backendName = 'Web Remote C++20 Compute Server';
   private readonly baseUrl: string;
+  private readonly browserStoragePrefix = 'geostudio3d_project_';
 
   constructor(baseUrl = '/api/geokernel') {
     this.baseUrl = baseUrl;
@@ -786,6 +839,40 @@ export class HttpBinaryKernelBridge implements IGeoKernelBridge {
       throw new Error(await resp.text());
     }
     return (await resp.json()) as T;
+  }
+
+  async pickOpenProjectDialog(title: string): Promise<string | null> {
+    const raw = window.prompt(`${title} — 请输入工程标识名 (.geoproj):`);
+    return raw && raw.trim().length > 0 ? raw.trim() : null;
+  }
+
+  async pickSaveProjectDialog(
+    title: string,
+    defaultFileName = '未命名土方工程.geoproj'
+  ): Promise<string | null> {
+    const raw = window.prompt(`${title} — 请输入保存工程名称:`, defaultFileName);
+    return raw && raw.trim().length > 0 ? raw.trim() : null;
+  }
+
+  async saveProjectFile(filePath: string, content: string): Promise<number> {
+    window.localStorage.setItem(`${this.browserStoragePrefix}${filePath}`, content);
+    // 同时触发浏览器下载副本，防止清缓存丢失
+    const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filePath.endsWith('.geoproj') ? filePath : `${filePath}.geoproj`;
+    a.click();
+    URL.revokeObjectURL(url);
+    return content.length;
+  }
+
+  async readProjectFile(filePath: string): Promise<string> {
+    const saved = window.localStorage.getItem(`${this.browserStoragePrefix}${filePath}`);
+    if (!saved) {
+      throw new Error(`未在浏览器本地存储中找到工程文件: ${filePath}`);
+    }
+    return saved;
   }
 
   async pickDatFilesDialog(title: string, allowMultiple = true): Promise<string[]> {

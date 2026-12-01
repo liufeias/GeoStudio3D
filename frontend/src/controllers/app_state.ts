@@ -1,12 +1,14 @@
 /**
  * @file app_state.ts
- * @brief 前端模块化架构的统一共享状态上下文、跨面板同步工具与全链路错误控制台上报中心 (v2.5.0)
+ * @brief GeoStudio 3D 工程级单一真相状态中心 (Single Source of Truth) 与全链路错误诊断总线 (v3.0.0)
  *
- * 架构职责：
- *   1. 集中保存跨控制器共享的多期数据集合、工程主 RTC 原点、高程极值、各业务槽位及 CAD 绑定状态；
- *   2. 提供企业级 `reportError(...)` 统一诊断上报通道，无论 Debug 还是 Release 均将完整错误上下文与
- *      异常堆栈同步输出至 DevTools 控制台、原生终端及 `logs/geostudio3d.log`；
- *   3. 提供跨平台文件后缀识别 (`isSjwFilePath`)，支撑 `.dat` 点云与 `.sjw` 三角网混合批量导入。
+ * 架构职责升级：
+ *   1. 统一纳管工程元数据（工程名称、`.geoproj` 磁盘路径、未保存脏标记）、多期测绘数据、
+ *      派生放坡图层状态、土方算量方案报告台账、当前流程 Ribbon 标签及右侧动态检查器目标；
+ *   2. 提供轻量级解耦事件通知机制 (`notifyExplorerChanged` / `notifyInspectorChanged`)，
+ *      任意控制器修改数据后，左侧“工程资源树”与右侧“上下文属性面板”自动实时同步，零循环依赖；
+ *   3. 保留全链路 `reportError(...)` 诊断上报通道，无论 Debug 还是 Release 编译均把完整报错上下文
+ *      同步输出至浏览器 DevTools 控制台、原生终端、日志文件 (`logs/geostudio3d.log`) 与界面状态栏。
  */
 
 import {
@@ -17,6 +19,13 @@ import {
 } from '../bridge/kernel_bridge';
 import { GeoViewport3D } from '../renderer/geo_viewport';
 import { PeriodRecord, SlotId } from '../types/geo_protocol';
+import {
+  createDefaultDisplaySettings,
+  EarthworkTaskRecord,
+  InspectorTarget,
+  RibbonTabId,
+  ViewportDisplaySettings,
+} from '../types/project_schema';
 
 export type EditorToolMode =
   | 'orbit'
@@ -47,13 +56,33 @@ export class AppSharedContext {
   public readonly bridge: IGeoKernelBridge;
   public readonly viewport: GeoViewport3D;
 
-  // 多期土方数据集合与工程全局坐标系状态
+  // 工程级元数据与持久化状态
+  public projectName = '未命名土方工程';
+  public projectFilePath: string | null = null;
+  public isProjectDirty = false;
+
+  // 新版四区 CAD/BIM 界面导航状态
+  public activeRibbonTab: RibbonTabId = 'project';
+  public inspectorTarget: InspectorTarget = { kind: 'overview' };
+  public displaySettings: ViewportDisplaySettings = createDefaultDisplaySettings();
+
+  // 多期土方数据集合与工程全局统一主 RTC 原点
   public readonly periods: PeriodRecord[] = [];
   public nextPeriodDisplaySeq = 1;
   public masterRtcOrigin: [number, number, number] | null = null;
   public globalMinZ = -20;
   public globalMaxZ = 120;
   public isImportBusy = false;
+
+  // 系统派生放坡面可见性与生成状态
+  public hasGradingDesignMesh = false;
+  public hasGradingMergedMesh = false;
+  public showGradingDesignLayer = true;
+  public showGradingMergedLayer = false;
+
+  // 土方算量方案与历史报告台账（呈现在左侧工程资源树“土方算量方案与报告”分支下）
+  public readonly earthworkTasks: EarthworkTaskRecord[] = [];
+  public nextEarthworkTaskSeq = 1;
 
   // 各业务功能当前选中的期数槽位
   public activeEditSlot: SlotId | null = null;
@@ -62,22 +91,85 @@ export class AppSharedContext {
   public selectedGradingBaseSlot: SlotId | null = null;
   public selectedCadTinSlot: SlotId | null = null;
 
-  // 绑定至土方算量与多级放坡的 CAD 矢量实体 ID 与自定义轮廓
+  // 绑定至土方算量与多级放坡的 CAD 矢量实体 ID 与交互绘制状态
   public activeRoiEntityId: string | null = null;
   public activeGradingEntityId: string | null = null;
   public activeTool: EditorToolMode = 'orbit';
   public draftVertices: Array<[number, number, number]> = [];
   public customGradingPolygon: Array<[number, number, number]> = [];
 
+  // 解耦 UI 刷新观察者钩子（由 main.ts 在装配阶段挂接）
+  public onExplorerNeedsRefresh?: () => void;
+  public onInspectorNeedsRefresh?: () => void;
+  public onRibbonTabChanged?: (tab: RibbonTabId) => void;
+
   constructor(bridge: IGeoKernelBridge, viewport: GeoViewport3D) {
     this.bridge = bridge;
     this.viewport = viewport;
+  }
+
+  /**
+   * 标记当前工程存在未保存的修改并同步刷新标题栏星号提示
+   */
+  public markProjectDirty(): void {
+    if (!this.isProjectDirty) {
+      this.isProjectDirty = true;
+      this.syncProjectHeaderBadge();
+    }
+  }
+
+  /**
+   * 清除未保存脏标记（保存或新加载工程完毕后调用）
+   */
+  public clearProjectDirty(): void {
+    this.isProjectDirty = false;
+    this.syncProjectHeaderBadge();
+  }
+
+  /**
+   * 同步刷新顶部栏工程名称与未保存标记
+   */
+  public syncProjectHeaderBadge(): void {
+    const nameEl = document.getElementById('hdr-project-name');
+    if (nameEl) {
+      nameEl.textContent = `${this.projectName}${this.isProjectDirty ? ' *' : ''}`;
+      nameEl.title = this.projectFilePath
+        ? `当前工程文件: ${this.projectFilePath}`
+        : '当前工程尚未保存，点击“保存工程”可存档为 .geoproj';
+    }
+    document.title = `${this.projectName}${this.isProjectDirty ? ' *' : ''} — GeoStudio 3D`;
+  }
+
+  /**
+   * 切换顶部 5 步流程标签页
+   */
+  public setActiveRibbonTab(tab: RibbonTabId): void {
+    this.activeRibbonTab = tab;
+    this.onRibbonTabChanged?.(tab);
+  }
+
+  /**
+   * 切换右侧上下文动态属性与任务检查器目标并立即刷新面板
+   */
+  public setInspectorTarget(target: InspectorTarget): void {
+    this.inspectorTarget = target;
+    this.notifyInspectorChanged();
+    this.notifyExplorerChanged();
+  }
+
+  public notifyExplorerChanged(): void {
+    this.onExplorerNeedsRefresh?.();
+  }
+
+  public notifyInspectorChanged(): void {
+    this.onInspectorNeedsRefresh?.();
   }
 
   public setStatus(msg: string): void {
     const el = document.getElementById('hud-status-msg');
     if (el) {
       el.textContent = msg;
+      el.style.color = '';
     }
   }
 
@@ -129,12 +221,39 @@ export class AppSharedContext {
       }
     }
 
-    this.setStatus(`${actionSummary}: ${shortMsg}`);
+    const el = document.getElementById('hud-status-msg');
+    if (el) {
+      el.textContent = `${actionSummary}: ${shortMsg}`;
+      el.style.color = '#f87171';
+    }
   }
 
   public findPeriodBySlot(slot: SlotId | null): PeriodRecord | undefined {
     if (slot === null) return undefined;
     return this.periods.find((p) => p.slot === slot);
+  }
+
+  public addEarthworkTask(task: EarthworkTaskRecord): void {
+    this.earthworkTasks.unshift(task);
+    this.markProjectDirty();
+    this.notifyExplorerChanged();
+  }
+
+  public findEarthworkTask(id: string | null): EarthworkTaskRecord | undefined {
+    if (!id) return undefined;
+    return this.earthworkTasks.find((t) => t.id === id);
+  }
+
+  public removeEarthworkTask(id: string): void {
+    const idx = this.earthworkTasks.findIndex((t) => t.id === id);
+    if (idx < 0) return;
+    this.earthworkTasks.splice(idx, 1);
+    if (this.inspectorTarget.kind === 'earthwork_task' && this.inspectorTarget.taskId === id) {
+      this.inspectorTarget = { kind: 'earthwork_task', taskId: null };
+    }
+    this.markProjectDirty();
+    this.notifyExplorerChanged();
+    this.notifyInspectorChanged();
   }
 
   public recomputeGlobalBounds(): {
@@ -175,6 +294,9 @@ export class AppSharedContext {
     };
   }
 
+  /**
+   * 同步刷新界面中全部动态存在的期数下拉框（兼容 Ribbon 内嵌控件与动态上下文检查器）
+   */
   public syncAllPeriodSelectors(): void {
     const populateSelect = (
       id: string,

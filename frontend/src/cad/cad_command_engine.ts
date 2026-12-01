@@ -1,20 +1,20 @@
 /**
  * @file cad_command_engine.ts
- * @brief 企业级 AutoCAD 全兼容命令状态机（SELECT / ERASE / OOPS / POINT / PLINE / 3DPOLY）
+ * @brief 企业级 AutoCAD 全兼容命令状态机（SELECT / ERASE / OOPS / POINT / PLINE / 3DPOLY）(v3.0.0)
  *
- * 本次关键缺陷修复与架构加固：
- *   - 【彻底根治构造期回调重入（Constructor Callback Re-entrancy）崩溃】：
- *     构造函数不再在对象赋值完成前同步触发 `onPromptChanged` / `onModeFlagsChanged` / `onSelectionChanged`，
- *     改由宿主完成实例赋值后显式调用 `initialize()` 执行首次状态广播，彻底杜绝宿主引用为 `undefined`
- *     导致整个应用初始化中止的严重故障。
- *
- * 完整对标 AutoCAD 工程绘图与编辑习惯：
- *   1. `SELECT` (`S` / `SE`) 与先选后删 (Pickfirst) 选择机制：单点选、左→右蓝框窗选 (W)、
- *      右→左绿框窗交 (C)、ALL、TIN（选中整幅三角网）、L、P、R、A、U 及 Shift 临时移出；
- *   2. `ERASE` (`E` / `Delete`) 删除与 `OOPS` 恢复：一次性删除选中的高程点、PLINE、3DPOLY、
- *      三角网单个/批量三角形及整幅三角网；
- *   3. `POINT` (`PO` / `PT`) 高程点绘制、`PLINE` (`PL`) 二维多段线（直线/圆弧/闭合/放弃/长度/标高）、
- *      `3DPOLY` (`3P`) 三维多段线及 `PLINE -> 3DPOLY` 三模式高程采集转换。
+ * 本次第一阶段工程化升级要点：
+ *   1. 【`.geoproj` 工程无损序列化与还原支持】：
+ *      - 新增 `exportEntitiesSnapshot()`：深拷贝导出全部持久化高程点、PLINE 与 3DPOLY；
+ *      - 新增 `replaceAllEntities(entities)`：打开 `.geoproj` 工程时一键无损还原全部矢量对象、
+ *        自动续接实体自增序号 `entitySeq`，并清空陈旧选择集与绘制会话，杜绝跨工程状态串扰。
+ *   2. 【右侧上下文属性面板逐节点表内精准编辑】：
+ *      - 新增 `updateEntityVertexLocal(entityId, vertexIndex, x, y, z)` 与
+ *        `updateEntityVertexLocalZ(entityId, vertexIndex, z)`：
+ *          * 修改 `PLINE` 任意节点高程时自动同步整条二维多段线的统一平面标高 `constantLocalZ`；
+ *          * 修改 `POINT` 高程点高程时自动同步更新标准默认命名中的 `H=...` 标注值；
+ *          * 修改 `3DPOLY` 节点坐标或高程时仅更新指定节点，实时刷新三维视口几何与长度/面积指标。
+ *   3. 【严格单一字面量判别联合类型 + 无构造期重入副作用】：
+ *      - 构造函数保持纯净无回调，由宿主完成成员变量赋值与事件监听绑定后调用 `initialize()`。
  */
 
 import { frontendLogger } from '../bridge/kernel_bridge';
@@ -51,18 +51,12 @@ import {
   testCadEntityInScreenRect,
 } from './cad_types';
 
-/**
- * 命令行历史单条日志记录
- */
 export interface CadCommandLogEntry {
   timestamp: string;
   type: 'cmd' | 'info' | 'warn' | 'error';
   text: string;
 }
 
-/**
- * 命令引擎与外层宿主之间的解耦回调契约
- */
 export interface CadEngineHostCallbacks {
   getRtcOrigin: () => [number, number, number];
   getActiveTinSlot: () => SlotId | null;
@@ -96,7 +90,8 @@ export interface CadEngineHostCallbacks {
   onSnapChanged: (snap: CadSnapResult | null) => void;
   onEntitiesChanged: (
     entities: readonly CadPolylineEntity[],
-    selectedId: string | null
+    selectedId: string | null,
+    isMutation: boolean
   ) => void;
   onSelectionChanged: (
     selection: CadSelectionSet,
@@ -205,16 +200,10 @@ export class CadCommandEngine {
   private currentSnap: CadSnapResult | null = null;
   private initialized = false;
 
-  /**
-   * 纯净无副作用构造：绝不在构造函数期间触发宿主回调，避免宿主成员变量未赋值引发空引用崩溃
-   */
   constructor(host: CadEngineHostCallbacks) {
     this.host = host;
   }
 
-  /**
-   * 显式初始化广播：在宿主完成全部成员变量赋值及 UI 事件绑定后调用一次，同步首帧命令行与状态栏
-   */
   public initialize(): void {
     if (this.initialized) return;
     this.initialized = true;
@@ -224,7 +213,7 @@ export class CadCommandEngine {
   }
 
   // ============================================================================
-  // 一、状态查询与全局绘图参数配置
+  // 一、状态查询、全局绘图参数配置与 `.geoproj` 工程快照序列化
   // ============================================================================
 
   isDrawingActive(): boolean {
@@ -259,6 +248,99 @@ export class CadCommandEngine {
     return this.osnapEnabled;
   }
 
+  /**
+   * 深拷贝导出当前工程全部持久化 CAD 实体快照（供 `.geoproj` 工程文件保存使用）
+   */
+  exportEntitiesSnapshot(): CadPolylineEntity[] {
+    return this.entities.map((e) => ({
+      ...e,
+      vertices: e.vertices.map((v) => ({ ...v })),
+    }));
+  }
+
+  /**
+   * 从 `.geoproj` 工程文件无损恢复全部 CAD 矢量实体（自动清空旧态并续接自增编号）
+   */
+  replaceAllEntities(newEntities: readonly CadPolylineEntity[]): void {
+    this.cancelActiveCommand(true);
+    this.entities.length = 0;
+    this.deletedEntitiesUndoStack.length = 0;
+    this.selectionSet = createEmptySelectionSet();
+    this.previousSelectionSet = createEmptySelectionSet();
+
+    for (const ent of newEntities) {
+      this.entities.push({
+        ...ent,
+        vertices: ent.vertices.map((v) => ({ ...v })),
+      });
+    }
+
+    this.entitySeq = Math.max(this.entitySeq, this.entities.length + 1);
+    this.selectedEntityId = this.entities.length > 0 ? this.entities[0].id : null;
+    this.emitSelectionChanged();
+    this.emitEntitiesChanged(false);
+  }
+
+  /**
+   * 供右侧上下文属性面板“逐节点坐标高程表”直接更新单个控制顶点的局部三维坐标
+   */
+  updateEntityVertexLocal(
+    entityId: string,
+    vertexIndex: number,
+    localX: number,
+    localY: number,
+    localZ: number
+  ): boolean {
+    const ent = this.entities.find((e) => e.id === entityId);
+    if (!ent || vertexIndex < 0 || vertexIndex >= ent.vertices.length) {
+      return false;
+    }
+    if (!Number.isFinite(localX) || !Number.isFinite(localY) || !Number.isFinite(localZ)) {
+      return false;
+    }
+
+    const v = ent.vertices[vertexIndex];
+    v.x = localX;
+    v.y = localY;
+
+    if (ent.kind === 'PLINE') {
+      // 二维多段线严格维持全线统一平面标高
+      ent.constantLocalZ = localZ;
+      for (const vert of ent.vertices) {
+        vert.z = localZ;
+      }
+    } else if (ent.kind === 'POINT') {
+      v.z = localZ;
+      ent.constantLocalZ = localZ;
+      const rtc = this.host.getRtcOrigin();
+      const globalH = rtc[2] + localZ;
+      if (/^高程点-\d+ \(H=.*\)$/.test(ent.name)) {
+        ent.name = ent.name.replace(/\(H=.*\)$/, `(H=${globalH.toFixed(2)})`);
+      }
+    } else {
+      v.z = localZ;
+    }
+
+    this.emitEntitiesChanged(true);
+    return true;
+  }
+
+  /**
+   * 仅更新指定控制顶点的局部高程 Z（供表内一键“采三角网高程”按钮调用）
+   */
+  updateEntityVertexLocalZ(
+    entityId: string,
+    vertexIndex: number,
+    localZ: number
+  ): boolean {
+    const ent = this.entities.find((e) => e.id === entityId);
+    if (!ent || vertexIndex < 0 || vertexIndex >= ent.vertices.length) {
+      return false;
+    }
+    const v = ent.vertices[vertexIndex];
+    return this.updateEntityVertexLocal(entityId, vertexIndex, v.x, v.y, localZ);
+  }
+
   toggleOrtho(): boolean {
     this.orthoEnabled = !this.orthoEnabled;
     this.log('info', `正交模式 (F8): ${this.orthoEnabled ? '<正交 开>' : '<正交 关>'}`);
@@ -279,14 +361,16 @@ export class CadCommandEngine {
     return this.osnapEnabled;
   }
 
-  setDrawElevationMode(mode: CadElevationMode): void {
+  setDrawElevationMode(mode: CadElevationMode, silent = false): void {
     this.drawElevationMode = mode;
-    const labelMap: Record<CadElevationMode, string> = {
-      tin: '从三角网数据自动采集高程',
-      uniform: '指定统一高程',
-      manual_step: '逐节点手动输入（支持单点采三角网高程）',
-    };
-    this.log('info', `高程采集模式已切换为: ${labelMap[mode]}`);
+    if (!silent) {
+      const labelMap: Record<CadElevationMode, string> = {
+        tin: '从三角网数据自动采集高程',
+        uniform: '指定统一高程',
+        manual_step: '逐节点手动输入（支持单点采三角网高程）',
+      };
+      this.log('info', `高程采集模式已切换为: ${labelMap[mode]}`);
+    }
     this.refreshActivePrompt();
   }
 
@@ -335,7 +419,7 @@ export class CadCommandEngine {
       lastTangentDir: [1.0, 0.0],
     };
     this.lastExecutedCommand = 'POINT';
-    this.log('cmd', '命令: POINT (绘制三维高程点 — 连续点击落点，Enter/Esc 结束)');
+    this.log('cmd', '命令: POINT (绘制三维高程点 — 左键连续落点，右键短按/Enter 结束)');
     this.emitModeFlags();
     this.refreshActivePrompt();
     this.rebuildAndEmitPreview();
@@ -442,7 +526,7 @@ export class CadCommandEngine {
       this.entities.push(ent);
     }
     this.selectedEntityId = restored[restored.length - 1].id;
-    this.emitEntitiesChanged();
+    this.emitEntitiesChanged(true);
     this.log('info', `OOPS: 已恢复最近删除的 ${restored.length} 个 CAD 矢量对象`);
   }
 
@@ -862,7 +946,7 @@ export class CadCommandEngine {
         this.selectedEntityId = lastVisible.id;
       }
       this.emitSelectionChanged();
-      this.emitEntitiesChanged();
+      this.emitEntitiesChanged(false);
       this.log('info', `已选择最新对象 [${lastVisible.name}]`);
       this.refreshActivePrompt();
       return;
@@ -933,7 +1017,7 @@ export class CadCommandEngine {
         this.log('info', `选中对象: [${hitEntity.name}] (${hitEntity.kind})`);
       }
       this.emitSelectionChanged();
-      this.emitEntitiesChanged();
+      this.emitEntitiesChanged(false);
       this.refreshActivePrompt();
       return true;
     }
@@ -1029,7 +1113,7 @@ export class CadCommandEngine {
     }
 
     this.emitSelectionChanged();
-    this.emitEntitiesChanged();
+    this.emitEntitiesChanged(false);
 
     const modeName = effectiveRect.mode === 'window' ? '窗选(蓝框)' : '窗交(绿框)';
     const sum = this.getSelectionSummary();
@@ -1086,7 +1170,7 @@ export class CadCommandEngine {
     this.previousSelectionSet = createEmptySelectionSet();
     this.selectionSet = createEmptySelectionSet();
     this.emitSelectionChanged();
-    this.emitEntitiesChanged();
+    this.emitEntitiesChanged(true);
 
     const parts: string[] = [];
     if (deletedCadBatch.length > 0) parts.push(`${deletedCadBatch.length} 个矢量对象 (可键入 OOPS 恢复)`);
@@ -1404,7 +1488,7 @@ export class CadCommandEngine {
     };
     this.entities.push(entity);
     this.selectedEntityId = entity.id;
-    this.emitEntitiesChanged();
+    this.emitEntitiesChanged(true);
     this.log(
       'info',
       `已绘制高程点 [${entity.name}] | E=${(rtc[0] + x).toFixed(3)}, N=${(rtc[1] + y).toFixed(3)}, H=${globalH.toFixed(3)} m`
@@ -1499,7 +1583,7 @@ export class CadCommandEngine {
     this.emitEmptyPreview();
     this.emitModeFlags();
     this.emitIdlePrompt();
-    this.emitEntitiesChanged();
+    this.emitEntitiesChanged(true);
 
     this.log(
       'info',
@@ -1870,7 +1954,7 @@ export class CadCommandEngine {
     }
 
     this.selectedEntityId = converted.id;
-    this.emitEntitiesChanged();
+    this.emitEntitiesChanged(true);
     this.log('info', `PLINE [${src.name}] 已转换为 3DPOLY [${converted.name}]（${modeSummary}）`);
     return converted;
   }
@@ -1893,14 +1977,14 @@ export class CadCommandEngine {
 
   selectEntity(id: string | null): void {
     this.selectedEntityId = id;
-    this.emitEntitiesChanged();
+    this.emitEntitiesChanged(false);
   }
 
   renameEntity(id: string, newName: string): void {
     const ent = this.entities.find((e) => e.id === id);
     if (!ent || newName.trim().length === 0) return;
     ent.name = newName.trim();
-    this.emitEntitiesChanged();
+    this.emitEntitiesChanged(true);
   }
 
   setEntityVisible(id: string, visible: boolean): void {
@@ -1911,14 +1995,14 @@ export class CadCommandEngine {
       this.selectionSet.entityIds.delete(id);
       this.emitSelectionChanged();
     }
-    this.emitEntitiesChanged();
+    this.emitEntitiesChanged(true);
   }
 
   setEntityRole(id: string, role: CadEntityRole): void {
     const ent = this.entities.find((e) => e.id === id);
     if (!ent) return;
     ent.role = role;
-    this.emitEntitiesChanged();
+    this.emitEntitiesChanged(true);
   }
 
   deleteEntity(id: string): void {
@@ -1931,21 +2015,27 @@ export class CadCommandEngine {
       this.selectedEntityId = this.entities.length > 0 ? this.entities[0].id : null;
     }
     this.emitSelectionChanged();
-    this.emitEntitiesChanged();
+    this.emitEntitiesChanged(true);
     this.log('info', `已删除矢量对象 [${removed.name}]（可键入 OOPS 恢复）`);
   }
 
-  clearAllEntities(): void {
+  clearAllEntities(silent = false): void {
     this.cancelActiveCommand(true);
-    if (this.entities.length > 0) {
+    if (!silent && this.entities.length > 0) {
       this.deletedEntitiesUndoStack.push([...this.entities]);
     }
     this.entities.length = 0;
+    if (silent) {
+      this.deletedEntitiesUndoStack.length = 0;
+    }
     this.selectedEntityId = null;
-    this.selectionSet.entityIds.clear();
+    this.selectionSet = createEmptySelectionSet();
+    this.previousSelectionSet = createEmptySelectionSet();
     this.emitSelectionChanged();
-    this.emitEntitiesChanged();
-    this.log('info', '已清空全部 CAD 高程点与多段线实体');
+    this.emitEntitiesChanged(!silent);
+    if (!silent) {
+      this.log('info', '已清空全部 CAD 高程点与多段线实体');
+    }
   }
 
   getTessellatedEntityPoints(id: string, arcStepM = 1.0): Array<[number, number, number]> {
@@ -2224,7 +2314,7 @@ export class CadCommandEngine {
 
     if (sess.kind === 'POINT') {
       this.host.onPromptChanged(
-        'POINT 指定高程点位置（鼠标点击或输入 E,N,H / E,N，右键/Enter 结束）:',
+        'POINT 指定高程点位置（鼠标点击或输入 E,N,H / E,N，右键短按/Enter 结束）:',
         [
           { key: 'ENTER', label: '结束(Enter)', hint: '结束高程点绘制' },
           { key: 'ESC', label: '取消(Esc)', hint: '退出 POINT 命令' },
@@ -2312,8 +2402,8 @@ export class CadCommandEngine {
     );
   }
 
-  private emitEntitiesChanged(): void {
-    this.host.onEntitiesChanged(this.entities, this.selectedEntityId);
+  private emitEntitiesChanged(isMutation: boolean): void {
+    this.host.onEntitiesChanged(this.entities, this.selectedEntityId, isMutation);
   }
 
   private emitSelectionChanged(): void {

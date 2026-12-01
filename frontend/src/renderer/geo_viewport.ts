@@ -1,27 +1,22 @@
 /**
  * @file geo_viewport.ts
- * @brief Z-up 多期测绘三维交互主视口（独立多通道可视化 + AutoCAD 绘图/窗选/窗交/高程点高亮引擎）
+ * @brief Z-up 多期测绘三维交互主视口（统一 AutoCAD 导航规范 + 全通道渲染 + 选区/高程点高亮引擎）
  *
- * 本次 AutoCAD 选择模式与高程点可视化深度集成：
- *   1. 【高程点 (`POINT`) 与多段线 (`PLINE` / `3DPOLY`) 统一三维渲染与选择集高亮】：
- *      - 高程点以醒目三维十字星标 + 中心测点渲染，随高程夸张精确贴地；
- *      - 被纳入 AutoCAD 选择集的高程点、PLINE、3DPOLY 自动以高亮亮青/品红 + 经典蓝夹点突出显示；
- *   2. 【选中三角形与整幅三角网实时三维高亮叠加层】：
- *      - `setSelectedTinTrianglesHighlight(xyzFlat)`：将选中的任意数量三角形以半透明亮品红实心面 +
- *        亮黄轮廓边线精确叠加至 `terrainWorldGroup`，与高程夸张 100% 同步贴合；
- *      - `setWholeTinSelectedBounds(boxes)`：当通过 `TIN` 关键字选中整幅三角网时，以醒目红橙三维
- *        包围框环绕提示整网待操作状态。
- *   3. 【100% 对标 AutoCAD 的左键点选 + 两点拉框 / 拖拽拉框窗选 (蓝框) 与窗交 (绿框)】：
- *      - 进入 `SELECT` / `ERASE` 命令时，临时锁定左键旋转视角（保留中键/右键平移与滚轮缩放），
- *        完整支持：
- *          * 单击命中高程点 / PLINE / 3DPOLY / 三角形；
- *          * 左键拖拽直接拉框（左→右蓝色实线窗选 Window，右→左绿色虚线窗交 Crossing）；
- *          * AutoCAD 经典“单击空白处定第一角点 -> 移动鼠标拉框 -> 再次单击定第二角点”交互！
- *      - 空闲浏览模式下左键单击（非拖拽）支持 Pickfirst 预选 CAD 对象（高程点/多段线），
- *        随后可直接按 `Delete` 或键入 `ERASE` 删除，无缝贴合 AutoCAD 习惯。
- *   4. 【精确 4 平面选框视锥体反算 (`computeSelectionBoxFrustum4Planes`)】：
- *      - 将屏幕像素选框精确反投影至未夸张真实局部大地空间，生成 4 个严格内指法向的单位化裁剪平面，
- *        交由 C++20 空间瓦片引擎在毫秒级完成百万三角网窗选/窗交查询。
+ * 本次第一阶段核心交互架构统一：
+ *   1. 【彻底根治鼠标模态冲突 — 统一 AutoCAD 3D 导航键位规范】：
+ *      - **滚轮**：缩放视口（任意命令下恒定不变）；
+ *      - **中键拖拽**：平移视口（任意命令下恒定不变）；
+ *      - **右键拖拽 / Shift + 中键拖拽**：3D 模式下自由轨道旋转，2D 模式下平移（即使处于
+ *        `PLINE` / `3DPOLY` / `SELECT` / `ERASE` 命令中也可随时顺滑调整视角而不打断命令！）；
+ *      - **左键**：完全释放 `OrbitControls` 占用，100% 专用于当前命令（空闲浏览态支持 AutoCAD
+ *        Pickfirst 单击预选与左键拉框预选：左→右蓝实线窗选 Window，右→左绿虚线窗交 Crossing；
+ *        绘图态专用于落点；拓扑编辑态专用于拾取顶点/边/面）；
+ *      - **右键短按（位移 <= 5px）**：绘图态或选择态下等同 AutoCAD 回车确认/完成。
+ *   2. 【统一显示配置批量同步 (`applyDisplaySettings`)】：
+ *      - 接收 `ViewportDisplaySettings` 快照，一键同步全部 14 项视口与着色器参数，
+ *        无缝支撑视口悬浮控制条与 `.geoproj` 工程存档恢复。
+ *   3. 【多期点云 EDL 真实深度混合 + 真实去重拓扑格网 + 高程夸张精确射线反算】：
+ *      - 完整保留高程夸张倍率 (1.0x ~ 5.0x) 与精确逆缩放拾取、四平面视锥体反算及选中三角形高亮。
  */
 
 import * as THREE from 'three';
@@ -42,6 +37,7 @@ import {
   SurfaceSlot,
   isSystemDerivedSlot,
 } from '../types/geo_protocol';
+import { ViewportDisplaySettings } from '../types/project_schema';
 import {
   createEdlPostProcessMaterial,
   createPointCloudMaterial,
@@ -70,6 +66,9 @@ export interface ViewportStatsSummary {
   cachedTiles: number;
 }
 
+/**
+ * 释放 Three.js Group 内全部子对象的几何体与材质显存资源
+ */
 function clearThreeGroupResources(group: THREE.Group): void {
   while (group.children.length > 0) {
     const child = group.children[group.children.length - 1];
@@ -108,7 +107,7 @@ export class GeoViewport3D {
   private referenceGridObj: THREE.GridHelper | null = null;
   private referenceAxesObj: THREE.AxesHelper | null = null;
 
-  // EDL 离屏渲染目标与全屏合成 Quad
+  // EDL 离屏渲染目标与全屏深度合成 Quad
   private edlRenderTarget: THREE.WebGLRenderTarget;
   private readonly edlQuadScene: THREE.Scene;
   private readonly edlQuadCamera: THREE.OrthographicCamera;
@@ -147,7 +146,7 @@ export class GeoViewport3D {
   private gradingBaseLineObj: THREE.Line | null = null;
   private cursorMarkerObj: THREE.Mesh;
 
-  // AutoCAD 矢量实体层、实时橡皮筋层、选中三角形高亮层、整网高亮框、对象捕捉框与焦点球
+  // AutoCAD 矢量实体层、实时橡皮筋层、选中三角形高亮层、整网高亮框、捕捉框与焦点球
   private readonly cadEntitiesGroup: THREE.Group;
   private readonly cadPreviewGroup: THREE.Group;
   private readonly selectedTrianglesGroup: THREE.Group;
@@ -158,13 +157,14 @@ export class GeoViewport3D {
   // AutoCAD 命令交互态标志
   private cadDrawingActive = false;
   private cadSelectionCommandActive = false;
+  private idlePickfirstBoxEnabled = true;
   private cadForcedBoxMode: CadSelectionBoxMode | null = null;
   private cadFallbackLocalZ = 0.0;
   private lastValidTerrainLocalZ = 0.0;
   private cadSnapWorldPos: [number, number, number] | null = null;
   private cadFocusWorldPos: [number, number, number] | null = null;
 
-  // AutoCAD 窗选/窗交拉框状态（同时支持“拖拽拉框”与“单击第一角点->移动->单击第二角点”）
+  // AutoCAD 窗选/窗交拉框状态（同时支持拖拽拉框与两点依次点击拉框）
   private isPointerDownLeft = false;
   private pointerDownOffset = new THREE.Vector2();
   private selectionBoxDragActive = false;
@@ -215,7 +215,7 @@ export class GeoViewport3D {
   constructor(canvas: HTMLCanvasElement, bridge: IGeoKernelBridge) {
     this.canvas = canvas;
     this.bridge = bridge;
-    frontendLogger.info('VIEWPORT', '正在初始化 WebGL2 Z-up 多期三维与 AutoCAD 主视口...');
+    frontendLogger.info('VIEWPORT', '正在初始化 WebGL2 Z-up 统一 AutoCAD 导航三维主视口...');
 
     this.renderer = new THREE.WebGLRenderer({
       canvas: this.canvas,
@@ -230,12 +230,21 @@ export class GeoViewport3D {
     this.camera.up.set(0, 0, 1);
     this.camera.position.set(0, -350, 280);
 
+    // 统一 AutoCAD 3D 鼠标导航配置：
+    //   - LEFT  = null（完全交给左键选择、拉框、CAD 落点与拓扑拾取，绝不打架）
+    //   - MIDDLE = 平移（按住 Shift+中键 时在捕获阶段自动切换为 3D 旋转）
+    //   - RIGHT  = 3D 旋转（短按不拖拽时自动作为 AutoCAD 确认/完成）
     this.controls = new OrbitControls(this.camera, this.canvas);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
     this.controls.screenSpacePanning = true;
     this.controls.maxPolarAngle = Math.PI * 0.495;
     this.controls.target.set(0, 0, 0);
+    this.controls.mouseButtons = {
+      LEFT: null,
+      MIDDLE: THREE.MOUSE.PAN,
+      RIGHT: THREE.MOUSE.ROTATE,
+    };
 
     this.pointCloudScene = new THREE.Scene();
     this.pointWorldGroup = new THREE.Group();
@@ -361,12 +370,29 @@ export class GeoViewport3D {
     this.canvas.addEventListener('contextmenu', this.handleCanvasContextMenu);
     this.canvas.addEventListener('webglcontextlost', this.handleContextLost);
     this.canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
+    // 捕获阶段优先调整中键/右键的 Shift 旋转与平移映射，确保先于 OrbitControls 生效
+    this.canvas.addEventListener('pointerdown', this.handlePointerDownCapture, { capture: true });
     this.canvas.addEventListener('pointerdown', this.handlePointerDown);
     this.canvas.addEventListener('pointermove', this.handlePointerMove);
     this.canvas.addEventListener('pointerup', this.handlePointerUp);
 
     this.startRenderLoop();
   }
+
+  /**
+   * 捕获阶段动态设置中键/右键导航映射：
+   *   - 中键直接拖拽 = 平移；Shift + 中键拖拽（3D 模式）= 轨道旋转；
+   *   - 右键拖拽（3D 模式）= 轨道旋转；右键拖拽（2D 模式）= 平移。
+   */
+  private handlePointerDownCapture = (e: PointerEvent): void => {
+    if (e.button === 1) {
+      this.controls.mouseButtons.MIDDLE =
+        e.shiftKey && this.viewMode === '3d' ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
+    } else if (e.button === 2) {
+      this.controls.mouseButtons.RIGHT =
+        this.viewMode === '3d' ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
+    }
+  };
 
   private handleCanvasContextMenu = (e: MouseEvent): void => {
     e.preventDefault();
@@ -393,7 +419,7 @@ export class GeoViewport3D {
     return target;
   }
 
-  private handleResize = (): void => {
+  public handleResize = (): void => {
     const parent = this.canvas.parentElement;
     const width = Math.max(1, parent ? parent.clientWidth : window.innerWidth);
     const height = Math.max(1, parent ? parent.clientHeight : window.innerHeight);
@@ -454,10 +480,38 @@ export class GeoViewport3D {
   }
 
   // ============================================================================
-  // 一、AutoCAD 绘图态、选择命令态、精准屏幕投影与四平面选框视锥构造
+  // 一、统一显示配置同步 & AutoCAD 交互模式管理
   // ============================================================================
 
-  setCadInteractionMode(
+  /**
+   * 一次性将工程级 `ViewportDisplaySettings` 完整应用至全部渲染通道与相机视角
+   */
+  public applyDisplaySettings(settings: ViewportDisplaySettings): void {
+    this.setAllTinSurfaceVisible(settings.showSurface);
+    this.setAllTinWireframe(settings.showWireframe);
+    this.setAllTinContoursVisible(settings.showContours);
+    this.set3DShadingEnabled(settings.enable3DShading);
+    this.setGlobalPointCloudVisible(settings.showPointCloud);
+    this.setEdlEnabled(settings.enableEdl);
+    this.setReferenceGridVisible(settings.showRefGrid);
+    this.setPointCloudTintMix(settings.pointCloudPeriodTint ? 0.85 : 0.0);
+    this.setAllUserTinRenderMode(settings.tinRenderMode as TinRenderMode);
+    this.setContourInterval(settings.contourInterval, settings.contourMajorEvery);
+    this.setZExaggeration(settings.zExaggeration);
+    this.setGlobalPointBudget(settings.pointBudget);
+    if (this.viewMode !== settings.viewMode) {
+      this.setViewMode(settings.viewMode);
+    }
+  }
+
+  public setIdlePickfirstBoxEnabled(enabled: boolean): void {
+    this.idlePickfirstBoxEnabled = enabled;
+    if (!enabled && !this.cadSelectionCommandActive) {
+      this.cancelActiveSelectionBoxOverlay();
+    }
+  }
+
+  public setCadInteractionMode(
     drawingActive: boolean,
     selectionCommandActive: boolean,
     forcedBoxMode: CadSelectionBoxMode | null,
@@ -478,14 +532,6 @@ export class GeoViewport3D {
     if (!selectionCommandActive) {
       this.cancelActiveSelectionBoxOverlay();
     }
-
-    // 在 SELECT / ERASE 命令态下锁定左键旋转以便直接拉框（中键/右键平移与滚轮缩放仍完全可用）
-    this.syncOrbitRotatePermission();
-  }
-
-  private syncOrbitRotatePermission(): void {
-    const allowRotate = this.viewMode === '3d' && !this.cadSelectionCommandActive;
-    this.controls.enableRotate = allowRotate;
   }
 
   public cancelActiveSelectionBoxOverlay(): void {
@@ -495,9 +541,6 @@ export class GeoViewport3D {
     this.onSelectionBoxOverlayChanged?.(null);
   }
 
-  /**
-   * 创建当前相机帧的屏幕投影器，将真实未夸张局部坐标投影为相对画布左上角的 CSS 像素坐标
-   */
   public createScreenProjector(): CadScreenProjector {
     this.camera.updateMatrixWorld();
     const width = Math.max(1, this.canvas.clientWidth);
@@ -517,10 +560,6 @@ export class GeoViewport3D {
     };
   }
 
-  /**
-   * 将画布 CSS 像素选框精确转换为未夸张真实局部空间下的 4 个内指法向视锥体裁剪平面
-   * （顺序：Left, Right, Bottom, Top；方程 ax + by + cz + d >= 0 表示位于选框内部）
-   */
   public computeSelectionBoxFrustum4Planes(rect: CadScreenRect): number[][] {
     this.camera.updateMatrixWorld();
     const width = Math.max(1, this.canvas.clientWidth);
@@ -539,7 +578,6 @@ export class GeoViewport3D {
     const unproj = (nx: number, ny: number, nz: number): THREE.Vector3 =>
       new THREE.Vector3(nx, ny, nz).unproject(this.camera);
 
-    // 计算选框 4 角点在近裁剪面与远裁剪面的世界坐标
     const nTL = unproj(ndcLeft, ndcTop, -1);
     const nTR = unproj(ndcRight, ndcTop, -1);
     const nBL = unproj(ndcLeft, ndcBottom, -1);
@@ -550,13 +588,7 @@ export class GeoViewport3D {
     const fBL = unproj(ndcLeft, ndcBottom, 1);
     const fBR = unproj(ndcRight, ndcBottom, 1);
 
-    // 计算选框视锥体内部中心测试点，用来严格校准 4 个平面的法向指向内部 (+号)
-    const centerPt = unproj(
-      0.5 * (ndcLeft + ndcRight),
-      0.5 * (ndcTop + ndcBottom),
-      0.0
-    );
-
+    const centerPt = unproj(0.5 * (ndcLeft + ndcRight), 0.5 * (ndcTop + ndcBottom), 0.0);
     const zScale = this.zExaggeration;
 
     const buildInwardUnscaledPlane = (
@@ -565,11 +597,9 @@ export class GeoViewport3D {
       pC: THREE.Vector3
     ): number[] => {
       const plane = new THREE.Plane().setFromCoplanarPoints(pA, pB, pC);
-      // 强制确保中心点在平面正侧（内指法向）
       if (plane.distanceToPoint(centerPt) < 0) {
         plane.negate();
       }
-      // 逆变换至 C++20 内核的 1.0x 未夸张真实空间：a*x + b*y + (c*zScale)*z_true + d >= 0
       const a = plane.normal.x;
       const b = plane.normal.y;
       const c = plane.normal.z * zScale;
@@ -582,17 +612,14 @@ export class GeoViewport3D {
       return [0, 0, 1, 0];
     };
 
-    const leftPlane = buildInwardUnscaledPlane(nBL, nTL, fTL);
-    const rightPlane = buildInwardUnscaledPlane(nTR, nBR, fBR);
-    const bottomPlane = buildInwardUnscaledPlane(nBR, nBL, fBL);
-    const topPlane = buildInwardUnscaledPlane(nTL, nTR, fTR);
-
-    return [leftPlane, rightPlane, bottomPlane, topPlane];
+    return [
+      buildInwardUnscaledPlane(nBL, nTL, fTL),
+      buildInwardUnscaledPlane(nTR, nBR, fBR),
+      buildInwardUnscaledPlane(nBR, nBL, fBL),
+      buildInwardUnscaledPlane(nTL, nTR, fTR),
+    ];
   }
 
-  /**
-   * 按画布像素坐标拾取指定期数三角网命中的单个三角形编号（供 SELECT / ERASE 点选三角形）
-   */
   public async pickTinTriangleAtOffset(
     slot: SlotId,
     offsetX: number,
@@ -620,9 +647,6 @@ export class GeoViewport3D {
   // 二、CAD 持久化实体、高程点、选中三角形与整幅三角网三维高亮渲染
   // ============================================================================
 
-  /**
-   * 同步渲染全部持久化 CAD 矢量实体（高程点 POINT / 二维 PLINE / 三维 3DPOLY）及其选中高亮状态
-   */
   public syncCadEntities(
     entities: readonly CadPolylineEntity[],
     focusedEntityId: string | null,
@@ -631,7 +655,6 @@ export class GeoViewport3D {
     gradingContourId: string | null
   ): void {
     clearThreeGroupResources(this.cadEntitiesGroup);
-
     const crossHalf = Math.max(0.45, Math.min(2.2, this.getWorldSnapRadius() * 0.35));
 
     for (const ent of entities) {
@@ -642,7 +665,6 @@ export class GeoViewport3D {
       const isRoi = ent.id === activeRoiId;
       const isGrading = ent.id === gradingContourId;
 
-      // 分支 A：高程点 (POINT) — 三维十字星标 + 中心测点 + 选中高亮外框
       if (ent.kind === 'POINT') {
         const v = ent.vertices[0];
         const pz = v.z + 0.16;
@@ -660,26 +682,29 @@ export class GeoViewport3D {
         ];
         const crossGeo = new THREE.BufferGeometry();
         crossGeo.setAttribute('position', new THREE.Float32BufferAttribute(crossVerts, 3));
-        const crossMat = new THREE.LineBasicMaterial({ color: col, depthTest: false });
-        const crossObj = new THREE.LineSegments(crossGeo, crossMat);
+        const crossObj = new THREE.LineSegments(
+          crossGeo,
+          new THREE.LineBasicMaterial({ color: col, depthTest: false })
+        );
         crossObj.renderOrder = isInSelection ? 975 : 935;
         this.cadEntitiesGroup.add(crossObj);
 
         const ptGeo = new THREE.BufferGeometry();
         ptGeo.setAttribute('position', new THREE.Float32BufferAttribute([v.x, v.y, pz], 3));
-        const ptMat = new THREE.PointsMaterial({
-          color: isInSelection ? 0x38bdf8 : col,
-          size: isInSelection ? 9.5 : 6.5,
-          sizeAttenuation: false,
-          depthTest: false,
-        });
-        const ptObj = new THREE.Points(ptGeo, ptMat);
+        const ptObj = new THREE.Points(
+          ptGeo,
+          new THREE.PointsMaterial({
+            color: isInSelection ? 0x38bdf8 : col,
+            size: isInSelection ? 9.5 : 6.5,
+            sizeAttenuation: false,
+            depthTest: false,
+          })
+        );
         ptObj.renderOrder = isInSelection ? 978 : 938;
         this.cadEntitiesGroup.add(ptObj);
         continue;
       }
 
-      // 分支 B：PLINE / 3DPOLY 多段线
       if (ent.vertices.length < 2) continue;
       const pts = tessellateEntityToPoints(ent, 0.8, ent.closed);
       if (pts.length < 2) continue;
@@ -694,24 +719,20 @@ export class GeoViewport3D {
       lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
 
       let lineColor = new THREE.Color(ent.colorHex);
-      if (isInSelection) {
-        lineColor = new THREE.Color(0x00f5ff); // AutoCAD 选中高亮青色
-      } else if (isFocused) {
-        lineColor = new THREE.Color(0xfff04d);
-      } else if (isRoi) {
-        lineColor = new THREE.Color(0x22d3ee);
-      } else if (isGrading) {
-        lineColor = new THREE.Color(0xf97316);
-      }
+      if (isInSelection) lineColor = new THREE.Color(0x00f5ff);
+      else if (isFocused) lineColor = new THREE.Color(0xfff04d);
+      else if (isRoi) lineColor = new THREE.Color(0x22d3ee);
+      else if (isGrading) lineColor = new THREE.Color(0xf97316);
 
-      const lineMat = new THREE.LineBasicMaterial({
-        color: lineColor,
-        depthTest: !(isInSelection || isFocused),
-        transparent: true,
-        opacity: isInSelection || isFocused ? 1.0 : 0.94,
-      });
-
-      const lineObj = new THREE.Line(lineGeo, lineMat);
+      const lineObj = new THREE.Line(
+        lineGeo,
+        new THREE.LineBasicMaterial({
+          color: lineColor,
+          depthTest: !(isInSelection || isFocused),
+          transparent: true,
+          opacity: isInSelection || isFocused ? 1.0 : 0.94,
+        })
+      );
       lineObj.renderOrder = isInSelection ? 970 : isFocused ? 960 : 920;
       this.cadEntitiesGroup.add(lineObj);
 
@@ -723,29 +744,26 @@ export class GeoViewport3D {
         }
         const ptsGeo = new THREE.BufferGeometry();
         ptsGeo.setAttribute('position', new THREE.Float32BufferAttribute(vPositions, 3));
-        const ptsMat = new THREE.PointsMaterial({
-          color: isInSelection ? 0x38bdf8 : isFocused ? 0x60a5fa : lineColor,
-          size: isInSelection ? 8.5 : isFocused ? 7.0 : 4.5,
-          sizeAttenuation: false,
-          depthTest: false,
-        });
-        const ptsObj = new THREE.Points(ptsGeo, ptsMat);
+        const ptsObj = new THREE.Points(
+          ptsGeo,
+          new THREE.PointsMaterial({
+            color: isInSelection ? 0x38bdf8 : isFocused ? 0x60a5fa : lineColor,
+            size: isInSelection ? 8.5 : isFocused ? 7.0 : 4.5,
+            sizeAttenuation: false,
+            depthTest: false,
+          })
+        );
         ptsObj.renderOrder = 972;
         this.cadEntitiesGroup.add(ptsObj);
       }
     }
   }
 
-  /**
-   * 在三维视口中高亮叠加渲染当前 SELECT / ERASE 选中的三角网三角形集合
-   * @param xyzFlat 扁平局部三维坐标数组（每 9 个数字代表 1 个三角形的 3 个顶点）
-   */
   public setSelectedTinTrianglesHighlight(xyzFlat: number[]): void {
     clearThreeGroupResources(this.selectedTrianglesGroup);
     const triCount = Math.floor(xyzFlat.length / 9);
     if (triCount <= 0) return;
 
-    // 1. 半透明亮品红实心高亮面片
     const faceVerts = new Float32Array(triCount * 9);
     const edgeVerts = new Float32Array(triCount * 18);
 
@@ -761,15 +779,9 @@ export class GeoViewport3D {
       const y2 = xyzFlat[s + 7];
       const z2 = xyzFlat[s + 8] + 0.06;
 
-      faceVerts[s] = x0;
-      faceVerts[s + 1] = y0;
-      faceVerts[s + 2] = z0;
-      faceVerts[s + 3] = x1;
-      faceVerts[s + 4] = y1;
-      faceVerts[s + 5] = z1;
-      faceVerts[s + 6] = x2;
-      faceVerts[s + 7] = y2;
-      faceVerts[s + 8] = z2;
+      faceVerts[s] = x0; faceVerts[s + 1] = y0; faceVerts[s + 2] = z0;
+      faceVerts[s + 3] = x1; faceVerts[s + 4] = y1; faceVerts[s + 5] = z1;
+      faceVerts[s + 6] = x2; faceVerts[s + 7] = y2; faceVerts[s + 8] = z2;
 
       const e = t * 18;
       edgeVerts[e] = x0; edgeVerts[e + 1] = y0; edgeVerts[e + 2] = z0 + 0.03;
@@ -782,35 +794,35 @@ export class GeoViewport3D {
 
     const faceGeo = new THREE.BufferGeometry();
     faceGeo.setAttribute('position', new THREE.BufferAttribute(faceVerts, 3));
-    const faceMat = new THREE.MeshBasicMaterial({
-      color: 0xf43f5e,
-      transparent: true,
-      opacity: 0.42,
-      side: THREE.DoubleSide,
-      depthTest: true,
-      depthWrite: false,
-    });
-    const faceMesh = new THREE.Mesh(faceGeo, faceMat);
+    const faceMesh = new THREE.Mesh(
+      faceGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0xf43f5e,
+        transparent: true,
+        opacity: 0.42,
+        side: THREE.DoubleSide,
+        depthTest: true,
+        depthWrite: false,
+      })
+    );
     faceMesh.renderOrder = 950;
     this.selectedTrianglesGroup.add(faceMesh);
 
-    // 2. 醒目亮黄边框高亮线，保证选中三角形边界在任意底色下清晰可辨
     const edgeGeo = new THREE.BufferGeometry();
     edgeGeo.setAttribute('position', new THREE.BufferAttribute(edgeVerts, 3));
-    const edgeMat = new THREE.LineBasicMaterial({
-      color: 0xffe066,
-      depthTest: true,
-      transparent: true,
-      opacity: 0.95,
-    });
-    const edgeLines = new THREE.LineSegments(edgeGeo, edgeMat);
+    const edgeLines = new THREE.LineSegments(
+      edgeGeo,
+      new THREE.LineBasicMaterial({
+        color: 0xffe066,
+        depthTest: true,
+        transparent: true,
+        opacity: 0.95,
+      })
+    );
     edgeLines.renderOrder = 955;
     this.selectedTrianglesGroup.add(edgeLines);
   }
 
-  /**
-   * 为选中的整幅三角网渲染醒目的红橙色三维包围盒框线提示
-   */
   public setWholeTinSelectedBounds(
     boxes: Array<{ min: [number, number, number]; max: [number, number, number] }>
   ): void {
@@ -833,8 +845,10 @@ export class GeoViewport3D {
       const edgesGeo = new THREE.EdgesGeometry(boxGeo);
       boxGeo.dispose();
 
-      const mat = new THREE.LineBasicMaterial({ color: 0xff4d6d, depthTest: false });
-      const wire = new THREE.LineSegments(edgesGeo, mat);
+      const wire = new THREE.LineSegments(
+        edgesGeo,
+        new THREE.LineBasicMaterial({ color: 0xff4d6d, depthTest: false })
+      );
       wire.position.copy(center);
       wire.renderOrder = 968;
       this.wholeTinHighlightGroup.add(wire);
@@ -1189,13 +1203,16 @@ export class GeoViewport3D {
   setViewMode(mode: ViewportCameraMode): void {
     this.viewMode = mode;
     if (mode === '2d') {
+      this.controls.enableRotate = false;
       this.controls.minPolarAngle = 0.0001;
       this.controls.maxPolarAngle = 0.0001;
+      this.controls.mouseButtons.RIGHT = THREE.MOUSE.PAN;
     } else {
+      this.controls.enableRotate = true;
       this.controls.minPolarAngle = 0.0;
       this.controls.maxPolarAngle = Math.PI * 0.495;
+      this.controls.mouseButtons.RIGHT = THREE.MOUSE.ROTATE;
     }
-    this.syncOrbitRotatePermission();
     this.focusOnLocalBounds(this.lastFocusMin, this.lastFocusMax);
   }
 
@@ -1319,7 +1336,7 @@ export class GeoViewport3D {
   }
 
   // ============================================================================
-  // 四、射线计算、AutoCAD 选框拖动/两点拉框与统一鼠标事件分发
+  // 四、射线计算、AutoCAD 选框与统一鼠标事件路由
   // ============================================================================
 
   private getCanvasOffset(clientX: number, clientY: number): { x: number; y: number } {
@@ -1398,6 +1415,11 @@ export class GeoViewport3D {
     };
   }
 
+  private isLeftBoxSelectionPermitted(): boolean {
+    if (this.cadDrawingActive) return false;
+    return this.cadSelectionCommandActive || this.idlePickfirstBoxEnabled;
+  }
+
   private handlePointerDown = (e: PointerEvent): void => {
     this.pointerDownClientPos.set(e.clientX, e.clientY);
     const off = this.getCanvasOffset(e.clientX, e.clientY);
@@ -1410,8 +1432,8 @@ export class GeoViewport3D {
   private handlePointerMove = (e: PointerEvent): void => {
     const off = this.getCanvasOffset(e.clientX, e.clientY);
 
-    // 1. SELECT / ERASE 命令态：实时更新拖拽选框或两点选框（左→右蓝框窗选，右→左绿框窗交）
-    if (this.cadSelectionCommandActive) {
+    // 1. AutoCAD 左键拖拽拉框（在 SELECT/ERASE 态与空闲浏览 Pickfirst 态均无缝支持）
+    if (this.isLeftBoxSelectionPermitted()) {
       if (this.selectionBoxTwoClickAnchor) {
         this.activeSelectionRect = this.buildAutoCadSelectionRect(
           this.selectionBoxTwoClickAnchor.x,
@@ -1441,7 +1463,7 @@ export class GeoViewport3D {
     const ray = this.computeUnscaledLocalRayFromOffset(off.x, off.y);
     const targetSlot = this.resolvePickTargetSlot();
 
-    // 2. CAD 绘图态：零延迟水平工作面求交驱动 60FPS 橡皮筋预览
+    // 2. CAD 绘图态：零延迟工作面交点驱动 60FPS 橡皮筋
     if (this.cadDrawingActive) {
       const planePt = this.intersectWorkingPlane(
         ray.origin,
@@ -1456,7 +1478,7 @@ export class GeoViewport3D {
       }
     }
 
-    // 3. 30ms 节流向 C++ 内核查询精确三维地形交点与实时大地坐标读数
+    // 3. 30ms 节流向 C++ 内核查询精确三维地形交点与大地坐标读数
     const now = performance.now();
     if (now - this.lastRayPickTime < 30) return;
     this.lastRayPickTime = now;
@@ -1515,12 +1537,26 @@ export class GeoViewport3D {
     }
 
     // ------------------------------------------------------------------------
-    // 分支 A：AutoCAD SELECT / ERASE 选择命令态
+    // 分支 0：左键拖拽拉框松手（SELECT/ERASE 态与空闲 Pickfirst 态共用）
+    // ------------------------------------------------------------------------
+    if (e.button === 0 && this.selectionBoxDragActive && this.activeSelectionRect) {
+      const finishedRect = { ...this.activeSelectionRect };
+      this.cancelActiveSelectionBoxOverlay();
+      void this.onCadSelectionBoxComplete?.(
+        finishedRect,
+        this.createScreenProjector(),
+        e.shiftKey
+      );
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // 分支 A：AutoCAD SELECT / ERASE 命令态
     // ------------------------------------------------------------------------
     if (this.cadSelectionCommandActive) {
-      // 右键点击：若正在两点拉框则先取消选框，否则确认结束当前 SELECT / ERASE 命令
+      // 右键短按（未拖拽旋转）：先取消未完选框，否则确认结束 SELECT / ERASE 命令
       if (e.button === 2 && moveDist <= 5.0) {
-        if (this.selectionBoxTwoClickAnchor || this.selectionBoxDragActive) {
+        if (this.selectionBoxTwoClickAnchor) {
           this.cancelActiveSelectionBoxOverlay();
         } else {
           this.onCadSelectionRightClick?.();
@@ -1528,23 +1564,8 @@ export class GeoViewport3D {
         return;
       }
 
-      if (e.button !== 0) return;
+      if (e.button !== 0 || moveDist > 5.0) return;
 
-      // 情况 A1：左键拖拽拉框松手 -> 立即完成窗选/窗交
-      if (this.selectionBoxDragActive && this.activeSelectionRect) {
-        const finishedRect = { ...this.activeSelectionRect };
-        this.cancelActiveSelectionBoxOverlay();
-        void this.onCadSelectionBoxComplete?.(
-          finishedRect,
-          this.createScreenProjector(),
-          e.shiftKey
-        );
-        return;
-      }
-
-      if (moveDist > 5.0) return;
-
-      // 情况 A2：正在两点拉框等待第二角点 -> 确认第二角点完成窗选/窗交
       if (this.selectionBoxTwoClickAnchor) {
         const finishedRect = this.buildAutoCadSelectionRect(
           this.selectionBoxTwoClickAnchor.x,
@@ -1561,13 +1582,11 @@ export class GeoViewport3D {
         return;
       }
 
-      // 情况 A3：用户通过 W/C 强制锁定了选框模式 -> 直接将本次单击作为第一角点
       if (this.cadForcedBoxMode !== null) {
         this.selectionBoxTwoClickAnchor = { x: off.x, y: off.y };
         return;
       }
 
-      // 情况 A4：先尝试精确点选对象；若点击在空白处未命中对象，自动转为 AutoCAD 两点拉框第一角点
       if (this.onCadSelectionPointClick) {
         void this.onCadSelectionPointClick(
           off.x,
@@ -1584,7 +1603,8 @@ export class GeoViewport3D {
       return;
     }
 
-    if (moveDist > 4.0) return;
+    // 过滤右键拖拽旋转/中键拖拽平移后的抬起事件
+    if (moveDist > 5.0) return;
 
     const ray = this.computeUnscaledLocalRayFromOffset(off.x, off.y);
     const targetSlot = this.resolvePickTargetSlot();
@@ -1597,20 +1617,22 @@ export class GeoViewport3D {
         this.onCadPointerClick?.([0, 0, this.cadFallbackLocalZ], false, 2);
         return;
       }
+      if (e.button !== 0) return;
+
       if (targetSlot !== null) {
         void this.bridge
           .pickTinByRay(targetSlot, ray.origin, ray.dir)
           .then((hit) => {
             if (hit.hit) {
               this.lastValidTerrainLocalZ = hit.hitLocalPos[2];
-              this.onCadPointerClick?.(hit.hitLocalPos, true, e.button);
+              this.onCadPointerClick?.(hit.hitLocalPos, true, 0);
             } else {
               const planePt = this.intersectWorkingPlane(
                 ray.origin,
                 ray.dir,
                 this.lastValidTerrainLocalZ
               );
-              if (planePt) this.onCadPointerClick?.(planePt, false, e.button);
+              if (planePt) this.onCadPointerClick?.(planePt, false, 0);
             }
           })
           .catch(() => {
@@ -1619,17 +1641,17 @@ export class GeoViewport3D {
               ray.dir,
               this.cadFallbackLocalZ
             );
-            if (planePt) this.onCadPointerClick?.(planePt, false, e.button);
+            if (planePt) this.onCadPointerClick?.(planePt, false, 0);
           });
       } else {
         const planePt = this.intersectWorkingPlane(ray.origin, ray.dir, this.cadFallbackLocalZ);
-        if (planePt) this.onCadPointerClick?.(planePt, false, e.button);
+        if (planePt) this.onCadPointerClick?.(planePt, false, 0);
       }
       return;
     }
 
     // ------------------------------------------------------------------------
-    // 分支 C：空闲模式（先尝试 Pickfirst 预选 CAD 矢量对象，否则透传常规地形/拓扑编辑拾取）
+    // 分支 C：空闲浏览态（优先 Pickfirst 预选 CAD 对象，否则透传常规地形/拓扑编辑拾取）
     // ------------------------------------------------------------------------
     const dispatchTerrainPick = (): void => {
       if (targetSlot === null) {
@@ -1685,7 +1707,9 @@ export class GeoViewport3D {
       return;
     }
 
-    dispatchTerrainPick();
+    if (e.button === 0 || e.button === 2) {
+      dispatchTerrainPick();
+    }
   };
 
   // ============================================================================
@@ -1750,6 +1774,9 @@ export class GeoViewport3D {
     this.canvas.removeEventListener('contextmenu', this.handleCanvasContextMenu);
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
+    this.canvas.removeEventListener('pointerdown', this.handlePointerDownCapture, {
+      capture: true,
+    });
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);

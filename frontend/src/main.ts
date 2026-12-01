@@ -1,16 +1,15 @@
 /**
  * @file main.ts
- * @brief GeoStudio 3D 精简装配、启动期容错守护与生命周期协调入口 (v2.5.1)
+ * @brief GeoStudio 3D v3.0 工程化四区架构总控装配与启动容错入口
  *
- * 企业级启动健壮性保障：
- *   1. 【最早期全局异常与日志守护】：在创建 WebGL 视口与任何控制器之前即安装同步/异步错误拦截，
- *      确保启动期间即便遇到驱动或初始化异常，也能立即向控制台、Tauri 原生日志及界面状态栏输出清晰诊断；
- *   2. 【兼容 `document.readyState` 防漏启动】：若 ES 模块异步加载完成时 DOM 已处于 `interactive`
- *      或 `complete` 状态，立即执行引导而不死等已错过的 `DOMContentLoaded` 事件；
- *   3. 【严格无循环依赖的两阶段装配顺序】：
- *      阶段 A：创建全部控制器实例（构造函数零外部回调副作用）；
- *      阶段 B：统一绑定视口与全部 DOM 按钮事件监听；
- *      阶段 C：调用 `cadCtrl.initialize()` 与首次渲染参数同步，保证界面交互 100% 稳定响应。
+ * 模块化架构总览（高内聚、低耦合、零构造期回调重入）：
+ *   1. `AppSharedContext` (`controllers/app_state.ts`)：工程级单一真相状态中心与全链路错误诊断总线；
+ *   2. `ProjectExplorerController` (`controllers/project_explorer_controller.ts`)：左侧唯一工程资源树；
+ *   3. `InspectorController` (`controllers/inspector_controller.ts`)：5 步流程 Ribbon、视口悬浮视图条与右侧上下文属性面板；
+ *   4. `ProjectIoController` (`controllers/project_io_controller.ts`)：`.geoproj` 工程新建/打开/原子防损保存引擎；
+ *   5. `PeriodController` (`controllers/period_controller.ts`)：多期 `.dat`/`.sjw` 读写与曲面拓扑修编；
+ *   6. `CadController` (`controllers/cad_controller.ts`)：AutoCAD `SELECT`/`ERASE`/`OOPS`/`POINT`/`PLINE`/`3DPOLY`；
+ *   7. `EarthworkGradingController` (`controllers/earthwork_grading_controller.ts`)：两期土方算量台账与多级放坡建模。
  */
 
 import {
@@ -21,7 +20,10 @@ import {
 import { AppSharedContext } from './controllers/app_state';
 import { CadController } from './controllers/cad_controller';
 import { EarthworkGradingController } from './controllers/earthwork_grading_controller';
+import { InspectorController } from './controllers/inspector_controller';
 import { PeriodController } from './controllers/period_controller';
+import { ProjectExplorerController } from './controllers/project_explorer_controller';
+import { ProjectIoController } from './controllers/project_io_controller';
 import { GeoViewport3D } from './renderer/geo_viewport';
 
 /**
@@ -62,6 +64,9 @@ class GeoStudioApplication {
   private readonly periodCtrl: PeriodController;
   private readonly cadCtrl: CadController;
   private readonly ewGradingCtrl: EarthworkGradingController;
+  private readonly explorerCtrl: ProjectExplorerController;
+  private readonly inspectorCtrl: InspectorController;
+  private readonly projectIoCtrl: ProjectIoController;
 
   constructor() {
     this.installGlobalContextMenuShield();
@@ -77,7 +82,10 @@ class GeoStudioApplication {
     const viewport = new GeoViewport3D(canvas, bridge);
     this.ctx = new AppSharedContext(bridge, viewport);
 
-    // 阶段 A：创建全部业务控制器实例（所有构造函数严格零回调重入）
+    // =========================================================================
+    // 阶段 A：构建全部业务控制器实例（严格零构造期重入副作用）
+    // =========================================================================
+
     this.cadCtrl = new CadController(this.ctx, {
       onResetToolToOrbit: () => this.periodCtrl.switchTool('orbit'),
       onUndoTin: () => this.periodCtrl.handleUndo(),
@@ -113,26 +121,149 @@ class GeoStudioApplication {
       },
     });
 
-    // 阶段 B：绑定全局异常追踪、三维视口事件总线与全部 UI 按钮/表单事件
+    this.projectIoCtrl = new ProjectIoController(this.ctx, {
+      getCadEntitiesSnapshot: () => this.cadCtrl.getEntitiesSnapshot(),
+      getCadDrawConfig: () => this.cadCtrl.getDrawConfigSnapshot(),
+      restoreCadEntities: (entities, drawCfg) => {
+        this.cadCtrl.restoreFromProject(entities, drawCfg);
+      },
+      getGradingConfigSnapshot: () => this.ewGradingCtrl.getGradingConfigSnapshot(),
+      applyGradingConfig: (cfg) => {
+        this.ewGradingCtrl.applyGradingConfig(cfg);
+      },
+      importSavedPeriodEntry: (entry) => this.periodCtrl.importSavedPeriodEntry(entry),
+      clearAllPeriodsAndWorkspace: async () => {
+        this.cadCtrl.clearAllEntitiesSilent();
+        await this.periodCtrl.clearAllPeriodsSilent();
+      },
+      applyDisplaySettingsToUi: () => {
+        this.inspectorCtrl.syncDisplayControlsFromState();
+      },
+      refreshUndoRedoButtons: () => this.periodCtrl.refreshUndoRedoButtons(),
+    });
+
+    this.explorerCtrl = new ProjectExplorerController(this.ctx, {
+      getCadEntities: () => this.cadCtrl.getEngine().getEntities(),
+      getCadSelectedEntityIds: () => this.cadCtrl.getEngine().getSelectionSet().entityIds,
+      onImportFiles: (sjwOnly) => {
+        void this.periodCtrl.handleImportFiles(sjwOnly);
+      },
+      onSelectCadEntity: (entityId) => {
+        this.cadCtrl.selectEntityFromExplorer(entityId);
+      },
+      onToggleCadEntityVisible: (entityId, visible) => {
+        this.cadCtrl.setEntityVisible(entityId, visible);
+      },
+      onSetActiveEditSlot: (slot) => {
+        this.periodCtrl.setActiveEditSlot(slot);
+      },
+      onExportSlotSjw: (slot, label) => {
+        void this.periodCtrl.handleExportSlotToSjw(slot, label);
+      },
+      onOpenNewEarthworkTask: () => {
+        this.inspectorCtrl.switchRibbonTab('earthwork', false);
+        this.ctx.setInspectorTarget({ kind: 'earthwork_task', taskId: null });
+      },
+      onOpenNewGradingTask: () => {
+        this.inspectorCtrl.switchRibbonTab('grading', false);
+        this.ctx.setInspectorTarget({ kind: 'grading_task' });
+      },
+      onStartQuickCadDraw: (kind) => {
+        this.inspectorCtrl.switchRibbonTab('cad', false);
+        this.cadCtrl.startCommandQuick(kind);
+      },
+    });
+
+    this.inspectorCtrl = new InspectorController(this.ctx, {
+      getCadEntityById: (id) => this.cadCtrl.getEngine().getEntityById(id),
+      onRenameProject: (newName) => {
+        this.projectIoCtrl.renameProject(newName);
+      },
+      onRenamePeriod: (slot, newName) => {
+        this.periodCtrl.renamePeriod(slot, newName);
+      },
+      onChangePeriodColor: (slot, colorHex) => {
+        this.periodCtrl.changePeriodColor(slot, colorHex);
+      },
+      onRebuildPeriodTin: (slot, decStep, maxEdge) =>
+        this.periodCtrl.handleRebuildPeriodTin(slot, decStep, maxEdge),
+      onSetActiveEditSlot: (slot) => {
+        this.periodCtrl.setActiveEditSlot(slot);
+      },
+      onExportSlotSjw: (slot, label) => this.periodCtrl.handleExportSlotToSjw(slot, label),
+      onRemovePeriod: (slot) => this.periodCtrl.handleRemovePeriod(slot),
+      onRenameCadEntity: (id, newName) => {
+        this.cadCtrl.renameEntity(id, newName);
+      },
+      onToggleCadEntityVisible: (id, visible) => {
+        this.cadCtrl.setEntityVisible(id, visible);
+      },
+      onDeleteCadEntity: (id) => {
+        this.cadCtrl.deleteEntity(id);
+      },
+      onOpenConvertPlineModal: (id) => {
+        this.cadCtrl.openConvertModal(id);
+      },
+      onToggleCadRoi: (id) => {
+        this.cadCtrl.toggleEntityAsEarthworkRoi(id);
+      },
+      onToggleCadGradingContour: (id) => {
+        this.cadCtrl.toggleEntityAsGradingContour(id);
+      },
+      onApplyCadBreakline: (id) => this.cadCtrl.applyEntityAsBreakline(id),
+      onApplyCadClipTin: (id) => this.cadCtrl.applyEntityAsTinClip(id),
+      onInsertCadPointToTin: (id) => this.cadCtrl.insertPointIntoActiveTin(id),
+      onUpdateCadVertexGeodetic: (entityId, idx, e, n, h) => {
+        this.cadCtrl.updateEntityVertexGeodetic(entityId, idx, e, n, h);
+      },
+      onSampleCadVertexFromTin: (entityId, idx) =>
+        this.cadCtrl.sampleEntityVertexFromTin(entityId, idx),
+      onDisplayHistoricalEarthworkTask: (taskId) => {
+        this.ewGradingCtrl.displayHistoricalEarthworkTask(taskId);
+      },
+    });
+
+    // =========================================================================
+    // 阶段 B：挂接观察者事件总线、全局异常守护与全部 UI / 视口监听器
+    // =========================================================================
+
+    this.ctx.onExplorerNeedsRefresh = () => this.explorerCtrl.render();
+    this.ctx.onInspectorNeedsRefresh = () => this.inspectorCtrl.renderInspector();
+    this.ctx.onRibbonTabChanged = (tab) => this.inspectorCtrl.switchRibbonTab(tab, false);
+
     this.installGlobalErrorHooks();
     this.bindViewportBridgeEvents();
+    this.projectIoCtrl.bindEvents();
     this.periodCtrl.bindEvents();
     this.cadCtrl.bindEvents();
     this.ewGradingCtrl.bindEvents();
+    this.explorerCtrl.bindEvents();
+    this.inspectorCtrl.bindEvents();
 
-    // 阶段 C：在所有实例与事件绑定完毕后，执行首帧状态广播与界面同步
-    this.periodCtrl.syncInitialDisplayControlsToViewport();
-    this.periodCtrl.renderPeriodLayersList();
+    // =========================================================================
+    // 阶段 C：执行首次界面状态同步、CAD 首帧广播与性能监控
+    // =========================================================================
+
+    this.inspectorCtrl.syncDisplayControlsFromState();
+    this.inspectorCtrl.switchRibbonTab('project', false);
+    this.ctx.syncProjectHeaderBadge();
     this.ctx.syncAllPeriodSelectors();
     this.cadCtrl.initialize();
+    this.explorerCtrl.render();
+    this.inspectorCtrl.renderInspector();
     this.startHudMonitor();
 
+    // 确保布局完全稳定后执行一次视口尺寸重算
+    window.requestAnimationFrame(() => {
+      this.ctx.viewport.handleResize();
+    });
+
     this.ctx.setStatus(
-      `内核就绪 (${bridge.backendName}) — 支持 .dat/.sjw 无损读写与 AutoCAD SELECT / ERASE / PLINE / 3DPOLY`
+      `系统就绪 (${bridge.backendName}) — 中键平移 | 右键拖拽/Shift+中键旋转 | 左键选择或执行当前命令`
     );
     frontendLogger.info(
       'APP',
-      () => `GeoStudio 3D v2.5.1 启动完毕 | 后端: ${bridge.backendName}`
+      () => `GeoStudio 3D v3.0 工程化四区架构启动完毕 | 后端: ${bridge.backendName}`
     );
   }
 
@@ -233,9 +364,6 @@ class GeoStudioApplication {
 
 let appBootstrapped = false;
 
-/**
- * 幂等启动引导函数：兼顾 DOMContentLoaded 尚未触发与已触发两种场景，并全量捕获启动异常
- */
 function bootstrapGeoStudioApp(): void {
   if (appBootstrapped) return;
   appBootstrapped = true;

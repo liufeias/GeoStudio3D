@@ -1,18 +1,17 @@
-//! GeoStudio 3D Tauri v2 桌面端后端宿主入口 (v2.5.0)
+//! GeoStudio 3D Tauri v2 桌面端后端宿主入口 (v3.0.0)
 //!
 //! 健壮性与工程能力说明：
 //!   1. 【全链路 UTF-8 控制台日志与全局 Rust Panic 栈回溯】：
-//!      - Windows 平台自动锁定标准流为 `_O_TEXT` 并通过 Win32 `WriteConsoleW` / `WriteFile`
+//!      - Windows 平台启动即锁定标准流为 `_O_TEXT` 并通过 Win32 `WriteConsoleW` / `WriteFile`
 //!        直写中文日志，彻底免疫 UCRT Debug 断言；
 //!      - 全局捕获 Rust Panic 与 C++20 崩溃/断言日志，同步汇聚至控制台与 `logs/geostudio3d.log`。
-//!   2. 【`.sjw` 测绘三角网双向无损读写 IPC 命令】：
-//!      - `cmd_load_sjw`：异步线程调用内核无损解析 `.sjw` 文件并建立完整邻接分块三角网；
-//!      - `cmd_export_sjw`：异步线程将任意期数或放坡派生三角网无损导出为标准 `.sjw` 文件。
-//!   3. 【AutoCAD 风格选择与删除 IPC 命令】：
-//!      - `cmd_select_tin_triangles_frustum`：四平面选框视锥体窗选/窗交三角形快速查询；
-//!      - `cmd_get_tin_triangles_xyz`：提取选中三角形局部三维坐标供前端高精度高亮渲染；
-//!      - `cmd_tin_delete_triangles`：安全批量删除选中三角形（自动进入统一 Undo 栈）；
-//!      - `cmd_tin_clear`：安全删除整幅三角网（保留点云，并支持 Ctrl+Z 撤销恢复）。
+//!   2. 【企业级 `.geoproj` 工程文件原子防损读写】：
+//!      - `cmd_save_project_file`：先将完整工程 JSON 写入同目录临时文件并调用 `sync_all()` 刷盘，
+//!        再以带备份回滚的原子替换逻辑覆盖目标 `.geoproj`，彻底防止断电或异常中断导致工程文件损坏；
+//!      - `cmd_read_project_file`：安全校验文件存在性与读取权限并返回完整 UTF-8 工程文本。
+//!   3. 【`.sjw` 双向无损读写与 AutoCAD 选区/删面/清网全套 IPC 命令】：
+//!      - 完整覆盖多期点云、八叉树、三角网、SJW 读写、视锥体窗选/窗交、批量删面、清网、
+//!        两期精确土方算量及多级放坡建模。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -29,6 +28,7 @@ use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::raw::{c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -381,7 +381,113 @@ struct GradingSummaryDto {
 }
 
 // ==============================================================================
-// 3. Tauri 异步与同步业务命令集
+// 3. `.geoproj` 工程文件原子防损持久化命令
+// ==============================================================================
+
+/// 原子防损写入 `.geoproj` 工程文件：
+///   1. 自动创建父目录；
+///   2. 写入同目录 `.tmp` 临时文件并强制 `sync_all()` 落盘；
+///   3. 若目标文件已存在，先重命名为 `.bak` 备份，成功替换后再删除 `.bak`，
+///      确保任意时刻磁盘上至少保留一份完整未损坏的工程文件。
+#[tauri::command]
+fn cmd_save_project_file(file_path: String, content: String) -> Result<u64, String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("保存工程失败：目标文件路径为空".to_string());
+    }
+
+    let target_path = PathBuf::from(trimmed);
+    if let Some(parent) = target_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("创建工程文件目录失败 ({}): {}", parent.display(), e))?;
+        }
+    }
+
+    let pid = std::process::id();
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let tmp_path = PathBuf::from(format!("{}.tmp.{}.{}", trimmed, pid, ts_ms));
+    let bak_path = PathBuf::from(format!("{}.bak.{}", trimmed, pid));
+
+    let bytes = content.as_bytes();
+    {
+        let mut tmp_file = File::create(&tmp_path)
+            .map_err(|e| format!("无法创建临时工程文件 ({}): {}", tmp_path.display(), e))?;
+        tmp_file
+            .write_all(bytes)
+            .map_err(|e| format!("写入临时工程文件失败: {}", e))?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("工程文件磁盘同步刷盘失败: {}", e))?;
+    }
+
+    let had_existing = target_path.exists();
+    if had_existing {
+        let _ = fs::remove_file(&bak_path);
+        fs::rename(&target_path, &bak_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("替换已有工程文件前创建备份失败: {}", e)
+        })?;
+    }
+
+    if let Err(rename_err) = fs::rename(&tmp_path, &target_path) {
+        // 替换失败时立即自动恢复原工程文件，杜绝用户数据丢失
+        if had_existing {
+            let _ = fs::rename(&bak_path, &target_path);
+        }
+        let _ = fs::remove_file(&tmp_path);
+        let msg = format!("原子替换工程文件失败: {}", rename_err);
+        app_log("ERROR", "PROJECT_IO", &msg);
+        return Err(msg);
+    }
+
+    if had_existing {
+        let _ = fs::remove_file(&bak_path);
+    }
+
+    app_log(
+        "INFO",
+        "PROJECT_IO",
+        &format!(
+            "已原子保存工程文件: path={}, bytes={}",
+            target_path.display(),
+            bytes.len()
+        ),
+    );
+    Ok(bytes.len() as u64)
+}
+
+/// 读取 `.geoproj` UTF-8 工程文件全文（带清晰中文错误诊断）
+#[tauri::command]
+fn cmd_read_project_file(file_path: String) -> Result<String, String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("打开工程失败：工程文件路径为空".to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_file() {
+        let msg = format!("工程文件不存在或不可访问: {}", path.display());
+        app_log("ERROR", "PROJECT_IO", &msg);
+        return Err(msg);
+    }
+    let text = fs::read_to_string(path).map_err(|e| {
+        let msg = format!("读取工程文件失败 ({}): {}", path.display(), e);
+        app_log("ERROR", "PROJECT_IO", &msg);
+        msg
+    })?;
+    app_log(
+        "INFO",
+        "PROJECT_IO",
+        &format!("已读取工程文件: path={}, bytes={}", path.display(), text.len()),
+    );
+    Ok(text)
+}
+
+// ==============================================================================
+// 4. Tauri 业务命令集
 // ==============================================================================
 
 #[tauri::command]
@@ -1164,7 +1270,7 @@ async fn cmd_compute_slope_grading(
 }
 
 // ==============================================================================
-// 4. Tauri 主应用启动入口
+// 5. Tauri 主应用启动入口
 // ==============================================================================
 
 fn try_run_app() -> Result<(), String> {
@@ -1176,7 +1282,7 @@ fn try_run_app() -> Result<(), String> {
     app_log(
         "INFO",
         "BOOT",
-        &format!("=== GeoStudio 3D v2.5 ({}) 启动初始化 ===", mode_label),
+        &format!("=== GeoStudio 3D v3.0 ({}) 工程化桌面架构启动 ===", mode_label),
     );
 
     let kernel_lib = Arc::new(GeoKernelLib::load_auto(|msg| {
@@ -1256,6 +1362,8 @@ fn try_run_app() -> Result<(), String> {
         .invoke_handler(tauri::generate_handler![
             cmd_is_debug_mode,
             cmd_write_frontend_log,
+            cmd_save_project_file,
+            cmd_read_project_file,
             cmd_create_period_slot,
             cmd_remove_period_slot,
             cmd_clear_all_periods,

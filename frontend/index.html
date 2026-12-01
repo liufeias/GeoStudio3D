@@ -3,12 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GeoStudio 3D — 多期点云、SJW 三角网无损读写与 AutoCAD 绘测土方系统</title>
+  <title>未命名土方工程 — GeoStudio 3D</title>
   <!--
     文档解析最早期注册全局捕获阶段右键菜单屏蔽器：
-    1. 彻底阻止 WebView2 / WebKitGTK / WKWebView 弹出浏览器默认 HTML 右键菜单；
-    2. 仅调用 preventDefault() 而不阻断事件传播，确保 Three.js 右键平移、AutoCAD 绘图右键完成
-       以及 SELECT / ERASE 右键确认选集全部正常触发。
+    仅阻止浏览器/WebView 原生右键弹出菜单，完整保留三维右键拖拽旋转与右键短按 AutoCAD 确认交互。
   -->
   <script>
     (function () {
@@ -23,314 +21,192 @@
 </head>
 <body>
   <div id="app-root">
-    <!-- 顶部工程主工具栏 -->
-    <header class="top-toolbar">
-      <div class="brand-area">
-        <span class="brand-badge">GEO v2.5</span>
-        <h1 class="brand-title">多期测绘点云、SJW 三角网与 AutoCAD 土方放坡系统</h1>
-      </div>
-      <div class="toolbar-actions">
-        <!-- 数据导入与 SJW 双向无损读写快捷区 -->
-        <button
-          id="btn-import-periods"
-          class="btn btn-primary"
-          title="支持单选或批量多选 .dat/.txt/.csv 点云或 .sjw 三角网文件，自动统一对齐全局主坐标原点"
-        >
-          + 导入(.dat/.sjw)
-        </button>
-        <button
-          id="btn-import-sjw"
-          class="btn btn-secondary"
-          title="无损导入标准测绘 .sjw 三角网文件（完整保留原始三角网拓扑结构，不重剖分）"
-        >
-          导入 SJW
-        </button>
-        <button
-          id="btn-export-sjw"
-          class="btn btn-secondary"
-          title="将当前编辑期三角网（含拓扑编辑与删面后最新状态）无损导出为标准 .sjw 文件"
-        >
-          导出 SJW
-        </button>
-        <button
-          id="btn-clear-periods"
-          class="btn btn-danger-ghost"
-          title="清空当前工程全部已导入期数并重置全局坐标原点"
-        >
-          清空
-        </button>
-        <span class="toolbar-divider"></span>
-        <!-- AutoCAD 风格核心命令快捷入口 -->
-        <button
-          id="btn-cmd-select"
-          class="btn btn-cad"
-          title="启动 AutoCAD 选择命令 (SELECT / S)：支持单点选、左→右蓝框窗选(W)、右→左绿框窗交(C)及 TIN 选整网"
-        >
-          SELECT 选择
-        </button>
-        <button
-          id="btn-cmd-erase"
-          class="btn btn-danger-ghost"
-          title="启动 AutoCAD 删除命令 (ERASE / E / Delete)：删除选中的高程点、PLINE、3DPOLY、三角形或整幅三角网"
-        >
-          ERASE 删除
-        </button>
-        <button
-          id="btn-cmd-point"
-          class="btn btn-cad"
-          title="启动 AutoCAD 高程点绘制命令 (POINT / PO)：支持三角网采高程、统一高程与逐点输入"
-        >
-          POINT 点
-        </button>
-        <button
-          id="btn-cmd-pline"
-          class="btn btn-cad"
-          title="启动 AutoCAD 二维多段线命令 (PLINE / PL)：支持直线/圆弧(A)/长度(L)/闭合(C)/放弃(U)/标高(E)"
-        >
-          PLINE
-        </button>
-        <button
-          id="btn-cmd-3dpoly"
-          class="btn btn-cad"
-          title="启动 AutoCAD 三维多段线命令 (3DPOLY / 3P)：支持三角网自动采高程、统一高程及逐节点输入"
-        >
-          3DPOLY
-        </button>
-        <span class="toolbar-divider"></span>
-        <!-- 3D 透视 / 2D 平面俯视快捷切换 -->
-        <div class="view-mode-switch" role="group" aria-label="视图模式切换">
-          <button id="btn-view-3d" class="view-mode-btn active" title="三维立体透视自由旋转视角">
-            3D
+    <!-- =====================================================================
+         区域 1：顶部 5 步工程作业流水线功能区 (Ribbon)
+         ===================================================================== -->
+    <header class="ribbon-header">
+      <!-- 顶行：工程标题、5 步流程标签页、全局撤销/重做/居中 -->
+      <div class="ribbon-top-bar">
+        <div class="brand-area">
+          <span class="brand-badge">GEO v3.0</span>
+          <span id="hdr-project-name" class="project-name-title" title="当前工程名称">未命名土方工程</span>
+        </div>
+
+        <nav class="ribbon-tabs" role="tablist" aria-label="五步工程作业流水线">
+          <button class="ribbon-tab-btn active" data-ribbon-tab="project" role="tab">
+            1. 工程与数据
           </button>
-          <button id="btn-view-2d" class="view-mode-btn" title="二维正射垂直俯视视角（最适合 AutoCAD 绘线与框选）">
-            2D
+          <button class="ribbon-tab-btn" data-ribbon-tab="surface" role="tab">
+            2. 地形曲面
+          </button>
+          <button class="ribbon-tab-btn" data-ribbon-tab="cad" role="tab">
+            3. CAD 绘测
+          </button>
+          <button class="ribbon-tab-btn" data-ribbon-tab="grading" role="tab">
+            4. 场地与放坡
+          </button>
+          <button class="ribbon-tab-btn" data-ribbon-tab="earthwork" role="tab">
+            5. 土方算量
+          </button>
+        </nav>
+
+        <div class="global-quick-actions">
+          <button id="btn-undo" class="btn btn-xs" disabled title="撤销当前编辑期三角网修改 (Ctrl+Z)">
+            撤销
+          </button>
+          <button id="btn-redo" class="btn btn-xs" disabled title="重做当前编辑期三角网修改 (Ctrl+Y)">
+            重做
+          </button>
+          <button id="btn-reset-camera" class="btn btn-xs btn-secondary" title="将全部已导入期数居中显示">
+            全图居中
           </button>
         </div>
-        <button id="btn-undo" class="btn btn-icon" disabled title="撤销当前编辑期三角网修改与删面 (Ctrl+Z)">
-          撤销
-        </button>
-        <button id="btn-redo" class="btn btn-icon" disabled title="重做当前编辑期三角网修改 (Ctrl+Y)">
-          重做
-        </button>
-        <button id="btn-reset-camera" class="btn btn-secondary" title="将所有已加载期数整体居中显示">
-          居中
-        </button>
+      </div>
+
+      <!-- 次行：按当前激活工序动态展示的专属功能工具条 -->
+      <div class="ribbon-strips-host">
+        <!-- 工序 1：工程与数据 -->
+        <div class="ribbon-strip" data-ribbon-panel="project">
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">工程文件</span>
+            <button id="btn-proj-new" class="btn btn-sm" title="清空工作区新建空白工程">新建工程</button>
+            <button id="btn-proj-open" class="btn btn-sm" title="打开已保存的 .geoproj 工程文件">打开工程</button>
+            <button id="btn-proj-save" class="btn btn-sm btn-primary" title="原子防损保存当前工程 (Ctrl+S)">保存工程</button>
+            <button id="btn-proj-save-as" class="btn btn-sm" title="另存为新的 .geoproj 工程文件 (Ctrl+Shift+S)">另存为</button>
+          </div>
+          <span class="ribbon-sep"></span>
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">测绘数据导入 / 导出</span>
+            <button id="btn-import-periods" class="btn btn-sm btn-primary" title="单选或多选导入 .dat 点云与 .sjw 三角网">
+              + 导入 .dat / .sjw
+            </button>
+            <button id="btn-import-sjw" class="btn btn-sm btn-cad" title="无损导入标准测绘 .sjw 三角网">
+              导入 SJW
+            </button>
+            <button id="btn-export-sjw" class="btn btn-sm btn-cad" title="无损导出当前编辑期三角网为 .sjw 文件">
+              导出当前期 SJW
+            </button>
+            <button id="btn-clear-periods" class="btn btn-sm btn-danger-ghost" title="清空全部已导入期数并重置坐标原点">
+              清空全部期数
+            </button>
+          </div>
+        </div>
+
+        <!-- 工序 2：地形曲面构网与修编 -->
+        <div class="ribbon-strip" data-ribbon-panel="surface" style="display: none;">
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">目标曲面</span>
+            <select id="sel-edit-period" class="form-control ribbon-select"></select>
+          </div>
+          <span class="ribbon-sep"></span>
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">构网质量</span>
+            <label class="ribbon-inline-field">
+              <span>抽稀(m)</span>
+              <input type="number" id="num-tin-decimate" class="form-control ribbon-num" value="0.5" min="0" max="50" step="0.1" />
+            </label>
+            <label class="ribbon-inline-field">
+              <span>长边裁剪(m)</span>
+              <input type="number" id="num-tin-max-edge" class="form-control ribbon-num" value="0" min="0" max="5000" step="5" />
+            </label>
+            <button id="btn-rebuild-active-tin" class="btn btn-sm btn-secondary">重建三角网</button>
+          </div>
+          <span class="ribbon-sep"></span>
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">拓扑修编工具</span>
+            <button class="tool-btn active" data-tool="orbit">浏览/预选</button>
+            <button class="tool-btn" data-tool="flip-edge">翻转边</button>
+            <button class="tool-btn" data-tool="edit-z">改点高程</button>
+            <button class="tool-btn" data-tool="insert-pt">插新测点</button>
+            <button class="tool-btn" data-tool="delete-pt">删顶点</button>
+            <button class="tool-btn" data-tool="breakline">画特征线</button>
+            <button class="tool-btn" data-tool="clip-poly">多边形裁剪</button>
+          </div>
+        </div>
+
+        <!-- 工序 3：AutoCAD 风格绘测与选删 -->
+        <div class="ribbon-strip" data-ribbon-panel="cad" style="display: none;">
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">选择与删除</span>
+            <button id="btn-cmd-select" class="btn btn-sm btn-cad" title="AutoCAD SELECT (S)：单点/窗选/窗交/TIN选整网">
+              SELECT 选择
+            </button>
+            <button id="btn-cmd-erase" class="btn btn-sm btn-danger-ghost" title="AutoCAD ERASE (E / Delete)：删点/线/三角形/整网">
+              ERASE 删除
+            </button>
+            <button id="btn-cmd-oops" class="btn btn-sm" title="AutoCAD OOPS：一键恢复最近误删的高程点或多段线">
+              OOPS 恢复
+            </button>
+          </div>
+          <span class="ribbon-sep"></span>
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">矢量绘制</span>
+            <button id="btn-cmd-point" class="btn btn-sm btn-cad" title="POINT (PO)：绘制三维高程点">POINT 高程点</button>
+            <button id="btn-cmd-pline" class="btn btn-sm btn-cad" title="PLINE (PL)：绘制二维多段线（直线/圆弧/闭合）">PLINE 二维线</button>
+            <button id="btn-cmd-3dpoly" class="btn btn-sm btn-cad" title="3DPOLY (3P)：绘制三维多段线">3DPOLY 三维线</button>
+            <button id="btn-cmd-convert-3d" class="btn btn-sm btn-primary" title="将选中 PLINE 转换为 3DPOLY（统一高程/采三角网/逐点输入）">
+              PLINE → 3DPOLY
+            </button>
+          </div>
+          <span class="ribbon-sep"></span>
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">高程采集方式</span>
+            <select id="sel-cad-elev-mode" class="form-control ribbon-select-sm">
+              <option value="tin">自动采三角网高程</option>
+              <option value="uniform">指定统一大地高程</option>
+              <option value="manual_step">逐节点手动/采网输入</option>
+            </select>
+            <select id="sel-cad-tin-slot" class="form-control ribbon-select-sm" title="高程采样源期数"></select>
+            <label class="ribbon-inline-field">
+              <span>H(m)</span>
+              <input type="number" id="num-cad-uniform-z" class="form-control ribbon-num" value="100.0" step="0.5" />
+            </label>
+          </div>
+        </div>
+
+        <!-- 工序 4：场地与多级放坡 -->
+        <div class="ribbon-strip" data-ribbon-panel="grading" style="display: none;">
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">场地设计与多级放坡</span>
+            <button id="btn-ribbon-open-grading" class="btn btn-sm btn-secondary">打开放坡参数面板</button>
+            <button id="btn-ribbon-run-grading" class="btn btn-sm btn-primary">立即生成放坡与算量</button>
+            <span class="ribbon-hint-inline">
+              提示：支持向外/向内多级边坡、最后一级自动延长至与原地面相交、自动生成坡脚线及原地面缝合地形。
+            </span>
+          </div>
+        </div>
+
+        <!-- 工序 5：土方算量 -->
+        <div class="ribbon-strip" data-ribbon-panel="earthwork" style="display: none;">
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">两期土方算量引擎</span>
+            <button id="btn-ribbon-open-ew" class="btn btn-sm btn-secondary">配置算量两期与范围线</button>
+            <button id="btn-ribbon-ew-exact" class="btn btn-sm btn-primary">精确三棱柱叠加算量</button>
+            <button id="btn-ribbon-ew-grid" class="btn btn-sm btn-cad">快速并行网格估算</button>
+            <span class="ribbon-hint-inline">
+              提示：每次算量结果将自动归档至左侧【土方算量方案与报告】树中，支持多方案对比回看。
+            </span>
+          </div>
+        </div>
       </div>
     </header>
 
-    <!-- 主工作区：左侧多期图层与独立渲染控制 + 中央 3D 视口与 AutoCAD 命令行 + 右侧 CAD 实体、算量与放坡面板 -->
+    <!-- =====================================================================
+         主体三栏工作区：左(工程资源树) + 中(3D视口/悬浮条/命令行) + 右(上下文属性与任务面板)
+         ===================================================================== -->
     <main class="workspace-body">
-      <!-- 左侧面板 -->
-      <aside class="side-panel left-panel">
-        <!-- 任意期数土方数据图层管理（支持 .dat 与 .sjw 混合管理及单期导出 .sjw） -->
-        <section class="panel-card">
-          <div class="card-header-row">
-            <h2 class="card-title">多期土方数据图层 (<span id="lbl-period-count">0</span> 期)</h2>
-            <button id="btn-quick-add-period" class="btn btn-sm btn-secondary">+ 添加一期</button>
-          </div>
-          <div id="period-layers-list" class="period-list">
-            <div class="empty-period-hint">
-              尚未导入土方数据。支持导入 .dat 点云或 .sjw 三角网文件（可一次多选）。
-            </div>
-          </div>
-          <div class="derived-layers-box">
-            <div class="sub-section-title">派生放坡设计图层（支持无损导出 .sjw）</div>
-            <div class="derived-layer-row">
-              <label class="checkbox-row">
-                <input type="checkbox" id="chk-layer-grading" checked />
-                <span>多级放坡设计面网格</span>
-              </label>
-              <button
-                id="btn-export-grading-sjw"
-                class="btn btn-xs btn-cad"
-                title="将当前生成的多级放坡纯设计面无损导出为 .sjw 文件"
-              >
-                导SJW
-              </button>
-            </div>
-            <div class="derived-layer-row">
-              <label class="checkbox-row">
-                <input type="checkbox" id="chk-layer-merged" />
-                <span>缝合后完整设计地形</span>
-              </label>
-              <button
-                id="btn-export-merged-sjw"
-                class="btn btn-xs btn-cad"
-                title="将当前生成的放坡与原地面无缝缝合完整地形无损导出为 .sjw 文件"
-              >
-                导SJW
-              </button>
-            </div>
-          </div>
-        </section>
-
-        <!-- 独立可视化显示开关、设色方案与构网质量控制 -->
-        <section class="panel-card">
-          <h2 class="card-title">显示控制、等高线与三维立体设置</h2>
-
-          <div class="toggle-grid-2">
-            <label class="checkbox-row" title="控制是否渲染三维实心地形曲面">
-              <input type="checkbox" id="chk-show-3d-surface" checked />
-              <span>三维实体表面</span>
-            </label>
-            <label class="checkbox-row" title="独立控制是否显示真实无重复的 Delaunay 三角网拓扑边线">
-              <input type="checkbox" id="chk-tin-wireframe" />
-              <span>三角网格网线</span>
-            </label>
-            <label class="checkbox-row" title="独立控制是否显示实时抗锯齿等高线（关闭实体面时可纯显示三维等高线）">
-              <input type="checkbox" id="chk-show-contours" checked />
-              <span>独立等高线</span>
-            </label>
-            <label class="checkbox-row" title="控制是否开启三维地形浮雕太阳光照晕渲效果">
-              <input type="checkbox" id="chk-3d-shading" checked />
-              <span>三维立体光照</span>
-            </label>
-            <label class="checkbox-row" title="全局控制是否显示各期点云八叉树">
-              <input type="checkbox" id="chk-show-pointcloud" checked />
-              <span>显示点云数据</span>
-            </label>
-            <label class="checkbox-row" title="开启点云屏幕空间眼罩光照增强立体层次">
-              <input type="checkbox" id="chk-edl-enable" checked />
-              <span>点云 EDL 增强</span>
-            </label>
-            <label class="checkbox-row" title="显示底部三维基准坐标参考网格与 X/Y/Z 坐标轴">
-              <input type="checkbox" id="chk-show-refgrid" checked />
-              <span>三维基准网格</span>
-            </label>
-            <label class="checkbox-row" title="多期点云叠加时按各期主题色区分显示">
-              <input type="checkbox" id="chk-pc-period-tint" />
-              <span>点云期数设色</span>
-            </label>
-          </div>
-
-          <div class="form-group">
-            <label for="sel-tin-shader">三维实体设色方案</label>
-            <select id="sel-tin-shader" class="form-control">
-              <option value="0">高程分层设色 (蓝-绿-黄-橙-白)</option>
-              <option value="1">地形坡度热力分析 (0° ~ 50°)</option>
-              <option value="2">放坡工程分区设色 (平台/坡面/原地面)</option>
-              <option value="3">多期主题单色实体 (便于叠加对比)</option>
-            </select>
-          </div>
-
-          <div class="form-row-2">
-            <div class="form-group">
-              <label for="num-contour-interval">等高距 (计曲线 m)</label>
-              <input
-                type="number"
-                id="num-contour-interval"
-                class="form-control"
-                value="1.0"
-                min="0.1"
-                max="100"
-                step="0.5"
-              />
-            </div>
-            <div class="form-group">
-              <label for="num-contour-major">首曲线倍距 (条)</label>
-              <input
-                type="number"
-                id="num-contour-major"
-                class="form-control"
-                value="5"
-                min="1"
-                max="20"
-                step="1"
-              />
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label for="rng-z-exaggeration">
-              三维高程立体夸张: <strong id="lbl-z-exaggeration">1.0x</strong>
-            </label>
-            <input
-              type="range"
-              id="rng-z-exaggeration"
-              min="1.0"
-              max="5.0"
-              step="0.2"
-              value="1.0"
-            />
-          </div>
-
-          <div class="form-group">
-            <label for="rng-point-budget">
-              点云单帧总预算: <strong id="lbl-point-budget">800 万点</strong>
-            </label>
-            <input
-              type="range"
-              id="rng-point-budget"
-              min="1000000"
-              max="20000000"
-              step="1000000"
-              value="8000000"
-            />
-          </div>
-
-          <div class="form-row-2">
-            <div class="form-group">
-              <label for="num-tin-decimate">抽稀步长 (m, 0=全量)</label>
-              <input
-                type="number"
-                id="num-tin-decimate"
-                class="form-control"
-                value="0.5"
-                min="0"
-                max="50"
-                step="0.1"
-              />
-            </div>
-            <div class="form-group">
-              <label for="num-tin-max-edge">外围长边裁剪 (m, 0=关)</label>
-              <input
-                type="number"
-                id="num-tin-max-edge"
-                class="form-control"
-                value="0"
-                min="0"
-                max="5000"
-                step="5"
-              />
-            </div>
-          </div>
-
-          <button
-            id="btn-rebuild-active-tin"
-            class="btn btn-secondary btn-full"
-            title="使用上述抽稀步长与外围长边裁剪参数重新构建当前编辑期三角网"
-          >
-            按当前参数重建编辑期三角网
+      <!-- 区域 2：左侧唯一真相工程资源树 (Project Explorer) -->
+      <aside class="side-panel explorer-panel">
+        <div class="panel-pane-header">
+          <span>工程资源树 (Explorer)</span>
+          <button id="btn-explorer-overview" class="btn btn-xs active" title="查看工程总览与五步导引">
+            工程总览
           </button>
-        </section>
-
-        <!-- 三角网交互式拓扑编辑 -->
-        <section class="panel-card">
-          <h2 class="card-title">三角网交互式拓扑编辑</h2>
-          <div class="form-group">
-            <label for="sel-edit-period">当前拾取、框选与编辑目标期数</label>
-            <select id="sel-edit-period" class="form-control"></select>
-          </div>
-          <div class="tool-grid">
-            <button class="tool-btn active" data-tool="orbit">浏览/拾取</button>
-            <button class="tool-btn" data-tool="flip-edge">对角线翻转</button>
-            <button class="tool-btn" data-tool="edit-z">修改点高程</button>
-            <button class="tool-btn" data-tool="insert-pt">插入新测点</button>
-            <button class="tool-btn" data-tool="delete-pt">删除顶点</button>
-            <button class="tool-btn" data-tool="breakline">直接画特征线</button>
-            <button class="tool-btn tool-btn-wide" data-tool="clip-poly">直接画多边形裁剪</button>
-          </div>
-          <p id="lbl-tool-hint" class="hint-text">
-            当前模式：自由旋转/平移/缩放视口，左键点击查询坐标与高程（也可直接键入 SELECT/ERASE）。
-          </p>
-          <div class="inline-actions" id="poly-edit-actions" style="display: none;">
-            <button id="btn-commit-poly" class="btn btn-primary btn-sm">完成并嵌入</button>
-            <button id="btn-cancel-poly" class="btn btn-secondary btn-sm">取消绘制</button>
-          </div>
-        </section>
+        </div>
+        <div id="project-explorer-tree" class="explorer-tree-scroll"></div>
       </aside>
 
-      <!-- 中央工作区：WebGL2 主视口 + AutoCAD 经典底部命令行 -->
+      <!-- 区域 3：中央三维主视口 + 悬浮视图控制条 + AutoCAD 命令行 -->
       <section class="center-stage">
         <div class="viewport-container">
           <canvas id="gl-canvas"></canvas>
@@ -338,7 +214,7 @@
           <!-- AutoCAD 实时窗选 (蓝实线) / 窗交 (绿虚线) 选框浮层 -->
           <div id="cad-selection-box" class="cad-selection-box" style="display: none;"></div>
 
-          <!-- 左上角实时渲染性能 HUD -->
+          <!-- 左上角实时渲染性能与坐标原点 HUD -->
           <div class="hud-overlay hud-top-left">
             <div>
               FPS: <span id="hud-fps">60</span> | 期数: <span id="hud-period-total">0</span> | 可视点数:
@@ -351,7 +227,67 @@
             <div>统一 RTC 原点: <span id="hud-rtc-origin">未加载</span></div>
           </div>
 
-          <!-- 右上角 AutoCAD 实时选择集计数胶囊 -->
+          <!-- 视口右上角独立悬浮视图控制条（与业务面板彻底解耦） -->
+          <div class="viewport-float-bar" aria-label="三维视口独立显示控制条">
+            <div class="view-mode-switch" role="group">
+              <button id="btn-view-3d" class="view-mode-btn active" title="3D 立体透视视角">3D</button>
+              <button id="btn-view-2d" class="view-mode-btn" title="2D 正射俯视视角">2D</button>
+            </div>
+            <label class="float-toggle" title="三维实体地形曲面">
+              <input type="checkbox" id="chk-show-3d-surface" checked /><span>实体</span>
+            </label>
+            <label class="float-toggle" title="真实无重复三角网拓扑格网线">
+              <input type="checkbox" id="chk-tin-wireframe" /><span>格网</span>
+            </label>
+            <label class="float-toggle" title="独立抗锯齿等高线（关闭实体面可纯看等高线）">
+              <input type="checkbox" id="chk-show-contours" checked /><span>等高线</span>
+            </label>
+            <label class="float-toggle" title="多期八叉树点云总开关">
+              <input type="checkbox" id="chk-show-pointcloud" checked /><span>点云</span>
+            </label>
+            <button id="btn-toggle-view-drawer" class="btn btn-xs" title="展开/收起设色方案、等高距、高程夸张与光照高级设置">
+              显示设置 ▾
+            </button>
+          </div>
+
+          <!-- 视口右上角可收起高级视图设置抽屉 -->
+          <div id="viewport-view-drawer" class="viewport-view-drawer" style="display: none;">
+            <div class="form-group">
+              <label for="sel-tin-shader">三维实体设色方案</label>
+              <select id="sel-tin-shader" class="form-control">
+                <option value="0">高程分层设色 (蓝-绿-黄-橙-白)</option>
+                <option value="1">地形坡度热力分析 (0° ~ 50°)</option>
+                <option value="2">放坡工程分区设色 (平台/坡面/原地面)</option>
+                <option value="3">多期主题单色实体 (便于叠加对比)</option>
+              </select>
+            </div>
+            <div class="toggle-grid-2">
+              <label class="checkbox-row"><input type="checkbox" id="chk-3d-shading" checked /><span>三维浮雕光照</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="chk-edl-enable" checked /><span>点云 EDL 增强</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="chk-show-refgrid" checked /><span>三维基准网格</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="chk-pc-period-tint" /><span>点云期数设色</span></label>
+            </div>
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="num-contour-interval">计曲线等高距(m)</label>
+                <input type="number" id="num-contour-interval" class="form-control" value="1.0" min="0.1" max="100" step="0.5" />
+              </div>
+              <div class="form-group">
+                <label for="num-contour-major">首曲线倍距(条)</label>
+                <input type="number" id="num-contour-major" class="form-control" value="5" min="1" max="20" step="1" />
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="rng-z-exaggeration">三维高程立体夸张: <strong id="lbl-z-exaggeration">1.0x</strong></label>
+              <input type="range" id="rng-z-exaggeration" min="1.0" max="5.0" step="0.2" value="1.0" />
+            </div>
+            <div class="form-group" style="margin-bottom: 0;">
+              <label for="rng-point-budget">点云单帧预算: <strong id="lbl-point-budget">800 万点</strong></label>
+              <input type="range" id="rng-point-budget" min="1000000" max="20000000" step="1000000" value="8000000" />
+            </div>
+          </div>
+
+          <!-- AutoCAD 实时选择集计数胶囊 -->
           <div id="hud-selection-badge" class="hud-selection-badge" style="display: none;"></div>
 
           <!-- AutoCAD 绘图动态光标提示浮标 -->
@@ -371,49 +307,26 @@
             </div>
             <div class="step-elev-input-row">
               <label for="inp-step-global-z">本节点大地高程 H (m):</label>
-              <input
-                type="number"
-                id="inp-step-global-z"
-                class="form-control"
-                step="0.01"
-                placeholder="输入高程值..."
-              />
+              <input type="number" id="inp-step-global-z" class="form-control" step="0.01" placeholder="输入高程值..." />
             </div>
             <div class="step-elev-actions">
-              <button id="btn-step-confirm" class="btn btn-primary btn-sm" title="确认输入框中的高程并进入下一节点 (Enter)">
-                确认高程 (Enter)
-              </button>
-              <button id="btn-step-pick-tin" class="btn btn-cad btn-sm" title="直接采用当前节点在三角网上的高程并进入下一节点 (T)">
-                采三角网高程 (T)
-              </button>
-              <button id="btn-step-fill-tin" class="btn btn-secondary btn-sm" title="仅将三角网高程填入输入框以便微调">
-                填入参考值
-              </button>
-              <button id="btn-step-prev" class="btn btn-secondary btn-sm" title="回退至上一节点修改高程 (U)">
-                上一节点 (U)
-              </button>
-              <button
-                id="btn-step-all-tin"
-                class="btn btn-secondary btn-sm"
-                style="display: none;"
-                title="将当前及后续全部剩余节点自动从三角网采样完成转换"
-              >
-                剩余全采三角网
-              </button>
-              <button id="btn-step-cancel" class="btn btn-danger-ghost btn-sm" title="中止本次逐节点采集 (Esc)">
-                取消 (Esc)
-              </button>
+              <button id="btn-step-confirm" class="btn btn-primary btn-sm">确认高程 (Enter)</button>
+              <button id="btn-step-pick-tin" class="btn btn-cad btn-sm">采三角网高程 (T)</button>
+              <button id="btn-step-fill-tin" class="btn btn-secondary btn-sm">填入参考值</button>
+              <button id="btn-step-prev" class="btn btn-secondary btn-sm">上一节点 (U)</button>
+              <button id="btn-step-all-tin" class="btn btn-secondary btn-sm" style="display: none;">剩余全采三角网</button>
+              <button id="btn-step-cancel" class="btn btn-danger-ghost btn-sm">取消 (Esc)</button>
             </div>
           </div>
 
-          <!-- 视口底部大地坐标与状态读数栏 -->
+          <!-- 视口底部大地坐标与状态栏 -->
           <div class="hud-overlay hud-bottom-bar">
             <span id="hud-cursor-coord">大地坐标: E = ---, N = ---, H = ---</span>
-            <span id="hud-status-msg">内核就绪，支持 .dat/.sjw 双向无损读写与 AutoCAD SELECT / ERASE / PLINE / 3DPOLY</span>
+            <span id="hud-status-msg">系统启动中...</span>
           </div>
         </div>
 
-        <!-- AutoCAD 经典交互命令行停靠栏 -->
+        <!-- AutoCAD 经典底部命令行停靠栏 -->
         <section class="cad-command-dock" aria-label="AutoCAD 风格命令行">
           <div id="cad-cmd-history" class="cad-cmd-history"></div>
           <div class="cad-cmd-prompt-row">
@@ -431,203 +344,164 @@
               class="cad-cmd-input"
               autocomplete="off"
               spellcheck="false"
-              placeholder="输入 SELECT / ERASE / OOPS / POINT / PLINE / 3DPOLY / 关键字 (W,C,ALL,TIN,A,L,U) / 坐标，回车或空格确认..."
+              placeholder="输入 SELECT / ERASE / OOPS / POINT / PLINE / 3DPOLY / 关键字 / 坐标，回车或空格确认..."
             />
-            <button id="btn-cad-ortho" class="cad-status-pill" title="正交模式开关 (F8)">
-              F8 正交: 关
-            </button>
-            <button id="btn-cad-osnap" class="cad-status-pill active" title="端点/节点/中点对象捕捉开关 (F3)">
-              F3 捕捉: 开
-            </button>
+            <button id="btn-cad-ortho" class="cad-status-pill" title="正交模式开关 (F8)">F8 正交: 关</button>
+            <button id="btn-cad-osnap" class="cad-status-pill active" title="对象捕捉开关 (F3)">F3 捕捉: 开</button>
           </div>
         </section>
       </section>
 
-      <!-- 右侧面板：CAD 矢量实体与高程采集管理 + 任意两期算量 + 多级放坡 -->
-      <aside class="side-panel right-panel">
-        <!-- AutoCAD 矢量对象与选择/删除面板 -->
-        <section class="panel-card">
-          <div class="card-header-row">
-            <h2 class="card-title">CAD 对象与高程点/多段线 (<span id="lbl-cad-count">0</span>)</h2>
-            <button id="btn-clear-cad" class="btn btn-xs btn-danger-ghost" title="清空所有已绘制高程点与矢量线">
-              清空
-            </button>
-          </div>
+      <!-- 区域 4：右侧上下文动态属性与任务面板 (Context Inspector) -->
+      <aside class="side-panel inspector-panel">
+        <div class="panel-pane-header">
+          <span id="inspector-header-title">工程概况与作业导引</span>
+        </div>
 
-          <div class="cad-tool-grid">
-            <button id="btn-panel-select" class="btn btn-cad btn-xs">SELECT 选择</button>
-            <button id="btn-panel-erase" class="btn btn-danger-ghost btn-xs">ERASE 删除</button>
-            <button id="btn-panel-point" class="btn btn-cad btn-xs">POINT 高程点</button>
-            <button id="btn-panel-pline" class="btn btn-cad btn-xs">PLINE 二维线</button>
-            <button id="btn-panel-3dpoly" class="btn btn-cad btn-xs cad-tool-wide">3DPOLY 三维线</button>
-          </div>
+        <div class="inspector-scroll">
+          <!-- 动态对象属性容器（工程概况 / 选中期数 / 选中派生面 / 选中 CAD 实体与节点表） -->
+          <div id="inspector-dynamic-view" class="inspector-dynamic-view"></div>
 
-          <div class="cad-elev-config-box">
-            <div class="form-group" style="margin-bottom: 6px;">
-              <label for="sel-cad-elev-mode">绘制高程采集方式 (POINT / 3DPOLY)</label>
-              <select id="sel-cad-elev-mode" class="form-control">
-                <option value="tin">从三角网数据自动采集高程</option>
-                <option value="uniform">指定统一高程 (大地 H)</option>
-                <option value="manual_step">逐节点手动输入 (支持单点采三角网)</option>
-              </select>
-            </div>
-            <div class="form-row-2">
-              <div class="form-group" style="margin-bottom: 0;">
-                <label for="sel-cad-tin-slot">高程采样期数</label>
-                <select id="sel-cad-tin-slot" class="form-control"></select>
+          <!-- 专属任务视图 A：曲面拓扑修编工作台 -->
+          <div id="inspector-task-tin-edit" class="inspector-task-view" style="display: none;">
+            <section class="panel-card">
+              <h3 class="card-title">三角网交互式拓扑修编</h3>
+              <div class="tool-grid">
+                <button class="tool-btn active" data-tool="orbit">浏览/预选</button>
+                <button class="tool-btn" data-tool="flip-edge">对角线翻转</button>
+                <button class="tool-btn" data-tool="edit-z">修改点高程</button>
+                <button class="tool-btn" data-tool="insert-pt">插入新测点</button>
+                <button class="tool-btn" data-tool="delete-pt">删除顶点</button>
+                <button class="tool-btn" data-tool="breakline">直接画特征线</button>
+                <button class="tool-btn tool-btn-wide" data-tool="clip-poly">直接画多边形裁剪</button>
               </div>
-              <div class="form-group" style="margin-bottom: 0;">
-                <label for="num-cad-uniform-z">统一高程 H (m)</label>
-                <input
-                  type="number"
-                  id="num-cad-uniform-z"
-                  class="form-control"
-                  value="100.0"
-                  step="0.5"
-                />
+              <p id="lbl-tool-hint" class="hint-text">
+                浏览/预选模式：左键点击或拉框预选对象，中键平移，右键拖拽旋转，滚轮缩放。
+              </p>
+              <div class="inline-actions" id="poly-edit-actions" style="display: none;">
+                <button id="btn-commit-poly" class="btn btn-primary btn-sm">完成并嵌入</button>
+                <button id="btn-cancel-poly" class="btn btn-secondary btn-sm">取消绘制</button>
               </div>
-            </div>
+            </section>
           </div>
 
-          <div id="cad-entities-list" class="cad-entity-list">
-            <div class="empty-period-hint">
-              尚未绘制高程点或矢量多段线。支持 POINT / PLINE / 3DPOLY 绘测、SELECT 选择、ERASE 删除及 PLINE 转 3DPOLY。
-            </div>
-          </div>
-        </section>
+          <!-- 专属任务视图 B：多级放坡设计任务 -->
+          <div id="inspector-task-grading" class="inspector-task-view" style="display: none;">
+            <section class="panel-card">
+              <h3 class="card-title">向内 / 向外多级放坡配置</h3>
+              <div class="roi-status-bar">
+                <span id="lbl-grade-poly-status">设计轮廓: 默认场地矩形</span>
+                <button id="btn-clear-grade-poly" class="link-btn" style="display: none;">恢复默认</button>
+              </div>
+              <div class="form-group">
+                <label for="sel-grading-base-period">放坡基准原地面期数</label>
+                <select id="sel-grading-base-period" class="form-control"></select>
+              </div>
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="sel-grade-dir">放坡方向</label>
+                  <select id="sel-grade-dir" class="form-control">
+                    <option value="0">向外放坡 (路基/垫高)</option>
+                    <option value="1">向内放坡 (基坑/库盆)</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="sel-grade-vmode">垂直模式</label>
+                  <select id="sel-grade-vmode" class="form-control">
+                    <option value="0">自动判定挖填</option>
+                    <option value="-1">强制向下放坡</option>
+                    <option value="1">强制向上放坡</option>
+                  </select>
+                </div>
+              </div>
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="num-grade-elev">设计平台高程 (大地 H)</label>
+                  <input type="number" id="num-grade-elev" class="form-control" value="115.0" step="0.5" />
+                </div>
+                <div class="form-group">
+                  <label for="num-grade-step">轮廓加密步长 (m)</label>
+                  <input type="number" id="num-grade-step" class="form-control" value="1.5" min="0.2" max="20" step="0.1" />
+                </div>
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="chk-grade-use-poly-z" />
+                <span>使用 3DPOLY 轮廓自身变高程 (非统一标高)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="chk-grade-daylight" checked />
+                <span>自动与原地面求交生成坡脚线 (Daylighting)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="chk-grade-extend-last" checked />
+                <span>最后一级边坡自动延长至与原地面相交</span>
+              </label>
+              <div class="form-group" id="row-grade-max-ext-h">
+                <label for="num-grade-max-ext-h">自动延长最大安全高差上限 (m)</label>
+                <input type="number" id="num-grade-max-ext-h" class="form-control" value="500.0" min="5" max="5000" step="10" />
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="chk-grade-stitch" checked />
+                <span>生成与原地面无缝缝合完整地形</span>
+              </label>
 
-        <!-- 任意两期三角网土方算量 -->
-        <section class="panel-card">
-          <h2 class="card-title">任意两期三角网土方算量</h2>
-          <div class="roi-status-bar">
-            <span id="lbl-ew-roi-status">算量范围: 全部重叠区域</span>
-            <button id="btn-clear-ew-roi" class="link-btn" style="display: none;">清除范围线</button>
-          </div>
-          <div class="form-group">
-            <label for="sel-ew-base-period">基准期 (原地面 / 前期)</label>
-            <select id="sel-ew-base-period" class="form-control"></select>
-          </div>
-          <div class="form-group">
-            <div class="label-with-action">
-              <label for="sel-ew-target-period">对比期 (目标面 / 后期)</label>
-              <button id="btn-swap-ew-periods" class="link-btn" title="互换基准期与对比期">
-                ⇅ 互换两期
-              </button>
-            </div>
-            <select id="sel-ew-target-period" class="form-control"></select>
-          </div>
-          <div class="inline-actions">
-            <button id="btn-calc-ew-exact" class="btn btn-primary">精确三棱柱算量</button>
-            <button id="btn-calc-ew-grid" class="btn btn-secondary">快速网格估算</button>
-          </div>
-          <div class="result-grid" id="ew-result-box">
-            <div class="result-item"><span>总挖方量:</span><strong id="res-ew-cut">0.00 m³</strong></div>
-            <div class="result-item"><span>总填方量:</span><strong id="res-ew-fill">0.00 m³</strong></div>
-            <div class="result-item"><span>净土方量:</span><strong id="res-ew-net">0.00 m³</strong></div>
-            <div class="result-item"><span>重叠面积:</span><strong id="res-ew-area">0.00 m²</strong></div>
-            <div class="result-item"><span>最大挖深:</span><strong id="res-ew-maxcut">0.00 m</strong></div>
-            <div class="result-item"><span>最大填高:</span><strong id="res-ew-maxfill">0.00 m</strong></div>
-          </div>
-        </section>
+              <div class="stages-header">
+                <span>分级边坡与马道配置</span>
+                <button id="btn-add-stage" class="btn btn-sm btn-secondary">+ 添加一级</button>
+              </div>
+              <div id="grading-stages-list" class="stages-list"></div>
 
-        <!-- 向内/向外多级放坡设计（支持最后一级边坡自动延长至与原地面相交） -->
-        <section class="panel-card">
-          <h2 class="card-title">向内 / 向外多级放坡设计</h2>
-          <div class="roi-status-bar">
-            <span id="lbl-grade-poly-status">设计轮廓: 默认场地矩形</span>
-            <button id="btn-clear-grade-poly" class="link-btn" style="display: none;">恢复默认</button>
-          </div>
-          <div class="form-group">
-            <label for="sel-grading-base-period">放坡基准原地面期数</label>
-            <select id="sel-grading-base-period" class="form-control"></select>
-          </div>
-          <div class="form-row-2">
-            <div class="form-group">
-              <label for="sel-grade-dir">放坡方向</label>
-              <select id="sel-grade-dir" class="form-control">
-                <option value="0">向外放坡 (路基/垫高)</option>
-                <option value="1">向内放坡 (基坑/库盆)</option>
-              </select>
-            </div>
-            <div class="form-group">
-              <label for="sel-grade-vmode">垂直模式</label>
-              <select id="sel-grade-vmode" class="form-control">
-                <option value="0">自动判定挖填</option>
-                <option value="-1">强制向下放坡</option>
-                <option value="1">强制向上放坡</option>
-              </select>
-            </div>
-          </div>
-          <div class="form-row-2">
-            <div class="form-group">
-              <label for="num-grade-elev">设计平台高程 (大地 H)</label>
-              <input type="number" id="num-grade-elev" class="form-control" value="115.0" step="0.5" />
-            </div>
-            <div class="form-group">
-              <label for="num-grade-step">轮廓加密步长 (m)</label>
-              <input
-                type="number"
-                id="num-grade-step"
-                class="form-control"
-                value="1.5"
-                min="0.2"
-                max="20"
-                step="0.1"
-              />
-            </div>
-          </div>
-          <label class="checkbox-row" title="当放坡轮廓绑定自 3DPOLY 三维多段线时，可保留其逐节点变高程作为坡顶/坡底基准">
-            <input type="checkbox" id="chk-grade-use-poly-z" />
-            <span>使用 3DPOLY 轮廓自身变高程 (非统一标高)</span>
-          </label>
-          <label class="checkbox-row">
-            <input type="checkbox" id="chk-grade-daylight" checked />
-            <span>自动与原地面求交生成坡脚线 (Daylighting)</span>
-          </label>
-          <label
-            class="checkbox-row"
-            title="开启后无需提前手算总高差：最后一级边坡将按设定坡比持续自动延长直至精准穿透原地面三角网"
-          >
-            <input type="checkbox" id="chk-grade-extend-last" checked />
-            <span>最后一级边坡自动延长至与原地面相交</span>
-          </label>
-          <div class="form-group" id="row-grade-max-ext-h">
-            <label for="num-grade-max-ext-h">自动延长最大安全高差上限 (m)</label>
-            <input
-              type="number"
-              id="num-grade-max-ext-h"
-              class="form-control"
-              value="500.0"
-              min="5"
-              max="5000"
-              step="10"
-            />
-          </div>
-          <label class="checkbox-row">
-            <input type="checkbox" id="chk-grade-stitch" checked />
-            <span>生成与原地面无缝缝合完整地形</span>
-          </label>
+              <div class="inline-actions" style="margin-top: 8px;">
+                <button id="btn-draw-grade-poly" class="btn btn-secondary">框选/绘制轮廓</button>
+                <button id="btn-run-grading" class="btn btn-primary">生成放坡与算量</button>
+              </div>
 
-          <div class="stages-header">
-            <span>分级边坡与马道配置</span>
-            <button id="btn-add-stage" class="btn btn-sm btn-secondary">+ 添加一级</button>
-          </div>
-          <div id="grading-stages-list" class="stages-list"></div>
-
-          <div class="inline-actions" style="margin-top: 8px;">
-            <button id="btn-draw-grade-poly" class="btn btn-secondary">框选/绘制设计轮廓</button>
-            <button id="btn-run-grading" class="btn btn-primary">生成放坡与算量</button>
+              <div class="result-grid" style="margin-top: 10px;">
+                <div class="result-item"><span>放坡挖方:</span><strong id="res-gr-cut">0.00 m³</strong></div>
+                <div class="result-item"><span>放坡填方:</span><strong id="res-gr-fill">0.00 m³</strong></div>
+                <div class="result-item"><span>坡面斜面积:</span><strong id="res-gr-slope-area">0.00 m²</strong></div>
+                <div class="result-item"><span>马道面积:</span><strong id="res-gr-berm-area">0.00 m²</strong></div>
+                <div class="result-item"><span>坡脚线周长:</span><strong id="res-gr-perim">0.00 m</strong></div>
+                <div class="result-item"><span>相交状态:</span><strong id="res-gr-conv">未计算</strong></div>
+              </div>
+            </section>
           </div>
 
-          <div class="result-grid" style="margin-top: 10px;">
-            <div class="result-item"><span>放坡挖方:</span><strong id="res-gr-cut">0.00 m³</strong></div>
-            <div class="result-item"><span>放坡填方:</span><strong id="res-gr-fill">0.00 m³</strong></div>
-            <div class="result-item"><span>坡面斜面积:</span><strong id="res-gr-slope-area">0.00 m²</strong></div>
-            <div class="result-item"><span>马道面积:</span><strong id="res-gr-berm-area">0.00 m²</strong></div>
-            <div class="result-item"><span>坡脚线周长:</span><strong id="res-gr-perim">0.00 m</strong></div>
-            <div class="result-item"><span>相交状态:</span><strong id="res-gr-conv">未计算</strong></div>
+          <!-- 专属任务视图 C：任意两期土方算量任务与历史方案报告 -->
+          <div id="inspector-task-earthwork" class="inspector-task-view" style="display: none;">
+            <section class="panel-card">
+              <h3 class="card-title">两期三角网土方算量</h3>
+              <div id="ew-active-task-meta" class="ew-task-meta-banner" style="display: none;"></div>
+              <div class="roi-status-bar">
+                <span id="lbl-ew-roi-status">算量范围: 全部重叠区域</span>
+                <button id="btn-clear-ew-roi" class="link-btn" style="display: none;">清除范围线</button>
+              </div>
+              <div class="form-group">
+                <label for="sel-ew-base-period">基准期 (原地面 / 前期)</label>
+                <select id="sel-ew-base-period" class="form-control"></select>
+              </div>
+              <div class="form-group">
+                <div class="label-with-action">
+                  <label for="sel-ew-target-period">对比期 (目标面 / 后期)</label>
+                  <button id="btn-swap-ew-periods" class="link-btn">⇅ 互换两期</button>
+                </div>
+                <select id="sel-ew-target-period" class="form-control"></select>
+              </div>
+              <div class="inline-actions">
+                <button id="btn-calc-ew-exact" class="btn btn-primary">精确三棱柱算量</button>
+                <button id="btn-calc-ew-grid" class="btn btn-secondary">快速网格估算</button>
+              </div>
+              <div class="result-grid" id="ew-result-box">
+                <div class="result-item"><span>总挖方量:</span><strong id="res-ew-cut">0.00 m³</strong></div>
+                <div class="result-item"><span>总填方量:</span><strong id="res-ew-fill">0.00 m³</strong></div>
+                <div class="result-item"><span>净土方量:</span><strong id="res-ew-net">0.00 m³</strong></div>
+                <div class="result-item"><span>重叠面积:</span><strong id="res-ew-area">0.00 m²</strong></div>
+                <div class="result-item"><span>最大挖深:</span><strong id="res-ew-maxcut">0.00 m</strong></div>
+                <div class="result-item"><span>最大填高:</span><strong id="res-ew-maxfill">0.00 m</strong></div>
+              </div>
+            </section>
           </div>
-        </section>
+        </div>
       </aside>
     </main>
   </div>
@@ -641,7 +515,6 @@
       </div>
       <div class="modal-body">
         <div class="modal-entity-info" id="lbl-conv-source-name">源多段线: ---</div>
-
         <div class="form-group">
           <label for="sel-conv-mode">目标三维高程采集方式</label>
           <select id="sel-conv-mode" class="form-control">
@@ -650,44 +523,24 @@
             <option value="manual_step">逐节点手动输入 (每节点支持手输或一键采三角网)</option>
           </select>
         </div>
-
         <div class="form-group" id="row-conv-tin-slot">
           <label for="sel-conv-tin-slot">高程采样源三角网期数</label>
           <select id="sel-conv-tin-slot" class="form-control"></select>
         </div>
-
         <div class="form-group" id="row-conv-uniform-z" style="display: none;">
           <label for="inp-conv-uniform-z">统一目标大地高程 H (米)</label>
           <input type="number" id="inp-conv-uniform-z" class="form-control" value="100.0" step="0.5" />
         </div>
-
         <div class="form-row-2">
           <div class="form-group">
             <label for="inp-conv-arc-step">圆弧离散步长 (m)</label>
-            <input
-              type="number"
-              id="inp-conv-arc-step"
-              class="form-control"
-              value="1.0"
-              min="0.1"
-              max="50"
-              step="0.2"
-            />
+            <input type="number" id="inp-conv-arc-step" class="form-control" value="1.0" min="0.1" max="50" step="0.2" />
           </div>
           <div class="form-group" id="row-conv-densify">
             <label for="inp-conv-densify-step">地形贴合加密步长 (m, 0=不加密)</label>
-            <input
-              type="number"
-              id="inp-conv-densify-step"
-              class="form-control"
-              value="2.0"
-              min="0"
-              max="100"
-              step="0.5"
-            />
+            <input type="number" id="inp-conv-densify-step" class="form-control" value="2.0" min="0" max="100" step="0.5" />
           </div>
         </div>
-
         <label class="checkbox-row">
           <input type="checkbox" id="chk-conv-keep-orig" checked />
           <span>保留原 PLINE 二维多段线（取消勾选则原地替换为 3DPOLY）</span>
