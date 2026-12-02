@@ -1,14 +1,16 @@
 /**
  * @file project_schema.ts
- * @brief GeoStudio 3D `.geoproj` 工程持久化契约、流程式 Ribbon / 检查器模型与运行时强校验器 (v3.2.0)
+ * @brief GeoStudio 3D `.geoproj` 工程持久化契约、七步作业流水线与运行时强校验器 (v3.3.0)
  *
- * 企业级工程数据规范与向下兼容保障：
- *   1. `.geoproj` 保持兼容 `schemaVersion: '1.1'`（100% 向下兼容 v1.0 历史存档），
- *      完整持久化多期测绘数据、CAD 矢量实体、多级放坡参数、四大土方算量引擎配置与归档方案报告；
- *   2. 顶部工程作业流水线正式升级为完整的六步生产闭环：
- *      `1. 工程与数据 → 2. 地形曲面 → 3. CAD 绘测 → 4. 场地与放坡 → 5. 土方算量 → 6. 核验与交付`；
- *   3. 右侧上下文检查器新增 `{ kind: 'delivery_task' }` 专属视图，集中承载实时多期 2D 剖面对比、
- *      3D 填挖高差红蓝热力图、分层 AutoCAD `.dxf` 施工图纸导出与审计级 `.xlsx` 土方计算书导出。
+ * 第四阶段架构演进与向下兼容保障：
+ *   1. 顶部工程作业流水线正式升级为完整的七步全过程生产闭环：
+ *      `1. 工程与数据 → 2. 地形曲面 → 3. CAD 绘测 → 4. 场地与放坡 → 5. 土方算量 → 6. 深化分析 → 7. 核验与交付`；
+ *   2. 新增第 6 步【深化分析 (`analysis`)】专属子模式 `AdvancedAnalysisSubMode`：
+ *      - `strata`    ：多地层土石方分层剥离计量与工程造价核算；
+ *      - `hydrology` ：场地水文坡面流向分析、Priority-Flood 积水坑检测与落水点三维径流追踪；
+ *      - `measure`   ：三维精密空间量测（两点/多点空间斜距/高差/坡比与多边形贴地斜表面积）。
+ *   3. `EarthworkTaskMethod` 新增 `'strata'`，多地层剥离计量成果同步归档至左侧工程资源树；
+ *      `.geoproj` 100% 向下兼容 v1.0 / v1.1 历史存档。
  */
 
 import { CadElevationMode, CadPolylineEntity } from '../cad/cad_types';
@@ -21,19 +23,15 @@ import {
   SectionVolumeMethod,
   SlopeStageSpec,
   SlotId,
+  StrataEarthworkSummary,
+  StratumLayerInput,
 } from './geo_protocol';
 
 export const GEOPROJ_SCHEMA_VERSION = '1.1';
-export const GEOPROJ_APP_VERSION = '3.2.0';
+export const GEOPROJ_APP_VERSION = '3.3.0';
 
 /**
- * 顶部 6 步工程作业流水线标签页枚举
- *   - project   ：1. 工程与数据（新建/打开/保存工程、导入 .dat/.sjw、导出 .sjw）
- *   - surface   ：2. 地形曲面（构网/抽稀/长边裁剪、7 大三角网拓扑修编工具）
- *   - cad       ：3. CAD 绘测（SELECT / ERASE / OOPS / POINT / PLINE / 3DPOLY / 转三维线）
- *   - grading   ：4. 场地与放坡（向内/向外多级放坡、最后一级自动延长求交、缝合原地面）
- *   - earthwork ：5. 土方算量（三棱柱法 / 方格网法 / 横断面法 / 平衡标高试算 + 方案台账）
- *   - delivery  ：6. 核验与交付（实时多期 2D 剖面窗 / 3D 红蓝热力图 / 分层 DXF / 审计 Excel）
+ * 顶部 7 步工程作业流水线标签页枚举
  */
 export type RibbonTabId =
   | 'project'
@@ -41,6 +39,7 @@ export type RibbonTabId =
   | 'cad'
   | 'grading'
   | 'earthwork'
+  | 'analysis'
   | 'delivery';
 
 /**
@@ -49,14 +48,20 @@ export type RibbonTabId =
 export type EarthworkSubMode = 'tin' | 'grid_cells' | 'section' | 'balance';
 
 /**
- * 算量方案归档方法标识（保留 `'exact'` / `'grid'` 以 100% 兼容 v1.0 历史存档）
+ * 右侧深化工程分析工作台子模式选项卡枚举（第四阶段新增）
+ */
+export type AdvancedAnalysisSubMode = 'strata' | 'hydrology' | 'measure';
+
+/**
+ * 算量方案归档方法标识（100% 兼容历史存档，新增 `'strata'` 多地层剥离计量）
  */
 export type EarthworkTaskMethod =
   | 'exact'
   | 'grid'
   | 'grid_cells'
   | 'section'
-  | 'balance';
+  | 'balance'
+  | 'strata';
 
 /**
  * 右侧上下文动态属性与任务面板 (Context Inspector) 当前展示目标
@@ -69,11 +74,9 @@ export type InspectorTarget =
   | { kind: 'tin_edit_task' }
   | { kind: 'grading_task' }
   | { kind: 'earthwork_task'; taskId: string | null; subMode?: EarthworkSubMode }
+  | { kind: 'analysis_task'; subMode?: AdvancedAnalysisSubMode }
   | { kind: 'delivery_task' };
 
-/**
- * 视口悬浮工具条共享三维渲染显示配置
- */
 export interface ViewportDisplaySettings {
   viewMode: '3d' | '2d';
   showSurface: boolean;
@@ -91,9 +94,6 @@ export interface ViewportDisplaySettings {
   pointBudget: number;
 }
 
-/**
- * 持久化保存在工程资源树中的单个土方算量方案与成果报告记录
- */
 export interface EarthworkTaskRecord {
   id: string;
   name: string;
@@ -109,11 +109,9 @@ export interface EarthworkTaskRecord {
   gridSummary?: GridEarthworkSummary;
   sectionSummary?: SectionEarthworkSummary;
   balanceSummary?: BalanceElevationSummary;
+  strataSummary?: StrataEarthworkSummary;
 }
 
-/**
- * 多级放坡持久化设计配置快照
- */
 export interface SavedGradingConfig {
   direction: 0 | 1;
   verticalMode: -1 | 0 | 1;
@@ -127,9 +125,6 @@ export interface SavedGradingConfig {
   stages: SlopeStageSpec[];
 }
 
-/**
- * 方格网法持久化配置快照
- */
 export interface SavedGridEarthworkConfig {
   cellSize: number;
   rotationDeg: number;
@@ -139,9 +134,6 @@ export interface SavedGridEarthworkConfig {
   showZeroContours: boolean;
 }
 
-/**
- * 横断面法持久化配置快照
- */
 export interface SavedSectionEarthworkConfig {
   startMileage: number;
   stationInterval: number;
@@ -155,9 +147,6 @@ export interface SavedSectionEarthworkConfig {
   showProfileOverlay: boolean;
 }
 
-/**
- * 土方零填挖平衡标高自动试算持久化配置快照
- */
 export interface SavedBalanceElevationConfig {
   cutToFillRatio: number;
   targetNetVolumeM3: number;
@@ -165,9 +154,6 @@ export interface SavedBalanceElevationConfig {
   showBalancePlaneOverlay: boolean;
 }
 
-/**
- * `.geoproj` 文件中记录的单期测绘数据元数据
- */
 export interface SavedPeriodEntry {
   savedSlot: SlotId;
   name: string;
@@ -181,9 +167,6 @@ export interface SavedPeriodEntry {
   maxEdgeLength: number;
 }
 
-/**
- * `.geoproj` 完整工程文件顶层结构 (v1.1)
- */
 export interface GeoProjectFileData {
   schemaVersion: string;
   appVersion: string;
@@ -287,6 +270,18 @@ export function createDefaultBalanceElevationConfig(): SavedBalanceElevationConf
   };
 }
 
+/**
+ * 默认土木工程四层典型岩土剥离模板（表土 / 普通土方 / 强风化软岩 / 爆破坚石）
+ */
+export function createDefaultStrataLayers(): StratumLayerInput[] {
+  return [
+    { name: '表土清表层', bottomTinSlot: -1, thicknessM: 0.3, unitPriceCny: 18.0 },
+    { name: '一般土方 (一~三类土)', bottomTinSlot: -1, thicknessM: 3.0, unitPriceCny: 28.0 },
+    { name: '强风化软岩 (机械开挖)', bottomTinSlot: -1, thicknessM: 4.0, unitPriceCny: 55.0 },
+    { name: '中微风化坚石 (爆破)', bottomTinSlot: -1, thicknessM: 0.0, unitPriceCny: 128.0 },
+  ];
+}
+
 function asFiniteNumber(val: unknown, fallback: number): number {
   return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
 }
@@ -305,16 +300,14 @@ function parseTaskMethod(val: unknown): EarthworkTaskMethod {
     val === 'grid' ||
     val === 'grid_cells' ||
     val === 'section' ||
-    val === 'balance'
+    val === 'balance' ||
+    val === 'strata'
   ) {
     return val;
   }
   return 'exact';
 }
 
-/**
- * 解析并严格校验 `.geoproj` JSON 字符串，完整兼容 v1.0 与 v1.1，对缺失字段做安全默认补齐
- */
 export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileData {
   let raw: unknown;
   try {
@@ -512,6 +505,10 @@ export function parseAndValidateProjectFile(jsonText: string): GeoProjectFileDat
         balanceSummary:
           typeof t.balanceSummary === 'object' && t.balanceSummary !== null
             ? (t.balanceSummary as BalanceElevationSummary)
+            : undefined,
+        strataSummary:
+          typeof t.strataSummary === 'object' && t.strataSummary !== null
+            ? (t.strataSummary as StrataEarthworkSummary)
             : undefined,
       });
     }

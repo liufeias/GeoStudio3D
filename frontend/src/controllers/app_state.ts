@@ -1,19 +1,20 @@
 /**
  * @file app_state.ts
- * @brief GeoStudio 3D 工程级单一真相状态中心 (Single Source of Truth) 与全链路错误诊断总线 (v3.2.0)
+ * @brief GeoStudio 3D 工程级单一真相状态中心 (Single Source of Truth) 与全链路错误诊断总线 (v3.3.0)
  *
- * 第三阶段核心状态扩展：
- *   1. 【实时剖面核验与 3D 填挖热力图状态纳管】：
- *      - `EditorToolMode` 新增 `'profile-line'`（三维视口直接拉线剖切多期高程对比工具）；
- *      - 新增 `lastProfileResult`、`lastProfileLineLocal` 与 `lastHeatmapSummary` 缓存字段，
- *        同时支撑实时 2D 剖面对比窗渲染、3D 热力图色标图例联动及审计级 `.xlsx` 计算书一键附带剖面数据；
- *   2. 【核验与交付模块槽位选择自动兜底同步】：
- *      - 新增 `selectedHmBaseSlot`、`selectedHmTargetSlot` 与 `selectedDxfBaseSlot`，
- *        在 `syncAllPeriodSelectors()` 中自动与已导入期数列表保活同步，若尚未手动指定则智能继承
- *        当前算量对比两期或当前编辑目标期，确保零配置即可开箱使用；
- *   3. 【全链路错误诊断与清理闭环】：
- *      - `clearEarthworkAnalysisCaches()` 统一释放方格网明细、横断面折线、平衡标高、实时剖面
- *        及 3D 填挖热力图全部内存与 GPU 显存叠加层，彻底杜绝切换工程时的跨工程视觉残留。
+ * 第四阶段核心状态与槽位同步扩展：
+ *   1. 【深化工程分析工具模式扩展】：
+ *      - `EditorToolMode` 新增 `'water-drop'`（点击落水点实时追踪 RK2 连续三维径流路径）、
+ *        `'measure-dist'`（三维空间多点水平距/斜距/高差/坡比量测）与 `'measure-area'`
+ *        （闭合多边形 3D 贴地斜表面积与地形坡度精密量测）；
+ *   2. 【多地层剥离、水文排水与精密量测运行态缓存】：
+ *      - 统一纳管 `lastStrataResult`、`lastHydrologyResult`、`lastWaterDropResult` 与
+ *        `lastSurfaceMeasureResult`，在新建/打开/清空工程时通过 `clearEarthworkAnalysisCaches()`
+ *        同步释放全部内存缓存与三维 GPU 叠加层，杜绝跨工程残留；
+ *   3. 【全量期数下拉选择器保活同步】：
+ *      - 新增 `selectedStrataBaseSlot`、`selectedStrataTargetSlot`、`selectedHydroSlot` 与
+ *        `selectedMeasureSlot`，在期数导入或删除时自动回退至有效槽位，并经 `onPeriodSelectorsSynced`
+ *        回调同步刷新多地层配置表中的地质底界面可选期数列表。
  */
 
 import {
@@ -27,12 +28,17 @@ import {
   BalanceElevationSummary,
   GridEarthworkResult,
   HeatmapSummary,
+  HydrologyAnalysisResult,
   MultiPeriodProfileResult,
   PeriodRecord,
   SectionEarthworkResult,
   SlotId,
+  StrataEarthworkResult,
+  SurfaceMeasureSummary,
+  WaterDropTraceResult,
 } from '../types/geo_protocol';
 import {
+  AdvancedAnalysisSubMode,
   createDefaultDisplaySettings,
   EarthworkSubMode,
   EarthworkTaskRecord,
@@ -50,7 +56,10 @@ export type EditorToolMode =
   | 'breakline'
   | 'clip-poly'
   | 'grading-poly'
-  | 'profile-line';
+  | 'profile-line'
+  | 'water-drop'
+  | 'measure-dist'
+  | 'measure-area';
 
 /**
  * 提取跨平台文件路径中的短文件名
@@ -85,10 +94,11 @@ export class AppSharedContext {
   public projectFilePath: string | null = null;
   public isProjectDirty = false;
 
-  // 六步工程流水线与四区 CAD/BIM 界面导航状态
+  // 七步工程流水线与四区 CAD/BIM 界面导航状态
   public activeRibbonTab: RibbonTabId = 'project';
   public inspectorTarget: InspectorTarget = { kind: 'overview' };
   public activeEarthworkSubMode: EarthworkSubMode = 'tin';
+  public activeAnalysisSubMode: AdvancedAnalysisSubMode = 'strata';
   public displaySettings: ViewportDisplaySettings = createDefaultDisplaySettings();
 
   // 多期土方数据集合与工程全局统一主 RTC 原点
@@ -105,7 +115,7 @@ export class AppSharedContext {
   public showGradingDesignLayer = true;
   public showGradingMergedLayer = false;
 
-  // 土方算量方案台账、第二阶段专项明细缓存与第三阶段核验缓存
+  // 土方算量方案台账、第二/三/四阶段分析成果缓存
   public readonly earthworkTasks: EarthworkTaskRecord[] = [];
   public nextEarthworkTaskSeq = 1;
   public readonly gridResultCache = new Map<string, GridEarthworkResult>();
@@ -114,6 +124,10 @@ export class AppSharedContext {
   public lastProfileResult: MultiPeriodProfileResult | null = null;
   public lastProfileLineLocal: Array<[number, number, number]> = [];
   public lastHeatmapSummary: HeatmapSummary | null = null;
+  public lastStrataResult: StrataEarthworkResult | null = null;
+  public lastHydrologyResult: HydrologyAnalysisResult | null = null;
+  public lastWaterDropResult: WaterDropTraceResult | null = null;
+  public lastSurfaceMeasureResult: SurfaceMeasureSummary | null = null;
 
   // 各业务功能当前选中的期数槽位
   public activeEditSlot: SlotId | null = null;
@@ -124,6 +138,10 @@ export class AppSharedContext {
   public selectedHmBaseSlot: SlotId | null = null;
   public selectedHmTargetSlot: SlotId | null = null;
   public selectedDxfBaseSlot: SlotId | null = null;
+  public selectedStrataBaseSlot: SlotId | null = null;
+  public selectedStrataTargetSlot: SlotId | null = null;
+  public selectedHydroSlot: SlotId | null = null;
+  public selectedMeasureSlot: SlotId | null = null;
 
   // 绑定至土方算量 ROI、横断面中心线与多级放坡轮廓的 CAD 矢量实体 ID
   public activeRoiEntityId: string | null = null;
@@ -137,15 +155,13 @@ export class AppSharedContext {
   public onExplorerNeedsRefresh?: () => void;
   public onInspectorNeedsRefresh?: () => void;
   public onRibbonTabChanged?: (tab: RibbonTabId) => void;
+  public onPeriodSelectorsSynced?: () => void;
 
   constructor(bridge: IGeoKernelBridge, viewport: GeoViewport3D) {
     this.bridge = bridge;
     this.viewport = viewport;
   }
 
-  /**
-   * 标记当前工程存在未保存修改并更新标题栏星号提示
-   */
   public markProjectDirty(): void {
     if (!this.isProjectDirty) {
       this.isProjectDirty = true;
@@ -153,17 +169,11 @@ export class AppSharedContext {
     }
   }
 
-  /**
-   * 清除未保存脏标记（保存或加载工程完毕后调用）
-   */
   public clearProjectDirty(): void {
     this.isProjectDirty = false;
     this.syncProjectHeaderBadge();
   }
 
-  /**
-   * 同步刷新顶部栏工程名称与窗口标题
-   */
   public syncProjectHeaderBadge(): void {
     const nameEl = document.getElementById('hdr-project-name');
     if (nameEl) {
@@ -175,20 +185,16 @@ export class AppSharedContext {
     document.title = `${this.projectName}${this.isProjectDirty ? ' *' : ''} — GeoStudio 3D`;
   }
 
-  /**
-   * 切换顶部 6 步流程标签页
-   */
   public setActiveRibbonTab(tab: RibbonTabId): void {
     this.activeRibbonTab = tab;
     this.onRibbonTabChanged?.(tab);
   }
 
-  /**
-   * 切换右侧上下文动态属性与任务检查器目标并立即刷新面板与资源树选中态
-   */
   public setInspectorTarget(target: InspectorTarget): void {
     if (target.kind === 'earthwork_task' && target.subMode) {
       this.activeEarthworkSubMode = target.subMode;
+    } else if (target.kind === 'analysis_task' && target.subMode) {
+      this.activeAnalysisSubMode = target.subMode;
     }
     this.inspectorTarget = target;
     this.notifyInspectorChanged();
@@ -301,7 +307,7 @@ export class AppSharedContext {
   }
 
   /**
-   * 清空全部第二、三阶段算量/核验内存缓存与三维视口叠加层（新建/打开/清空工程时调用）
+   * 清空全部第二、三、四阶段分析缓存与三维视口叠加层（新建/打开/清空工程时调用）
    */
   public clearEarthworkAnalysisCaches(): void {
     this.gridResultCache.clear();
@@ -310,9 +316,15 @@ export class AppSharedContext {
     this.lastProfileResult = null;
     this.lastProfileLineLocal = [];
     this.lastHeatmapSummary = null;
+    this.lastStrataResult = null;
+    this.lastHydrologyResult = null;
+    this.lastWaterDropResult = null;
+    this.lastSurfaceMeasureResult = null;
+
     this.viewport.clearAllEarthworkAnalysisOverlays();
     this.viewport.clearCutFillHeatmapMesh();
     this.viewport.clearProfileOverlay();
+    this.viewport.clearHydrologyAndMeasureOverlays();
 
     const profDock = document.getElementById('profile-compare-dock');
     if (profDock) profDock.style.display = 'none';
@@ -359,7 +371,7 @@ export class AppSharedContext {
   }
 
   /**
-   * 同步刷新全界面中所有期数下拉选择框（包含热力图与 DXF 导出基准期自动保活回退）
+   * 同步刷新全界面中所有期数下拉选择框（包含热力图、DXF、多地层、水文与量测期数自动保活回退）
    */
   public syncAllPeriodSelectors(): void {
     const hasSlot = (s: SlotId | null): boolean =>
@@ -369,17 +381,34 @@ export class AppSharedContext {
       this.selectedHmBaseSlot = null;
       this.selectedHmTargetSlot = null;
       this.selectedDxfBaseSlot = null;
+      this.selectedStrataBaseSlot = null;
+      this.selectedStrataTargetSlot = null;
+      this.selectedHydroSlot = null;
+      this.selectedMeasureSlot = null;
     } else {
+      const firstSlot = this.periods[0].slot;
+      const secondSlot = this.periods.length > 1 ? this.periods[1].slot : firstSlot;
+
       if (!hasSlot(this.selectedHmBaseSlot)) {
-        this.selectedHmBaseSlot = this.selectedEwBaseSlot ?? this.periods[0].slot;
+        this.selectedHmBaseSlot = this.selectedEwBaseSlot ?? firstSlot;
       }
       if (!hasSlot(this.selectedHmTargetSlot)) {
-        this.selectedHmTargetSlot =
-          this.selectedEwTargetSlot ??
-          (this.periods.length > 1 ? this.periods[1].slot : this.periods[0].slot);
+        this.selectedHmTargetSlot = this.selectedEwTargetSlot ?? secondSlot;
       }
       if (!hasSlot(this.selectedDxfBaseSlot)) {
-        this.selectedDxfBaseSlot = this.activeEditSlot ?? this.periods[0].slot;
+        this.selectedDxfBaseSlot = this.activeEditSlot ?? firstSlot;
+      }
+      if (!hasSlot(this.selectedStrataBaseSlot)) {
+        this.selectedStrataBaseSlot = this.selectedEwBaseSlot ?? firstSlot;
+      }
+      if (!hasSlot(this.selectedStrataTargetSlot)) {
+        this.selectedStrataTargetSlot = this.selectedEwTargetSlot ?? secondSlot;
+      }
+      if (!hasSlot(this.selectedHydroSlot)) {
+        this.selectedHydroSlot = this.activeEditSlot ?? firstSlot;
+      }
+      if (!hasSlot(this.selectedMeasureSlot)) {
+        this.selectedMeasureSlot = this.activeEditSlot ?? firstSlot;
       }
     }
 
@@ -423,6 +452,12 @@ export class AppSharedContext {
     populateSelect('sel-hm-base-period', this.selectedHmBaseSlot, '请先导入原地面数据');
     populateSelect('sel-hm-target-period', this.selectedHmTargetSlot, '请先导入对比期数据');
     populateSelect('sel-dxf-base-tin', this.selectedDxfBaseSlot, '无可用三角网');
+    populateSelect('sel-strata-base-period', this.selectedStrataBaseSlot, '请先导入原地面数据');
+    populateSelect('sel-strata-target-period', this.selectedStrataTargetSlot, '请先导入设计/收方面');
+    populateSelect('sel-hydro-period', this.selectedHydroSlot, '请先导入地形数据');
+    populateSelect('sel-measure-period', this.selectedMeasureSlot, '请先导入地形数据');
+
+    this.onPeriodSelectorsSynced?.();
   }
 }
 

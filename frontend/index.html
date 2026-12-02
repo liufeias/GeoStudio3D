@@ -8,7 +8,7 @@
     文档解析最早期注册全局捕获阶段右键菜单屏蔽器：
     1. 彻底禁止 WebView2 / WebKitGTK / WKWebView 弹出浏览器默认 HTML 右键菜单；
     2. 仅调用 preventDefault() 而不阻断事件冒泡，确保三维视口右键拖拽旋转、AutoCAD 绘图右键短按确认、
-       SELECT / ERASE 右键结束选集及实时剖面拉线右键提交全部正常工作。
+       SELECT / ERASE 右键结束选集、实时剖面拉线右键提交及三维量测/落水追踪右键退出全部正常工作。
   -->
   <script>
     (function () {
@@ -24,17 +24,16 @@
 <body>
   <div id="app-root">
     <!-- =====================================================================
-         区域 1：顶部 6 步工程作业流水线功能区 (Ribbon)
+         区域 1：顶部 7 步全过程工程作业流水线功能区 (Ribbon v3.3)
          ===================================================================== -->
     <header class="ribbon-header">
-      <!-- 顶行：版本徽标、当前工程名称、6 步生产闭环标签页、全局撤销/重做/全图居中 -->
       <div class="ribbon-top-bar">
         <div class="brand-area">
-          <span class="brand-badge">GEO v3.2</span>
+          <span class="brand-badge">GEO v3.3</span>
           <span id="hdr-project-name" class="project-name-title" title="当前工程名称">未命名土方工程</span>
         </div>
 
-        <nav class="ribbon-tabs" role="tablist" aria-label="六步工程作业流水线">
+        <nav class="ribbon-tabs" role="tablist" aria-label="七步工程作业流水线">
           <button class="ribbon-tab-btn active" data-ribbon-tab="project" role="tab">
             1. 工程与数据
           </button>
@@ -50,8 +49,11 @@
           <button class="ribbon-tab-btn" data-ribbon-tab="earthwork" role="tab">
             5. 土方算量
           </button>
+          <button class="ribbon-tab-btn" data-ribbon-tab="analysis" role="tab">
+            6. 深化分析
+          </button>
           <button class="ribbon-tab-btn" data-ribbon-tab="delivery" role="tab">
-            6. 核验与交付
+            7. 核验与交付
           </button>
         </nav>
 
@@ -81,12 +83,15 @@
           </div>
           <span class="ribbon-sep"></span>
           <div class="ribbon-group">
-            <span class="ribbon-group-label">测绘数据导入 / 导出</span>
+            <span class="ribbon-group-label">多源测绘与 CAD 图纸导入 / 导出</span>
             <button id="btn-import-periods" class="btn btn-sm btn-primary" title="单选或多选导入 .dat 点云与 .sjw 三角网">
               + 导入 .dat / .sjw
             </button>
             <button id="btn-import-sjw" class="btn btn-sm btn-cad" title="无损导入标准测绘 .sjw 三角网">
               导入 SJW
+            </button>
+            <button id="btn-import-dxf" class="btn btn-sm btn-emerald" title="无损双向导入 AutoCAD ASCII .dxf 红线、路线与高程点图纸">
+              导入 DXF 红线
             </button>
             <button id="btn-export-sjw" class="btn btn-sm btn-cad" title="无损导出当前编辑期三角网为 .sjw 文件">
               导出当前期 SJW
@@ -145,17 +150,18 @@
           </div>
           <span class="ribbon-sep"></span>
           <div class="ribbon-group">
-            <span class="ribbon-group-label">矢量绘制</span>
+            <span class="ribbon-group-label">矢量绘制与图纸导入</span>
             <button id="btn-cmd-point" class="btn btn-sm btn-cad" title="POINT (PO)：绘制三维高程点">POINT 高程点</button>
             <button id="btn-cmd-pline" class="btn btn-sm btn-cad" title="PLINE (PL)：绘制二维多段线（直线/圆弧/闭合）">PLINE 二维线</button>
             <button id="btn-cmd-3dpoly" class="btn btn-sm btn-cad" title="3DPOLY (3P)：绘制三维多段线">3DPOLY 三维线</button>
-            <button id="btn-cmd-convert-3d" class="btn btn-sm btn-primary" title="将选中 PLINE 转换为 3DPOLY（统一高程/采三角网/逐点输入）">
-              PLINE → 3DPOLY
+            <button id="btn-cmd-convert-3d" class="btn btn-sm btn-primary" title="将选中 PLINE 转换为 3DPOLY">PLINE → 3DPOLY</button>
+            <button id="btn-cad-import-dxf" class="btn btn-sm btn-emerald" title="从甲方 AutoCAD ASCII .dxf 导入红线、路线或高程点">
+              导入 DXF 红线
             </button>
           </div>
           <span class="ribbon-sep"></span>
           <div class="ribbon-group">
-            <span class="ribbon-group-label">高程采集方式</span>
+            <span class="ribbon-group-label">高程采集</span>
             <select id="sel-cad-elev-mode" class="form-control ribbon-select-sm">
               <option value="tin">自动采三角网高程</option>
               <option value="uniform">指定统一大地高程</option>
@@ -176,7 +182,7 @@
             <button id="btn-ribbon-open-grading" class="btn btn-sm btn-secondary">打开放坡参数面板</button>
             <button id="btn-ribbon-run-grading" class="btn btn-sm btn-primary">立即生成放坡与算量</button>
             <span class="ribbon-hint-inline">
-              提示：支持向外/向内多级边坡、最后一级自动延长至与原地面相交、自动生成坡脚线及原地面缝合地形。
+              支持向外/向内多级边坡、末级自动延长求交原地面、自动生成坡脚线及原地面无缝缝合地形。
             </span>
           </div>
         </div>
@@ -202,12 +208,42 @@
           <div class="ribbon-group">
             <button id="btn-ribbon-open-ew" class="btn btn-sm btn-secondary">打开算量工作台</button>
             <span class="ribbon-hint-inline">
-              所有算量方案自动归档至左侧【土方算量方案与报告】，点击即可回看与 3D 核查。
+              所有算量方案自动归档至左侧【土方算量与地层报告】，单击即可回看与 3D 核查。
             </span>
           </div>
         </div>
 
-        <!-- 工序 6：成果核验与行业交付（第三阶段核心闭环） -->
+        <!-- 工序 6：深化工程分析（第四阶段核心能力：多地层剥离 / 水文排涝 / 3D 精密量测） -->
+        <div class="ribbon-strip" data-ribbon-panel="analysis" style="display: none;">
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">土石方分层计量</span>
+            <button id="btn-ribbon-analysis-strata" class="btn btn-sm btn-primary" title="按表土/普通土/强风化/爆破坚石分层剥离计量与预算造价核算">
+              多地层剥离计量与造价
+            </button>
+          </div>
+          <span class="ribbon-sep"></span>
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">场地水文与排涝质检</span>
+            <button id="btn-ribbon-analysis-hydro" class="btn btn-sm btn-cad" title="基于 Priority-Flood 精确检测低洼积水坑并生成 D8 3D 坡面流向矢量场">
+              积水坑检测与坡面流向
+            </button>
+            <button id="btn-ribbon-analysis-waterdrop" class="btn btn-sm btn-emerald" title="在三维视口任意点击落水点，实时追踪 RK2 连续地表径流轨迹">
+              点击落水径流追踪
+            </button>
+          </div>
+          <span class="ribbon-sep"></span>
+          <div class="ribbon-group">
+            <span class="ribbon-group-label">三维精密量测</span>
+            <button id="btn-ribbon-analysis-measure-dist" class="btn btn-sm" title="多点量测水平投影距、3D 空间斜距、高差与工程坡比 1:m">
+              3D 空间测距/坡比
+            </button>
+            <button id="btn-ribbon-analysis-measure-area" class="btn btn-sm btn-cad" title="圈选任意凹凸闭合区域，精确积分护坡/防渗膜真实 3D 贴地斜表面积">
+              3D 贴地斜表面积
+            </button>
+          </div>
+        </div>
+
+        <!-- 工序 7：成果核验与行业交付 -->
         <div class="ribbon-strip" data-ribbon-panel="delivery" style="display: none;">
           <div class="ribbon-group">
             <span class="ribbon-group-label">多期成果核验</span>
@@ -217,17 +253,17 @@
             <button id="btn-ribbon-profile-from-cad" class="btn btn-sm" title="沿当前选中的 CAD 多段线或路线中心线一键执行多期剖面对比">
               沿 CAD 线切剖面
             </button>
-            <button id="btn-ribbon-gen-heatmap" class="btn btn-sm btn-primary" title="生成两期或平场填挖高差 3D 红蓝热力图，直观定位超挖与飞点">
+            <button id="btn-ribbon-gen-heatmap" class="btn btn-sm btn-primary" title="生成两期或平场填挖高差 3D 红蓝热力图">
               生成 3D 填挖热力图
             </button>
           </div>
           <span class="ribbon-sep"></span>
           <div class="ribbon-group">
             <span class="ribbon-group-label">行业标准成果交付</span>
-            <button id="btn-ribbon-export-dxf" class="btn btn-sm btn-cad" title="导出 AutoCAD R12 分层 .dxf 施工图纸（含三角网、等高线、方格网、横断面图集与 CAD 矢量）">
+            <button id="btn-ribbon-export-dxf" class="btn btn-sm btn-cad" title="导出 AutoCAD R12 分层 .dxf 施工图纸">
               导出分层 AutoCAD (.dxf)
             </button>
-            <button id="btn-ribbon-export-xlsx" class="btn btn-sm btn-emerald" title="导出原生多工作表审计级 Excel 土方计算书（自带实时 SUM 复核公式）">
+            <button id="btn-ribbon-export-xlsx" class="btn btn-sm btn-emerald" title="导出原生五表审计级 Excel 土方与多地层计算书（自带实时 SUM 公式）">
               导出审计 Excel 计算书 (.xlsx)
             </button>
           </div>
@@ -243,7 +279,7 @@
       <aside class="side-panel explorer-panel">
         <div class="panel-pane-header">
           <span>工程资源树 (Explorer)</span>
-          <button id="btn-explorer-overview" class="btn btn-xs active" title="查看工程总览与六步作业导引">
+          <button id="btn-explorer-overview" class="btn btn-xs active" title="查看工程总览与七步作业导引">
             工程总览
           </button>
         </div>
@@ -255,10 +291,8 @@
         <div class="viewport-container">
           <canvas id="gl-canvas"></canvas>
 
-          <!-- AutoCAD 实时窗选 (蓝实线) / 窗交 (绿虚线) 选框浮层 -->
           <div id="cad-selection-box" class="cad-selection-box" style="display: none;"></div>
 
-          <!-- 左上角实时渲染性能与坐标原点 HUD -->
           <div class="hud-overlay hud-top-left">
             <div>
               FPS: <span id="hud-fps">60</span> | 期数: <span id="hud-period-total">0</span> | 可视点数:
@@ -271,7 +305,6 @@
             <div>统一 RTC 原点: <span id="hud-rtc-origin">未加载</span></div>
           </div>
 
-          <!-- 视口右上角独立悬浮视图控制条（与业务面板彻底解耦） -->
           <div class="viewport-float-bar" aria-label="三维视口独立显示控制条">
             <div class="view-mode-switch" role="group">
               <button id="btn-view-3d" class="view-mode-btn active" title="3D 立体透视视角">3D</button>
@@ -283,18 +316,17 @@
             <label class="float-toggle" title="真实无重复三角网拓扑格网线">
               <input type="checkbox" id="chk-tin-wireframe" /><span>格网</span>
             </label>
-            <label class="float-toggle" title="独立抗锯齿等高线（关闭实体面可纯看等高线）">
+            <label class="float-toggle" title="独立抗锯齿等高线">
               <input type="checkbox" id="chk-show-contours" checked /><span>等高线</span>
             </label>
             <label class="float-toggle" title="多期八叉树点云总开关">
               <input type="checkbox" id="chk-show-pointcloud" checked /><span>点云</span>
             </label>
-            <button id="btn-toggle-view-drawer" class="btn btn-xs" title="展开/收起设色方案、等高距、高程夸张与光照高级设置">
+            <button id="btn-toggle-view-drawer" class="btn btn-xs" title="展开/收起设色方案、等高距、高程夸张与光照设置">
               显示设置 ▾
             </button>
           </div>
 
-          <!-- 视口右上角可收起高级视图设置抽屉 -->
           <div id="viewport-view-drawer" class="viewport-view-drawer" style="display: none;">
             <div class="form-group">
               <label for="sel-tin-shader">三维实体设色方案</label>
@@ -331,7 +363,6 @@
             </div>
           </div>
 
-          <!-- 第三阶段新增：左下角 3D 填挖高差红蓝热力图动态色标图例卡 -->
           <div id="hud-heatmap-legend" class="hud-heatmap-legend" style="display: none;">
             <div class="hm-legend-title">3D 填挖高差热力图色标 (ΔZ = 目标 - 原地面)</div>
             <div class="hm-gradient-bar"></div>
@@ -342,13 +373,9 @@
             </div>
           </div>
 
-          <!-- AutoCAD 实时选择集计数胶囊 -->
           <div id="hud-selection-badge" class="hud-selection-badge" style="display: none;"></div>
-
-          <!-- AutoCAD 绘图动态光标提示浮标 -->
           <div id="cad-cursor-hud" class="cad-cursor-hud" style="display: none;"></div>
 
-          <!-- 逐节点高程交互采集浮窗（POINT / 3DPOLY / PLINE 转 3DPOLY 共用） -->
           <div id="cad-step-elev-panel" class="cad-step-elev-panel" style="display: none;">
             <div class="step-elev-header">
               <strong id="step-elev-title">逐节点高程采集</strong>
@@ -374,14 +401,12 @@
             </div>
           </div>
 
-          <!-- 视口底部大地坐标与状态栏 -->
           <div class="hud-overlay hud-bottom-bar">
             <span id="hud-cursor-coord">大地坐标: E = ---, N = ---, H = ---</span>
             <span id="hud-status-msg">系统启动中...</span>
           </div>
         </div>
 
-        <!-- 第三阶段新增：交互式实时 2D 多期高程剖面对比停靠窗（支持高分屏与 3D 双向定位联动） -->
         <section id="profile-compare-dock" class="profile-compare-dock" style="display: none;" aria-label="实时 2D 多期高程剖面对比窗">
           <div class="profile-dock-header">
             <div class="profile-dock-title-group">
@@ -389,12 +414,8 @@
               <span id="profile-dock-stats" class="profile-dock-stats">等待剖面采样...</span>
             </div>
             <div class="profile-dock-actions">
-              <button id="btn-profile-dock-resample" class="btn btn-xs btn-cad" title="按最新步长或修编后的地形重新采样本条剖面线">
-                刷新重采
-              </button>
-              <button id="btn-profile-dock-close" class="btn btn-xs btn-danger-ghost" title="隐藏 2D 剖面对比窗（保留 3D 剖面切线）">
-                收起 ×
-              </button>
+              <button id="btn-profile-dock-resample" class="btn btn-xs btn-cad">刷新重采</button>
+              <button id="btn-profile-dock-close" class="btn btn-xs btn-danger-ghost">收起 ×</button>
             </div>
           </div>
           <div class="profile-dock-meta-row">
@@ -408,7 +429,6 @@
           </div>
         </section>
 
-        <!-- AutoCAD 经典底部命令行停靠栏 -->
         <section class="cad-command-dock" aria-label="AutoCAD 风格命令行">
           <div id="cad-cmd-history" class="cad-cmd-history"></div>
           <div class="cad-cmd-prompt-row">
@@ -437,14 +457,14 @@
       <!-- 区域 4：右侧上下文动态属性与任务面板 (Context Inspector) -->
       <aside class="side-panel inspector-panel">
         <div class="panel-pane-header">
-          <span id="inspector-header-title">工程概况与六步作业导引</span>
+          <span id="inspector-header-title">工程概况与七步作业导引</span>
         </div>
 
         <div class="inspector-scroll">
-          <!-- 动态对象属性容器（工程概况 / 选中期数 / 选中派生面 / 选中 CAD 实体与逐节点高程表） -->
+          <!-- 动态对象属性容器 -->
           <div id="inspector-dynamic-view" class="inspector-dynamic-view"></div>
 
-          <!-- 专属任务视图 A：曲面拓扑修编工作台 -->
+          <!-- 任务视图 A：曲面拓扑修编工作台 -->
           <div id="inspector-task-tin-edit" class="inspector-task-view" style="display: none;">
             <section class="panel-card">
               <h3 class="card-title">三角网交互式拓扑修编</h3>
@@ -467,7 +487,7 @@
             </section>
           </div>
 
-          <!-- 专属任务视图 B：多级放坡设计任务 -->
+          <!-- 任务视图 B：多级放坡设计任务 -->
           <div id="inspector-task-grading" class="inspector-task-view" style="display: none;">
             <section class="panel-card">
               <h3 class="card-title">向内 / 向外多级放坡配置</h3>
@@ -549,7 +569,7 @@
             </section>
           </div>
 
-          <!-- 专属任务视图 C：第二阶段四大土方算量协同工作台 -->
+          <!-- 任务视图 C：四大土方算量协同工作台 -->
           <div id="inspector-task-earthwork" class="inspector-task-view" style="display: none;">
             <div class="ew-subtabs-bar" role="tablist" aria-label="四大土方算量引擎切换">
               <button class="ew-subtab-btn active" data-ew-subtab="tin" role="tab">三角网法</button>
@@ -577,13 +597,10 @@
               </div>
               <div class="ew-overlay-bar">
                 <span class="hint-text" style="margin-bottom: 0;">3D 算量叠加层</span>
-                <button id="btn-clear-ew-overlays" class="btn btn-xs btn-danger-ghost" title="清除三维视口中的方格网、零填挖线、横断面线与平衡参考平面">
-                  清除 3D 算量图元
-                </button>
+                <button id="btn-clear-ew-overlays" class="btn btn-xs btn-danger-ghost">清除 3D 算量图元</button>
               </div>
             </section>
 
-            <!-- 子面板 1：两期三角网法 -->
             <div class="ew-subpanel" data-ew-subpanel="tin">
               <section class="panel-card">
                 <h3 class="card-title">两期三角网精确三棱柱算量</h3>
@@ -605,7 +622,6 @@
               </section>
             </div>
 
-            <!-- 子面板 2：国标方格网法 -->
             <div class="ew-subpanel" data-ew-subpanel="grid_cells" style="display: none;">
               <section class="panel-card">
                 <h3 class="card-title">国标方格网法算量配置</h3>
@@ -619,7 +635,6 @@
                     <input type="number" id="num-ew-grid-rot" class="form-control" value="0.0" min="-180" max="180" step="1" />
                   </div>
                 </div>
-
                 <label class="checkbox-row">
                   <input type="checkbox" id="chk-ew-grid-uniform" />
                   <span>按统一平场设计标高算量 (忽略对比期)</span>
@@ -628,22 +643,11 @@
                   <label for="num-ew-grid-design-z">统一平场大地高程 H (m)</label>
                   <input type="number" id="num-ew-grid-design-z" class="form-control" value="100.0" step="0.5" />
                 </div>
-
                 <div class="toggle-grid-2">
-                  <label class="checkbox-row">
-                    <input type="checkbox" id="chk-ew-grid-show-wire" checked />
-                    <span>3D 挖填分色格网</span>
-                  </label>
-                  <label class="checkbox-row">
-                    <input type="checkbox" id="chk-ew-grid-show-zero" checked />
-                    <span>3D 零填挖分界线</span>
-                  </label>
+                  <label class="checkbox-row"><input type="checkbox" id="chk-ew-grid-show-wire" checked /><span>3D 挖填分色格网</span></label>
+                  <label class="checkbox-row"><input type="checkbox" id="chk-ew-grid-show-zero" checked /><span>3D 零填挖分界线</span></label>
                 </div>
-
-                <button id="btn-calc-grid-cells" class="btn btn-primary btn-full">
-                  执行方格网法算量与零线追踪
-                </button>
-
+                <button id="btn-calc-grid-cells" class="btn btn-primary btn-full">执行方格网法算量与零线追踪</button>
                 <div class="result-grid">
                   <div class="result-item"><span>方格总挖方:</span><strong id="res-grid-cut">0.00 m³</strong></div>
                   <div class="result-item"><span>方格总填方:</span><strong id="res-grid-fill">0.00 m³</strong></div>
@@ -652,27 +656,16 @@
                   <div class="result-item"><span>有效方格数:</span><strong id="res-grid-cells">0 格</strong></div>
                   <div class="result-item"><span>零填挖线段:</span><strong id="res-grid-zeros">0 段</strong></div>
                 </div>
-
-                <div id="lbl-grid-table-note" class="ew-table-note">
-                  暂无逐格明细（点击“执行方格网法算量”生成）
-                </div>
+                <div id="lbl-grid-table-note" class="ew-table-note">暂无逐格明细（点击“执行方格网法算量”生成）</div>
                 <div class="ew-detail-table-wrap">
                   <table class="ew-detail-table">
-                    <thead>
-                      <tr>
-                        <th>格号</th>
-                        <th>均高差(m)</th>
-                        <th>挖方(m³)</th>
-                        <th>填方(m³)</th>
-                      </tr>
-                    </thead>
+                    <thead><tr><th>格号</th><th>均高差(m)</th><th>挖方(m³)</th><th>填方(m³)</th></tr></thead>
                     <tbody id="tbody-grid-cells"></tbody>
                   </table>
                 </div>
               </section>
             </div>
 
-            <!-- 子面板 3：线性工程横断面法 -->
             <div class="ew-subpanel" data-ew-subpanel="section" style="display: none;">
               <section class="panel-card">
                 <h3 class="card-title">道路 / 河道 / 管沟横断面法</h3>
@@ -683,7 +676,6 @@
                 <button id="btn-draw-ew-align" class="btn btn-cad btn-xs btn-full" style="margin-bottom: 8px;">
                   + 快速绘制 PLINE 路线中心线
                 </button>
-
                 <div class="form-row-2">
                   <div class="form-group">
                     <label for="num-ew-sec-start-m">起算里程 (m)</label>
@@ -717,28 +709,14 @@
                     </select>
                   </div>
                 </div>
-
-                <label class="checkbox-row">
-                  <input type="checkbox" id="chk-ew-sec-inc-vert" checked />
-                  <span>自动在中心线转折角点处加桩</span>
-                </label>
-                <label class="checkbox-row">
-                  <input type="checkbox" id="chk-ew-sec-uniform" />
-                  <span>按统一设计标高切断面 (忽略对比期)</span>
-                </label>
+                <label class="checkbox-row"><input type="checkbox" id="chk-ew-sec-inc-vert" checked /><span>自动在中心线转折角点处加桩</span></label>
+                <label class="checkbox-row"><input type="checkbox" id="chk-ew-sec-uniform" /><span>按统一设计标高切断面 (忽略对比期)</span></label>
                 <div class="form-group" id="row-ew-sec-design-z" style="display: none;">
                   <label for="num-ew-sec-design-z">统一设计大地高程 H (m)</label>
                   <input type="number" id="num-ew-sec-design-z" class="form-control" value="100.0" step="0.5" />
                 </div>
-                <label class="checkbox-row">
-                  <input type="checkbox" id="chk-ew-sec-show-3d" checked />
-                  <span>在 3D 视口叠加原地面(橙) / 设计面(青)断面线</span>
-                </label>
-
-                <button id="btn-calc-sections" class="btn btn-primary btn-full">
-                  执行横断面法土方算量
-                </button>
-
+                <label class="checkbox-row"><input type="checkbox" id="chk-ew-sec-show-3d" checked /><span>在 3D 视口叠加原地面(橙) / 设计面(青)断面线</span></label>
+                <button id="btn-calc-sections" class="btn btn-primary btn-full">执行横断面法土方算量</button>
                 <div class="result-grid">
                   <div class="result-item"><span>路线总挖方:</span><strong id="res-sec-cut">0.00 m³</strong></div>
                   <div class="result-item"><span>路线总填方:</span><strong id="res-sec-fill">0.00 m³</strong></div>
@@ -747,35 +725,20 @@
                   <div class="result-item"><span>断面桩号数:</span><strong id="res-sec-count">0 个桩号</strong></div>
                   <div class="result-item"><span>积分方法:</span><strong id="res-sec-method">平均断面法</strong></div>
                 </div>
-
-                <div class="ew-table-note">
-                  逐桩号横断面明细（单击高亮 3D 断面，双击居中定位）
-                </div>
+                <div class="ew-table-note">逐桩号横断面明细（单击高亮 3D 断面，双击居中定位）</div>
                 <div class="ew-detail-table-wrap">
                   <table class="ew-detail-table">
-                    <thead>
-                      <tr>
-                        <th>桩号</th>
-                        <th>挖面(m²)</th>
-                        <th>填面(m²)</th>
-                        <th>段挖(m³)</th>
-                        <th>段填(m³)</th>
-                      </tr>
-                    </thead>
+                    <thead><tr><th>桩号</th><th>挖面(m²)</th><th>填面(m²)</th><th>段挖(m³)</th><th>段填(m³)</th></tr></thead>
                     <tbody id="tbody-section-stations"></tbody>
                   </table>
                 </div>
               </section>
             </div>
 
-            <!-- 子面板 4：零填挖平衡标高自动试算 -->
             <div class="ew-subpanel" data-ew-subpanel="balance" style="display: none;">
               <section class="panel-card">
                 <h3 class="card-title">场地零填挖平衡标高自动试算</h3>
-                <p class="hint-text">
-                  求解方程 <code>V填(H*) - ks·V挖(H*) = 目标净方量</code>，牛顿-二分解析求根毫秒收敛。
-                </p>
-
+                <p class="hint-text">求解方程 <code>V填(H*) - ks·V挖(H*) = 目标净方量</code>，牛顿-二分解析求根毫秒收敛。</p>
                 <div class="form-row-2">
                   <div class="form-group">
                     <label for="num-ew-bal-ratio">挖填压实系数 ks</label>
@@ -783,27 +746,19 @@
                   </div>
                   <div class="form-group">
                     <label for="num-ew-bal-target-net">目标净方量 (m³)</label>
-                    <input type="number" id="num-ew-bal-target-net" class="form-control" value="0.0" step="100" title="0=就地零平衡；正值=净外借填土；负值=净外运弃土" />
+                    <input type="number" id="num-ew-bal-target-net" class="form-control" value="0.0" step="100" />
                   </div>
                 </div>
                 <div class="form-group">
                   <label for="num-ew-bal-tol">标高收敛精度容差 (m)</label>
                   <input type="number" id="num-ew-bal-tol" class="form-control" value="0.0001" min="0.00001" max="0.1" step="0.0001" />
                 </div>
-                <label class="checkbox-row">
-                  <input type="checkbox" id="chk-ew-bal-show-plane" checked />
-                  <span>在 3D 视口显示半透明翠绿平衡标高参考面</span>
-                </label>
-
-                <button id="btn-solve-balance" class="btn btn-emerald btn-full">
-                  自动试算最优土方平衡标高
-                </button>
-
+                <label class="checkbox-row"><input type="checkbox" id="chk-ew-bal-show-plane" checked /><span>在 3D 视口显示半透明翠绿平衡标高参考面</span></label>
+                <button id="btn-solve-balance" class="btn btn-emerald btn-full">自动试算最优土方平衡标高</button>
                 <div class="balance-hero-box">
                   <span class="balance-hero-label">最优平衡设计大地标高 H*</span>
                   <strong id="res-bal-z" class="balance-hero-val">--- m</strong>
                 </div>
-
                 <div class="result-grid">
                   <div class="result-item"><span>天然挖方量:</span><strong id="res-bal-cut">0.00 m³</strong></div>
                   <div class="result-item"><span>压实填方量:</span><strong id="res-bal-fill">0.00 m³</strong></div>
@@ -812,22 +767,203 @@
                   <div class="result-item"><span>求根迭代:</span><strong id="res-bal-iter">未计算</strong></div>
                   <div class="result-item"><span>原地面高程:</span><strong id="res-bal-terrain-range">---</strong></div>
                 </div>
-
                 <div class="inline-actions" style="margin-top: 10px;">
-                  <button id="btn-apply-balance-to-grading" class="btn btn-primary btn-sm" disabled title="将试算出的最优平衡标高一键填入多级放坡“设计平台高程”">
-                    回填至放坡设计
-                  </button>
-                  <button id="btn-apply-balance-to-grid" class="btn btn-cad btn-sm" disabled title="将最优平衡标高设为方格网统一平场标高以生成逐格明细">
-                    回填至方格网法
-                  </button>
+                  <button id="btn-apply-balance-to-grading" class="btn btn-primary btn-sm" disabled>回填至放坡设计</button>
+                  <button id="btn-apply-balance-to-grid" class="btn btn-cad btn-sm" disabled>回填至方格网法</button>
                 </div>
               </section>
             </div>
           </div>
 
-          <!-- 专属任务视图 D：第三阶段成果核验与行业交付工作台 -->
+          <!-- 任务视图 D（第四阶段新增）：深化工程分析工作台（多地层剥离 / 场地水文排涝 / 三维精密量测） -->
+          <div id="inspector-task-analysis" class="inspector-task-view" style="display: none;">
+            <div class="analysis-subtabs-bar" role="tablist" aria-label="深化工程分析模块切换">
+              <button class="analysis-subtab-btn active" data-analysis-subtab="strata" role="tab">多地层剥离</button>
+              <button class="analysis-subtab-btn" data-analysis-subtab="hydrology" role="tab">水文与积水</button>
+              <button class="analysis-subtab-btn" data-analysis-subtab="measure" role="tab">3D 精密量测</button>
+            </div>
+
+            <!-- 子面板 1：多地层土石方剥离计量与工程造价核算 -->
+            <div class="analysis-subpanel" data-analysis-subpanel="strata">
+              <section class="panel-card">
+                <h3 class="card-title">多地层土石方剥离计量与预算造价</h3>
+                <p class="hint-text">
+                  自上而下严格区间交集积分，支持自由混用“地质底界 TIN”与“层厚偏移(m)”，确保各层挖方之和与总挖方 100% 闭合。
+                </p>
+                <div class="form-group">
+                  <label for="sel-strata-base-period">基准期 (原地面)</label>
+                  <select id="sel-strata-base-period" class="form-control"></select>
+                </div>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="chk-strata-uniform" />
+                  <span>按统一平场设计标高开挖核算 (忽略对比期)</span>
+                </label>
+                <div class="form-group" id="row-strata-target-period">
+                  <label for="sel-strata-target-period">对比期 (基坑底/设计收方面)</label>
+                  <select id="sel-strata-target-period" class="form-control"></select>
+                </div>
+                <div class="form-group" id="row-strata-design-z" style="display: none;">
+                  <label for="num-strata-design-z">统一平场大地标高 H (m)</label>
+                  <input type="number" id="num-strata-design-z" class="form-control" value="100.0" step="0.5" />
+                </div>
+                <div class="form-group">
+                  <label for="num-strata-step">积分微分步长 (m, 0=自动平衡精度)</label>
+                  <input type="number" id="num-strata-step" class="form-control" value="1.0" min="0" max="50" step="0.2" />
+                </div>
+
+                <div class="stages-header">
+                  <span>岩土分层配置（层厚0=无限深基岩 | 单价元/m³）</span>
+                  <div style="display: flex; gap: 4px;">
+                    <button id="btn-reset-strata-template" class="btn btn-xs" title="恢复表土/普通土/强风化/坚石模板">模板</button>
+                    <button id="btn-add-stratum-layer" class="btn btn-xs btn-cad">+ 增层</button>
+                  </div>
+                </div>
+                <div id="strata-layers-list" class="strata-layers-list"></div>
+
+                <button id="btn-calc-strata" class="btn btn-primary btn-full" style="margin-top: 8px;">
+                  执行多地层土石方剥离计量与造价核算
+                </button>
+
+                <div class="result-grid">
+                  <div class="result-item"><span>合计总挖方:</span><strong id="res-strata-cut">0.00 m³</strong></div>
+                  <div class="result-item"><span>同期总填方:</span><strong id="res-strata-fill">0.00 m³</strong></div>
+                  <div class="result-item"><span>净土方量:</span><strong id="res-strata-net">0.00 m³</strong></div>
+                  <div class="result-item"><span>核算总面积:</span><strong id="res-strata-area">0.0 m²</strong></div>
+                  <div class="result-item"><span>估算总造价:</span><strong id="res-strata-cost" style="color: #4ade80;">¥0.00</strong></div>
+                  <div class="result-item"><span>生效微分步长:</span><strong id="res-strata-step">---</strong></div>
+                </div>
+
+                <div class="ew-table-note">各岩土分层计量明细（导出 Excel 自动生成附表 5）</div>
+                <div class="ew-detail-table-wrap">
+                  <table class="ew-detail-table">
+                    <thead>
+                      <tr>
+                        <th>岩土层</th>
+                        <th>挖方(m³)</th>
+                        <th>占比</th>
+                        <th>均厚</th>
+                        <th>估算造价</th>
+                      </tr>
+                    </thead>
+                    <tbody id="tbody-strata-results"></tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+
+            <!-- 子面板 2：场地水文排水分析与落水径流追踪 -->
+            <div class="analysis-subpanel" data-analysis-subpanel="hydrology" style="display: none;">
+              <section class="panel-card">
+                <h3 class="card-title">场地水文排涝分析与积水坑检测</h3>
+                <p class="hint-text">
+                  基于 Barnes Priority-Flood 精准定位低洼积水风险盆地，叠加 D8 坡面流向场与 RK2 落水径流追踪。
+                </p>
+                <div class="form-group">
+                  <label for="sel-hydro-period">分析目标地形曲面期数</label>
+                  <select id="sel-hydro-period" class="form-control"></select>
+                </div>
+                <div class="form-row-3">
+                  <div class="form-group">
+                    <label for="num-hydro-step">网格(0=自动)</label>
+                    <input type="number" id="num-hydro-step" class="form-control" value="0.0" min="0" max="50" step="0.5" />
+                  </div>
+                  <div class="form-group">
+                    <label for="num-hydro-min-depth">水深阈(m)</label>
+                    <input type="number" id="num-hydro-min-depth" class="form-control" value="0.05" min="0.01" max="5" step="0.01" />
+                  </div>
+                  <div class="form-group">
+                    <label for="num-hydro-min-area">面积阈(m²)</label>
+                    <input type="number" id="num-hydro-min-area" class="form-control" value="2.0" min="0" max="500" step="0.5" />
+                  </div>
+                </div>
+                <div class="toggle-grid-2">
+                  <label class="checkbox-row"><input type="checkbox" id="chk-hydro-show-arrows" checked /><span>3D 坡面流向箭头</span></label>
+                  <label class="checkbox-row"><input type="checkbox" id="chk-hydro-show-ponds" checked /><span>3D 积水坑岸线</span></label>
+                </div>
+                <div class="inline-actions">
+                  <button id="btn-run-hydrology" class="btn btn-primary btn-sm">执行水文与积水分析</button>
+                  <button id="btn-clear-hydrology" class="btn btn-danger-ghost btn-sm">清除水文图层</button>
+                </div>
+
+                <div class="water-drop-box">
+                  <div class="inline-actions">
+                    <button id="btn-tool-water-drop" class="btn btn-emerald btn-sm">3D 点击落水追踪</button>
+                    <button id="btn-clear-water-drops" class="btn btn-secondary btn-sm">清除径流线</button>
+                  </div>
+                  <div id="res-water-drop-status" class="water-drop-status-text">
+                    点击“3D 点击落水追踪”后，在地形任意点左键点击即可实时追踪降雨流向
+                  </div>
+                </div>
+
+                <div class="result-grid">
+                  <div class="result-item"><span>积水风险坑:</span><strong id="res-hydro-ponds">0 处</strong></div>
+                  <div class="result-item"><span>总积水面积:</span><strong id="res-hydro-area">0.0 m²</strong></div>
+                  <div class="result-item"><span>估算蓄水量:</span><strong id="res-hydro-vol">0.0 m³</strong></div>
+                  <div class="result-item"><span>最大积水深:</span><strong id="res-hydro-maxd">0.00 m</strong></div>
+                  <div class="result-item"><span>全场平均坡度:</span><strong id="res-hydro-slope">0.0 %</strong></div>
+                  <div class="result-item"><span>平缓区占比:</span><strong id="res-hydro-flat">0.0 %</strong></div>
+                </div>
+
+                <div class="ew-table-note">低洼积水盆地清单（按蓄水量降序；单击高亮，双击居中）</div>
+                <div class="ew-detail-table-wrap">
+                  <table class="ew-detail-table">
+                    <thead>
+                      <tr>
+                        <th>编号</th>
+                        <th>最大水深</th>
+                        <th>面积(m²)</th>
+                        <th>蓄水(m³)</th>
+                      </tr>
+                    </thead>
+                    <tbody id="tbody-hydro-ponds"></tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+
+            <!-- 子面板 3：三维空间精密量测工具箱 -->
+            <div class="analysis-subpanel" data-analysis-subpanel="measure" style="display: none;">
+              <section class="panel-card">
+                <h3 class="card-title">三维空间精密量测工具箱</h3>
+                <p class="hint-text">
+                  精准量测三维空间斜距、水平距、高差与坡比 (1:m)，并支持任意凹凸区域 3D 贴地斜表面积积分（护坡/土工膜结算）。
+                </p>
+                <div class="form-group">
+                  <label for="sel-measure-period">量测贴合目标地形曲面</label>
+                  <select id="sel-measure-period" class="form-control"></select>
+                </div>
+                <div class="inline-actions" style="margin-bottom: 6px;">
+                  <button id="btn-measure-dist-start" class="btn btn-primary btn-sm">3D 多点测距/坡比</button>
+                  <button id="btn-measure-area-start" class="btn btn-cad btn-sm">3D 圈选贴地表面积</button>
+                </div>
+                <div class="inline-actions">
+                  <button id="btn-measure-from-cad" class="btn btn-emerald btn-xs">量测选中 CAD 闭合线面积</button>
+                  <button id="btn-measure-clear" class="btn btn-danger-ghost btn-xs">清除量测标绘</button>
+                </div>
+
+                <div class="measure-section-divider">空间测距与纵坡坡比</div>
+                <div class="result-grid" style="margin-top: 4px;">
+                  <div class="result-item"><span>总水平投影距:</span><strong id="res-meas-dist-2d">0.000 m</strong></div>
+                  <div class="result-item"><span>总三维空间斜距:</span><strong id="res-meas-dist-3d">0.000 m</strong></div>
+                  <div class="result-item"><span>起终点高差:</span><strong id="res-meas-dz">0.000 m</strong></div>
+                  <div class="result-item"><span>平均工程坡比:</span><strong id="res-meas-slope">---</strong></div>
+                </div>
+
+                <div class="measure-section-divider">区域 3D 贴地斜表面积与坡度统计</div>
+                <div class="result-grid" style="margin-top: 4px;">
+                  <div class="result-item"><span>水平投影面积:</span><strong id="res-meas-area-2d">0.00 m²</strong></div>
+                  <div class="result-item"><span>3D 贴地斜表面积:</span><strong id="res-meas-area-3d" style="color: #fde047;">0.00 m²</strong></div>
+                  <div class="result-item"><span>贴地空间周长:</span><strong id="res-meas-perim-3d">0.00 m</strong></div>
+                  <div class="result-item"><span>区域高程区间:</span><strong id="res-meas-zrange">---</strong></div>
+                  <div class="result-item"><span>平均 / 最大坡度:</span><strong id="res-meas-mean-slope">---</strong></div>
+                  <div class="result-item"><span>覆盖三角面数:</span><strong id="res-meas-tris">0 面</strong></div>
+                </div>
+              </section>
+            </div>
+          </div>
+
+          <!-- 任务视图 E：成果核验与行业交付工作台 -->
           <div id="inspector-task-delivery" class="inspector-task-view delivery-stack" style="display: none;">
-            <!-- 卡片 1：实时多期 2D 高程剖面对比核验 -->
             <section class="panel-card">
               <h3 class="card-title">1. 实时多期 2D 高程剖面核验</h3>
               <p class="hint-text">
@@ -846,7 +982,6 @@
               </button>
             </section>
 
-            <!-- 卡片 2：填挖高差 3D 红蓝热力图 -->
             <section class="panel-card">
               <h3 class="card-title">2. 填挖高差 3D 红蓝热力图</h3>
               <div class="form-group">
@@ -880,7 +1015,6 @@
                 <button id="btn-clear-heatmap" class="btn btn-danger-ghost btn-sm">清除热力图</button>
               </div>
 
-              <!-- 纯 GPU Uniform 0ms 动态微调区 -->
               <div class="hm-style-controls">
                 <label class="checkbox-row" style="margin-bottom: 4px;">
                   <input type="checkbox" id="chk-hm-visible" checked />
@@ -906,12 +1040,9 @@
               </div>
             </section>
 
-            <!-- 卡片 3：AutoCAD 分层 .dxf 施工图纸导出 -->
             <section class="panel-card">
               <h3 class="card-title">3. AutoCAD 分层施工图导出 (.dxf)</h3>
-              <p class="hint-text">
-                全量国家大地坐标输出，兼容 AutoCAD / 南方 CASS / 中望 CAD / Civil 3D 零告警直开。
-              </p>
+              <p class="hint-text">全量国家大地坐标输出，兼容 AutoCAD / 南方 CASS / 中望 CAD / Civil 3D 零告警直开。</p>
               <div class="form-group">
                 <label for="sel-dxf-base-tin">三角网与等高线提取源期数</label>
                 <select id="sel-dxf-base-tin" class="form-control"></select>
@@ -939,37 +1070,24 @@
                   <input type="number" id="num-dxf-text-h" class="form-control" value="0.0" min="0" max="20" step="0.1" />
                 </div>
               </div>
-              <button id="btn-export-dxf-run" class="btn btn-cad btn-full">
-                导出分层 AutoCAD 图纸 (.dxf)
-              </button>
+              <button id="btn-export-dxf-run" class="btn btn-cad btn-full">导出分层 AutoCAD 图纸 (.dxf)</button>
               <div id="lbl-export-dxf-result" class="export-result-note">
                 尚未执行 DXF 导出（支持自动集成最近一次方格网、横断面与放坡成果）
               </div>
             </section>
 
-            <!-- 卡片 4：审计级多工作表 Excel (.xlsx) 土方计算书导出 -->
             <section class="panel-card">
-              <h3 class="card-title">4. 审计级 Excel 土方计算书 (.xlsx)</h3>
+              <h3 class="card-title">4. 审计级五表 Excel 土方计算书 (.xlsx)</h3>
               <p class="hint-text">
                 原生多工作表标准工作簿，直连 C++20 内存无截断输出全量明细并自带可复核 <code>SUM(...)</code> 审计公式。
               </p>
-              <label class="checkbox-row">
-                <input type="checkbox" id="chk-xlsx-grid" checked />
-                <span>附表 2：国标方格网法全量逐格明细（含四角标高）</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="chk-xlsx-sections" checked />
-                <span>附表 3：线性工程横断面法全量逐桩号明细与累计方量</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="chk-xlsx-profile" checked />
-                <span>附表 4：当前实时多期高程剖面核验采样明细</span>
-              </label>
-              <button id="btn-export-xlsx-run" class="btn btn-emerald btn-full">
-                导出审计级 Excel 计算书 (.xlsx)
-              </button>
+              <label class="checkbox-row"><input type="checkbox" id="chk-xlsx-grid" checked /><span>附表 2：国标方格网法全量逐格明细（含四角标高）</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="chk-xlsx-sections" checked /><span>附表 3：线性工程横断面法全量逐桩号明细与累计方量</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="chk-xlsx-profile" checked /><span>附表 4：当前实时多期高程剖面核验采样明细</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="chk-xlsx-strata" checked /><span>附表 5：多地层土石方剥离计量与分项预算造价表</span></label>
+              <button id="btn-export-xlsx-run" class="btn btn-emerald btn-full">导出审计级 Excel 计算书 (.xlsx)</button>
               <div id="lbl-export-xlsx-result" class="export-result-note">
-                自动包含工作表 1《工程概况与土方汇总》（含多期台账与全部历史算量方案）
+                自动包含工作表 1《工程概况与土方汇总》（含多期台账与全部历史算量/地层方案）
               </div>
             </section>
           </div>

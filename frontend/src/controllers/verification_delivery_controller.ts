@@ -1,27 +1,11 @@
 /**
  * @file verification_delivery_controller.ts
- * @brief 第三阶段核心控制器：实时 2D 多期剖面对比窗 + 3D 填挖红蓝热力图 + AutoCAD 分层 DXF + 审计级 Excel 计算书 (v3.2.0)
+ * @brief 第三/四阶段成果核验与行业交付总控：2D 多期剖面窗 + 3D 红蓝热力图 + 分层 DXF + 五表审计 Excel 计算书 (v3.3.0)
  *
- * 企业级核验与交付闭环能力：
- *   1. 【实时 2D 多期高程剖面对比窗 (`runProfileComparison` + 高分屏 Retina Canvas)】：
- *      - 支持两种切线方式：① 在 3D 视口直接拉线剖切 (`profile-line` 工具)；② 一键沿当前选中的
- *        CAD 多段线/路线中心线执行剖切；
- *      - 同步叠加全部已加载期数（含多级放坡设计面）的高程曲线，自动对首两期重叠区填充挖方半透明红
- *        与填方半透明蓝截面积；
- *      - 鼠标在 2D 剖面画布悬停时，实时绘制十字游标、显示精确里程/大地坐标/每期高程/施工高差，并同步
- *        驱动 3D 主视口发光定位球 (`setProfileCursorMarker`)；点击剖面画布任意位置即可将 3D 相机平滑
- *        聚焦至该处，快速排查飞点、错台与边界异常。
- *   2. 【填挖高差 3D 红蓝热力图 (`handleGenerateHeatmap`)】：
- *      - 支持“两期对比”与“统一平场设计标高”双模式，自动应用当前绑定 ROI 范围线；
- *      - 计算完毕后经 `geotile://heatmap/latest` 零拷贝拉取 `GHTM` 二进制包上传 GPU，自动按抗飞点
- *        `P05/P95` 分位数设定色标满量程，并同步刷新视口左下角色标图例卡片；
- *      - 支持实时拖动色标满量程、零填挖带宽与透明度滑块，0ms GPU Uniform 即时响应。
- *   3. 【AutoCAD 分层 `.dxf` 施工图纸导出 (`handleExportDxf`)】：
- *      - 自由组合原地面三角网、首/计曲线等高线、方格网边线与角点/格心注记、零填挖线、横断面路线与
- *        2D 大样图集、放坡面及用户绘制的 CAD 矢量，全量大地坐标原子写出标准 R12 `.dxf`。
- *   4. 【审计级 `.xlsx` 多工作表土方计算书导出 (`handleExportXlsx`)】：
- *      - 一键汇总工程档案、多期测绘台账、全部已归档算量方案，并委托 Rust 宿主直接无截断提取 C++20
- *        全量方格网与横断面明细及当前实时剖面数据，生成带实时 `SUM(...)` 复核公式的原生 `.xlsx`。
+ * 第四阶段同步升级：
+ *   - `getTaskMethodLabel` 完整支持第四阶段 `'strata'`（多地层土石方剥离计量）方案归档；
+ *   - `handleExportXlsx` 支持勾选附带工作表 5《5_多地层土石方剥离计量》（含各岩土层挖方量、单价与
+ *     分项估算造价实时复核公式），并在成果提示条回显写入的多地层行数。
  */
 
 import { CadPolylineEntity, tessellateEntityToPoints } from '../cad/cad_types';
@@ -79,6 +63,8 @@ function getTaskMethodLabel(method: EarthworkTaskMethod): string {
       return '线性工程横断面法';
     case 'balance':
       return '零填挖平衡标高试算';
+    case 'strata':
+      return '多地层土石方剥离计量';
   }
 }
 
@@ -107,10 +93,6 @@ export class VerificationDeliveryController {
     this.refreshHeatmapLegendUi(null);
   }
 
-  // ============================================================================
-  // 一、顶部第 6 步 Ribbon【核验与交付】快捷入口
-  // ============================================================================
-
   private bindRibbonQuickActions(): void {
     document.getElementById('btn-ribbon-profile-draw')?.addEventListener('click', () => {
       this.ctx.setInspectorTarget({ kind: 'delivery_task' });
@@ -135,7 +117,7 @@ export class VerificationDeliveryController {
   }
 
   // ============================================================================
-  // 二、多期实时 2D 高程剖面对比窗（Canvas 绘图 + 3D 双向联动）
+  // 一、多期实时 2D 高程剖面对比窗（Canvas 绘图 + 3D 双向联动）
   // ============================================================================
 
   private bindProfileDockEvents(): void {
@@ -202,9 +184,6 @@ export class VerificationDeliveryController {
     }
   }
 
-  /**
-   * 沿当前选中的 CAD 多段线或路线中心线一键发起多期实时剖面对比
-   */
   public async handleRunProfileFromSelectedCad(): Promise<void> {
     const entities = this.hooks.getCadEntities();
     const selId = this.hooks.getSelectedCadEntityId() ?? this.ctx.activeAlignmentEntityId;
@@ -228,16 +207,12 @@ export class VerificationDeliveryController {
     await this.runProfileComparison(pts);
   }
 
-  /**
-   * 沿指定局部坐标折线执行全工程多期并发剖面采样，并在 2D 浮窗与 3D 视口同步展示
-   */
   public async runProfileComparison(polyline: Array<[number, number, number]>): Promise<void> {
     if (polyline.length < 2) {
       this.ctx.setStatus('剖面切线至少需要 2 个顶点');
       return;
     }
 
-    // 收集所有已加载有效三角网的测绘期数（按导入顺序），并附带已生成的放坡设计面
     const slotIds: SlotId[] = [];
     const metaList: ProfileSeriesMetaDisplay[] = [];
 
@@ -297,7 +272,6 @@ export class VerificationDeliveryController {
     const dock = document.getElementById('profile-compare-dock');
     if (dock) dock.style.display = 'flex';
 
-    // 更新顶部统计徽标
     const statsEl = document.getElementById('profile-dock-stats');
     if (statsEl) {
       const s = result.summary;
@@ -311,7 +285,6 @@ export class VerificationDeliveryController {
       }
     }
 
-    // 渲染多期图例胶囊
     const legendEl = document.getElementById('profile-dock-legend');
     if (legendEl) {
       legendEl.innerHTML = '';
@@ -324,7 +297,6 @@ export class VerificationDeliveryController {
       }
     }
 
-    // 等待布局稳定后按设备 DPR 渲染高清 Canvas
     window.requestAnimationFrame(() => this.renderProfileCanvas());
   }
 
@@ -346,7 +318,6 @@ export class VerificationDeliveryController {
     g.save();
     g.scale(dpr, dpr);
 
-    // 1. 计算全体有效高程极值并上下各留 8% 视觉边距
     let minZ = Number.POSITIVE_INFINITY;
     let maxZ = Number.NEGATIVE_INFINITY;
     for (const s of result.series) {
@@ -378,7 +349,6 @@ export class VerificationDeliveryController {
     const mapX = (dist: number): number => padLeft + (dist / maxDist) * plotW;
     const mapY = (gz: number): number => padTop + (1.0 - (gz - minZ) / (maxZ - minZ)) * plotH;
 
-    // 2. 绘制深色工程网格背景与坐标标尺
     g.fillStyle = '#0c131e';
     g.fillRect(0, 0, cssW, cssH);
 
@@ -415,27 +385,19 @@ export class VerificationDeliveryController {
       g.fillText(`${dVal.toFixed(1)}m`, x, padTop + plotH + 5);
     }
 
-    // 坐标外框
     g.strokeStyle = 'rgba(56, 189, 248, 0.35)';
     g.strokeRect(padLeft, padTop, plotW, plotH);
 
-    // 3. 若包含 2 期及以上数据，对首两期之间的挖方区(半透明红)与填方区(半透明蓝)进行截面填充
     if (result.series.length >= 2) {
       const z0Arr = result.series[0].globalZ;
       const z1Arr = result.series[1].globalZ;
       const dists = result.distancesM;
       for (let i = 1; i < dists.length; ++i) {
-        const a0 = z0Arr[i - 1];
-        const a1 = z1Arr[i - 1];
-        const b0 = z0Arr[i];
-        const b1 = z1Arr[i];
+        const a0 = z0Arr[i - 1], a1 = z1Arr[i - 1], b0 = z0Arr[i], b1 = z1Arr[i];
         if (a0 === null || a1 === null || b0 === null || b1 === null) continue;
-
-        const xA = mapX(dists[i - 1]);
-        const xB = mapX(dists[i]);
+        const xA = mapX(dists[i - 1]), xB = mapX(dists[i]);
         const dhAvg = 0.5 * (a1 - a0 + (b1 - b0));
-        g.fillStyle =
-          dhAvg >= 0 ? 'rgba(56, 189, 248, 0.24)' : 'rgba(248, 113, 113, 0.28)';
+        g.fillStyle = dhAvg >= 0 ? 'rgba(56, 189, 248, 0.24)' : 'rgba(248, 113, 113, 0.28)';
         g.beginPath();
         g.moveTo(xA, mapY(a0));
         g.lineTo(xB, mapY(b0));
@@ -446,7 +408,6 @@ export class VerificationDeliveryController {
       }
     }
 
-    // 4. 逐期绘制高对比实测/设计高程折线
     for (const s of result.series) {
       const meta = this.findSeriesMeta(s.slotId);
       g.strokeStyle = meta.colorHex;
@@ -471,7 +432,6 @@ export class VerificationDeliveryController {
       g.stroke();
     }
 
-    // 5. 若鼠标悬停，绘制垂直高亮十字游标及各期实测交点圆点
     if (
       this.profileHoverIndex !== null &&
       this.profileHoverIndex >= 0 &&
@@ -511,11 +471,9 @@ export class VerificationDeliveryController {
     if (!result || !lay || result.distancesM.length < 2) return;
 
     const rect = canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const frac = Math.max(0, Math.min(1, (x - lay.padLeft) / lay.plotW));
+    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left - lay.padLeft) / lay.plotW));
     const targetDist = frac * lay.maxDist;
 
-    // 二分查找最邻近里程采样点索引
     const dists = result.distancesM;
     let lo = 0;
     let hi = dists.length - 1;
@@ -532,7 +490,6 @@ export class VerificationDeliveryController {
     this.profileHoverIndex = bestIdx;
     this.renderProfileCanvas();
 
-    // 同步更新 3D 主视口发光定位球与 2D 顶部精准读数条
     const pt = result.planPoints[bestIdx];
     const rtc = this.ctx.masterRtcOrigin ?? [0, 0, 0];
     if (pt) {
@@ -579,7 +536,7 @@ export class VerificationDeliveryController {
   }
 
   // ============================================================================
-  // 三、填挖高差 3D 红蓝热力图生成与动态色标调节
+  // 二、填挖高差 3D 红蓝热力图生成与动态色标调节
   // ============================================================================
 
   private bindHeatmapEvents(): void {
@@ -676,7 +633,6 @@ export class VerificationDeliveryController {
       );
       const packet = await this.ctx.bridge.fetchLastHeatmapBinary();
 
-      // 按抗飞点 P05 / P95 分位数自动推荐最佳视觉对称色标满量程
       const autoScale = Math.max(
         0.5,
         Math.min(
@@ -739,7 +695,7 @@ export class VerificationDeliveryController {
   }
 
   // ============================================================================
-  // 四、AutoCAD 分层 `.dxf` 施工图纸导出
+  // 三、AutoCAD 分层 `.dxf` 施工图纸导出与审计级五表 `.xlsx` 计算书导出
   // ============================================================================
 
   private bindDxfExportEvents(): void {
@@ -784,12 +740,7 @@ export class VerificationDeliveryController {
         if (!ent.visible || ent.vertices.length === 0) continue;
         if (ent.kind === 'POINT') {
           const v = ent.vertices[0];
-          cadInputs.push({
-            kind: 0,
-            closed: false,
-            name: ent.name,
-            localPoints: [[v.x, v.y, v.z]],
-          });
+          cadInputs.push({ kind: 0, closed: false, name: ent.name, localPoints: [[v.x, v.y, v.z]] });
         } else {
           const pts = tessellateEntityToPoints(ent, 1.0, false);
           if (pts.length >= 2) {
@@ -831,10 +782,6 @@ export class VerificationDeliveryController {
     }
   }
 
-  // ============================================================================
-  // 五、审计级 `.xlsx` 多工作表土方工程计算书导出
-  // ============================================================================
-
   private bindXlsxExportEvents(): void {
     document.getElementById('btn-export-xlsx-run')?.addEventListener('click', () => {
       void this.handleExportXlsx();
@@ -858,6 +805,7 @@ export class VerificationDeliveryController {
     const includeGrid = this.readChk('chk-xlsx-grid', true);
     const includeSection = this.readChk('chk-xlsx-sections', true);
     const includeProfile = this.readChk('chk-xlsx-profile', true);
+    const includeStrata = this.readChk('chk-xlsx-strata', true);
 
     let profileSheet: ExcelProfileSheet | null = null;
     if (includeProfile && this.ctx.lastProfileResult && this.ctx.lastProfileResult.distancesM.length > 0) {
@@ -902,6 +850,7 @@ export class VerificationDeliveryController {
       })),
       includeGridSheet: includeGrid,
       includeSectionSheet: includeSection,
+      includeStrataSheet: includeStrata,
       profileSheet,
     };
 
@@ -912,7 +861,8 @@ export class VerificationDeliveryController {
       this.setText(
         'lbl-export-xlsx-result',
         `已导出 ${extractShortFileName(savePath)} (${(res.bytesWritten / 1024).toFixed(1)} KB) | ` +
-          `共 ${res.sheetCount} 张工作表 (方格 ${res.gridRowsWritten} 行 / 断面 ${res.sectionRowsWritten} 行 / 剖面 ${res.profileRowsWritten} 行)`
+          `共 ${res.sheetCount} 张工作表 (方格 ${res.gridRowsWritten} / 断面 ${res.sectionRowsWritten} / ` +
+          `剖面 ${res.profileRowsWritten} / 地层 ${res.strataRowsWritten} 行)`
       );
       this.ctx.setStatus(
         `审计级 Excel 计算书导出成功 (${(res.elapsedSeconds * 1000).toFixed(1)} ms) — 共 ${res.sheetCount} 张工作表，已内置 SUM 审计公式`
@@ -922,15 +872,12 @@ export class VerificationDeliveryController {
         savePath,
         includeGrid,
         includeSection,
+        includeStrata,
       });
     } finally {
       this.isExportBusy = false;
     }
   }
-
-  // ============================================================================
-  // 六、内部安全 DOM 读写与转义辅助工具
-  // ============================================================================
 
   private readNum(id: string, fallback: number): number {
     const el = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;

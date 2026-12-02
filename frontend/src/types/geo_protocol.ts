@@ -1,16 +1,15 @@
 /**
  * @file geo_protocol.ts
- * @brief 空间几何内核前后端二进制通信协议、四大土方算量与第三阶段核验交付数据结构 (v2.7.0)
+ * @brief 空间几何内核前后端二进制通信协议、四大土方算量、核验交付与第四阶段深化分析数据结构 (v2.8.0)
  *
- * 严格逐字节对齐 C++20 端 `include/geo_kernel/geo_kernel_c_api.h` (v2.7.0) 与 Rust `kernel_ffi.rs` / `xlsx_exporter.rs`：
- *   1. GPU 瓦片二进制包协议 (`GEOT`, Magic = 0x544F4547)：
- *      - `GpuTilePacketHeader`: 固定 96 字节紧凑小端序包头
- *      - `GpuPointVertex`:      固定 16 字节 (`float32 x, y, z + uint16 code_id + uint16 flags`)
- *      - `GpuMeshVertex`:       固定 28 字节 (`float32 x, y, z, nx, ny, nz + uint16 code_id + uint16 flags`)
- *   2. 3D 填挖高差热力网格二进制协议 (`GHTM`, Magic = 0x4D544847)：
- *      - 固定 16 字节小端序包头 (`magic, vertexCount, indexCount, version`)
- *      - 紧随其后零拷贝映射 `positions: Float32Array(v*3)`、`deltaZ: Float32Array(v)` 与 `indices: Uint32Array(i)`
- *   3. 全部 JSON DTO 字段名均严格对应 Rust `#[serde(rename_all = "camelCase")]` 规则，杜绝反序列化失配。
+ * 严格逐字节对齐 C++20 端 `include/geo_kernel/geo_kernel_c_api.h` (v2.8.0) 与 Rust `kernel_ffi_types.rs` / `xlsx_exporter.rs`：
+ *   1. GPU 瓦片二进制包协议 (`GEOT`, Magic = 0x544F4547)：96 字节包头 + 点云/三角网紧排缓冲；
+ *   2. 3D 填挖高差热力网格二进制协议 (`GHTM`, Magic = 0x4D544847)：16 字节包头 + 零拷贝顶点/高差/索引视图；
+ *   3. 第四阶段全量深化分析契约（字段命名严格匹配 Rust `serde(rename_all = "camelCase")`）：
+ *      - AutoCAD `.dxf` 双向无损导入 (`DxfImportParams` / `DxfImportResult`)；
+ *      - 多地层土石方分层剥离计量与工程造价核算 (`StratumLayerInput` / `StrataEarthworkResult`)；
+ *      - 场地水文坡面流向、Priority-Flood 积水坑检测与 RK2 落水径流追踪 (`HydrologyAnalysisResult` / `WaterDropTraceResult`)；
+ *      - 三维多边形贴地斜表面积精密量测 (`SurfaceMeasureSummary`)。
  */
 
 export const GPU_PACKET_MAGIC = 0x544f4547; // 小端序 ASCII "GEOT"
@@ -21,14 +20,8 @@ export const GPU_MESH_VERTEX_STRIDE = 28;
 export const HEATMAP_BINARY_MAGIC = 0x4d544847; // 小端序 ASCII "GHTM"
 export const HEATMAP_BINARY_HEADER_BYTES = 16;
 
-/**
- * 工程槽位编号类型（支持 0、1 及动态分配的 10、11、12……任意期数）
- */
 export type SlotId = number;
 
-/**
- * 地形模型预定义槽位常量（与 C ABI GeoSurfaceSlot 严格对齐）
- */
 export enum SurfaceSlot {
   Period1Original = 0,
   Period2Target = 1,
@@ -88,9 +81,6 @@ export interface DecodedTinMeshPacket {
   indices: Uint32Array;
 }
 
-/**
- * 解码后的 3D 填挖高差热力网格 GPU 零拷贝视图（可直接绑定至 THREE.BufferAttribute）
- */
 export interface DecodedHeatmapMeshPacket {
   vertexCount: number;
   indexCount: number;
@@ -100,9 +90,6 @@ export interface DecodedHeatmapMeshPacket {
   indices: Uint32Array;
 }
 
-/**
- * 解析 96 字节紧凑二进制包头并校验魔数与缓冲区边界
- */
 export function parseGpuTileHeader(buffer: ArrayBuffer): ParsedGpuTileHeader {
   if (buffer.byteLength < GPU_PACKET_HEADER_BYTES) {
     throw new Error(
@@ -146,9 +133,6 @@ export function parseGpuTileHeader(buffer: ArrayBuffer): ParsedGpuTileHeader {
   };
 }
 
-/**
- * 零拷贝解析点云八叉树节点 GPU 数据包
- */
 export function decodePointCloudPacket(buffer: ArrayBuffer): DecodedPointCloudPacket {
   const header = parseGpuTileHeader(buffer);
   const vertexBytes = header.vertexCount * GPU_POINT_VERTEX_STRIDE;
@@ -171,9 +155,6 @@ export function decodePointCloudPacket(buffer: ArrayBuffer): DecodedPointCloudPa
   };
 }
 
-/**
- * 零拷贝解析三角网空间瓦片 GPU 网格数据包
- */
 export function decodeTinMeshPacket(buffer: ArrayBuffer): DecodedTinMeshPacket {
   const header = parseGpuTileHeader(buffer);
   const vertexBytes = header.vertexCount * GPU_MESH_VERTEX_STRIDE;
@@ -207,9 +188,6 @@ export function decodeTinMeshPacket(buffer: ArrayBuffer): DecodedTinMeshPacket {
   };
 }
 
-/**
- * 零拷贝解析 `GHTM` 3D 填挖高差热力网格二进制数据包（严格校验魔数、边界与三角形索引完整性）
- */
 export function decodeHeatmapBinaryPacket(buffer: ArrayBuffer): DecodedHeatmapMeshPacket {
   if (buffer.byteLength < HEATMAP_BINARY_HEADER_BYTES) {
     throw new Error(
@@ -226,7 +204,6 @@ export function decodeHeatmapBinaryPacket(buffer: ArrayBuffer): DecodedHeatmapMe
   const vertexCount = view.getUint32(4, true);
   const indexCount = view.getUint32(8, true);
   const version = view.getUint32(12, true);
-
   if (indexCount % 3 !== 0) {
     throw new Error(`3D 热力图索引数量非 3 的整数倍 (indexCount=${indexCount})`);
   }
@@ -235,7 +212,6 @@ export function decodeHeatmapBinaryPacket(buffer: ArrayBuffer): DecodedHeatmapMe
   const dzBytes = vertexCount * 4;
   const idxBytes = indexCount * 4;
   const expectedTotal = HEATMAP_BINARY_HEADER_BYTES + posBytes + dzBytes + idxBytes;
-
   if (buffer.byteLength < expectedTotal) {
     throw new Error(
       `3D 热力图二进制数据包被截断: 期望 ${expectedTotal} 字节, 实际仅收到 ${buffer.byteLength} 字节`
@@ -246,24 +222,16 @@ export function decodeHeatmapBinaryPacket(buffer: ArrayBuffer): DecodedHeatmapMe
   const dzOffset = posOffset + posBytes;
   const idxOffset = dzOffset + dzBytes;
 
-  // 使用 slice 拷贝独立对齐的 ArrayBuffer，确保不同平台 WebGL 驱动 100% 稳定上传
-  const positions = new Float32Array(buffer.slice(posOffset, dzOffset));
-  const deltaZ = new Float32Array(buffer.slice(dzOffset, idxOffset));
-  const indices = new Uint32Array(buffer.slice(idxOffset, idxOffset + idxBytes));
-
   return {
     vertexCount,
     indexCount,
     version,
-    positions,
-    deltaZ,
-    indices,
+    positions: new Float32Array(buffer.slice(posOffset, dzOffset)),
+    deltaZ: new Float32Array(buffer.slice(dzOffset, idxOffset)),
+    indices: new Uint32Array(buffer.slice(idxOffset, idxOffset + idxBytes)),
   };
 }
 
-/**
- * 将工程里程数值（米）格式化为国内公路/水利标准桩号文本（如 125.5 -> "K0+125.50"）
- */
 export function formatMileageStation(mileageM: number): string {
   if (!Number.isFinite(mileageM)) return 'K0+000.00';
   const sign = mileageM < 0 ? '-' : '';
@@ -276,7 +244,7 @@ export function formatMileageStation(mileageM: number): string {
 }
 
 // ==============================================================================
-// 一、点云、SJW 三角网与基础交互摘要契约
+// 一、基础点云、SJW 三角网与交互摘要契约
 // ==============================================================================
 
 export interface DatSummary {
@@ -365,7 +333,7 @@ export interface RayHitResult {
 }
 
 // ==============================================================================
-// 二、四大工程土方算量与多级放坡契约
+// 二、四大土方算量与多级放坡契约
 // ==============================================================================
 
 export interface EarthworkSummary {
@@ -551,12 +519,9 @@ export interface GradingSummary {
 }
 
 // ==============================================================================
-// 三、第三阶段核验分析与行业交付契约（实时剖面 / 3D 热力图 / DXF / Excel）
+// 三、第三阶段：核验分析与行业交付契约
 // ==============================================================================
 
-/**
- * 多期实时高程剖面对比采样配置参数
- */
 export interface ProfileSampleParams {
   sampleStepM: number;
   includePolylineVertices: boolean;
@@ -564,9 +529,6 @@ export interface ProfileSampleParams {
   threadCount?: number;
 }
 
-/**
- * 多期实时高程剖面对比统计摘要
- */
 export interface ProfileSummary {
   totalLengthM: number;
   effectiveSampleStepM: number;
@@ -580,9 +542,6 @@ export interface ProfileSummary {
   elapsedSeconds: number;
 }
 
-/**
- * 单期曲面沿剖面线的高程序列（越界无数据处严格为 null）
- */
 export interface ProfileSeriesRecord {
   slotId: SlotId;
   validCount: number;
@@ -592,9 +551,6 @@ export interface ProfileSeriesRecord {
   globalZ: Array<number | null>;
 }
 
-/**
- * 多期实时高程剖面完整返回载荷
- */
 export interface MultiPeriodProfileResult {
   summary: ProfileSummary;
   distancesM: number[];
@@ -602,9 +558,6 @@ export interface MultiPeriodProfileResult {
   series: ProfileSeriesRecord[];
 }
 
-/**
- * 填挖高差 3D 红蓝热力网格生成参数
- */
 export interface HeatmapParams {
   gridStepM: number;
   maxGridCells?: number;
@@ -615,9 +568,6 @@ export interface HeatmapParams {
   threadCount?: number;
 }
 
-/**
- * 填挖高差 3D 红蓝热力网格统计摘要（字段名严格对齐 Rust serde camelCase）
- */
 export interface HeatmapSummary {
   vertexCount: number;
   triangleCount: number;
@@ -635,19 +585,13 @@ export interface HeatmapSummary {
   elapsedSeconds: number;
 }
 
-/**
- * 透传至 AutoCAD 分层 DXF 导出器的用户 CAD 矢量描述项
- */
 export interface DxfCadEntityInput {
-  kind: 0 | 1 | 2; // 0 = POINT, 1 = PLINE, 2 = 3DPOLY
+  kind: 0 | 1 | 2;
   closed: boolean;
   name: string;
   localPoints: Array<[number, number, number]>;
 }
 
-/**
- * 分层 AutoCAD DXF 施工图纸导出参数（`exportTin3dface` 严格对应 Rust `export_tin_3dface`）
- */
 export interface DxfExportParams {
   exportTin3dface: boolean;
   exportContours: boolean;
@@ -661,9 +605,6 @@ export interface DxfExportParams {
   textHeightM: number;
 }
 
-/**
- * 分层 AutoCAD DXF 导出统计摘要
- */
 export interface DxfExportSummary {
   totalEntitiesWritten: number;
   tinFacesWritten: number;
@@ -675,9 +616,6 @@ export interface DxfExportSummary {
   elapsedSeconds: number;
 }
 
-/**
- * 审计级 `.xlsx` 土方工程计算书导出请求载荷
- */
 export interface ExcelPeriodSummary {
   name: string;
   sourceFormat: string;
@@ -723,23 +661,201 @@ export interface ExcelExportRequest {
   tasks: ExcelEarthworkTask[];
   includeGridSheet: boolean;
   includeSectionSheet: boolean;
+  includeStrataSheet: boolean;
   profileSheet?: ExcelProfileSheet | null;
 }
 
-/**
- * 审计级 `.xlsx` 导出结果统计摘要
- */
 export interface ExcelExportSummary {
   sheetCount: number;
   gridRowsWritten: number;
   sectionRowsWritten: number;
   profileRowsWritten: number;
+  strataRowsWritten: number;
   bytesWritten: number;
   elapsedSeconds: number;
 }
 
 // ==============================================================================
-// 四、多期数据管理元数据与调色板
+// 四、第四阶段：DXF 双向导入、多地层剥离计量、水文排水与 3D 表面积精密量测契约
+// ==============================================================================
+
+export interface DxfImportParams {
+  arcTessellateStepM: number;
+  importPoints: boolean;
+  importPolylines: boolean;
+  layerFilter: string;
+  maxEntities?: number;
+}
+
+export interface DxfImportedVertex {
+  x: number;
+  y: number;
+  z: number;
+  bulge: number;
+}
+
+export interface DxfImportedEntityRecord {
+  kind: 0 | 1 | 2;
+  closed: boolean;
+  constantLocalZ: number;
+  layerName: string;
+  displayName: string;
+  vertices: DxfImportedVertex[];
+}
+
+export interface DxfImportSummary {
+  fileBytes: number;
+  totalEntities: number;
+  totalVertices: number;
+  pointCount: number;
+  plineCount: number;
+  poly3dCount: number;
+  skippedEntities: number;
+  truncatedByLimit: boolean;
+  rtcOrigin: [number, number, number];
+  localMin: [number, number, number];
+  localMax: [number, number, number];
+  elapsedSeconds: number;
+}
+
+export interface DxfImportResult {
+  summary: DxfImportSummary;
+  entities: DxfImportedEntityRecord[];
+}
+
+export interface StratumLayerInput {
+  name: string;
+  bottomTinSlot: number; // < 0 表示按厚度偏移定义，>= 0 表示绑定该槽位地质底界面 TIN
+  thicknessM: number; // > 0 固定厚度（米），<= 0 表示无限深底层基岩
+  unitPriceCny: number; // 综合挖运单价（元/m³）
+}
+
+export interface StrataEarthworkParams {
+  gridStepM: number;
+  useUniformDesignElevation: boolean;
+  designElevationLocalZ: number;
+  threadCount?: number;
+}
+
+export interface StratumLayerRecord {
+  layerIndex: number;
+  name: string;
+  cutVolumeM3: number;
+  cutAreaM2: number;
+  avgCutThicknessM: number;
+  maxCutThicknessM: number;
+  volumeRatioPct: number;
+  unitPriceCny: number;
+  estimatedCostCny: number;
+}
+
+export interface StrataEarthworkSummary {
+  totalCutVolumeM3: number;
+  totalFillVolumeM3: number;
+  totalNetVolumeM3: number;
+  totalOverlapAreaM2: number;
+  totalEstimatedCostCny: number;
+  effectiveGridStepM: number;
+  sampledCells: number;
+  layerCount: number;
+  elapsedSeconds: number;
+}
+
+export interface StrataEarthworkResult {
+  summary: StrataEarthworkSummary;
+  layers: StratumLayerRecord[];
+}
+
+export interface HydrologyParams {
+  gridStepM: number;
+  maxGridCells?: number;
+  minPondDepthM: number;
+  minPondAreaM2: number;
+  maxFlowArrows?: number;
+  threadCount?: number;
+}
+
+export interface PondingBasinSummary {
+  basinId: number;
+  lowestLocalPos: [number, number, number];
+  centroidLocalPos: [number, number, number];
+  spillElevationLocalZ: number;
+  maxDepthM: number;
+  avgDepthM: number;
+  areaM2: number;
+  storageVolumeM3: number;
+  cellCount: number;
+}
+
+export interface FlowArrowSegment {
+  startXyz: [number, number, number];
+  endXyz: [number, number, number];
+  slopePct: number;
+  flowAccumCells: number;
+}
+
+export interface HydrologySummary {
+  gridCols: number;
+  gridRows: number;
+  effectiveGridStepM: number;
+  validCellCount: number;
+  pondingBasinCount: number;
+  flowArrowCount: number;
+  pondOutlineSegmentCount: number;
+  totalPondingAreaM2: number;
+  totalPondingVolumeM3: number;
+  maxPondingDepthM: number;
+  meanSlopePct: number;
+  flatAreaRatioPct: number;
+  elapsedSeconds: number;
+}
+
+export interface HydrologyAnalysisResult {
+  summary: HydrologySummary;
+  ponds: PondingBasinSummary[];
+  flowArrows: FlowArrowSegment[];
+  pondOutlines: Array<[number, number, number, number, number, number]>;
+}
+
+export interface WaterDropParams {
+  stepLengthM: number;
+  maxSteps?: number;
+  minSlopeRatio?: number;
+}
+
+export interface WaterDropSummary {
+  pointCount: number;
+  totalLength2dM: number;
+  totalLength3dM: number;
+  totalDropM: number;
+  avgSlopePct: number;
+  maxSlopePct: number;
+  terminatedAtSink: boolean;
+  terminatedAtBoundary: boolean;
+  elapsedSeconds: number;
+}
+
+export interface WaterDropTraceResult {
+  summary: WaterDropSummary;
+  pathPoints: Array<[number, number, number]>;
+}
+
+export interface SurfaceMeasureSummary {
+  area2dM2: number;
+  surfaceArea3dM2: number;
+  perimeter2dM: number;
+  perimeter3dM: number;
+  minGlobalZM: number;
+  maxGlobalZM: number;
+  meanGlobalZM: number;
+  meanSlopeDeg: number;
+  maxSlopeDeg: number;
+  coveredTriangles: number;
+  elapsedSeconds: number;
+}
+
+// ==============================================================================
+// 五、多期数据管理元数据与调色板
 // ==============================================================================
 
 export type PeriodSourceFormat = 'dat' | 'sjw';

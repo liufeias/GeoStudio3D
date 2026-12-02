@@ -1,19 +1,11 @@
 /**
  * @file geo_viewport.ts
- * @brief Z-up 多期测绘三维交互主视口（统一 AutoCAD 导航 + 四大算量 + 3D 填挖红蓝热力图与剖面联动引擎 v3.2.0）
+ * @brief Z-up 多期测绘三维交互主视口（AutoCAD 导航 + 四大算量 + 热力图/剖面 + 第四阶段水文/量测模块化集成 v3.3.0）
  *
- * 第三阶段核心三维可视化能力升级：
- *   1. 【GPU 着色器驱动的 3D 填挖高差红蓝热力图 (`setCutFillHeatmapMesh` / `updateCutFillHeatmapStyle`)】：
- *      - 接收经 `geotile://heatmap/latest` 零拷贝传输的 `GHTM` 二进制包，将 `position` 与 `aDeltaZ`
- *        一次性上传至 GPU；
- *      - 采用定制 GLSL 着色器实时按高差着色：挖方区（浅橙红→猩红→深crimson）、平衡带宽内（柔和翠绿）、
- *        填方区（浅天蓝→皇家蓝→深靛蓝），并叠加轻柔的高差等值参考线，极大提升工程异常区域判读效率；
- *      - 拖动色标满量程、零填挖带宽或透明度滑块时，纯 Shader Uniform 0ms 即时响应、零显存重传。
- *   2. 【3D 剖面切线叠加与 2D 剖面窗悬停联动定位球 (`updateProfileLineOverlay` / `setProfileCursorMarker`)】：
- *      - 在三维视口以高亮品红折线及起终点球体标记当前剖面切线；
- *      - 当工程师在 2D 剖面对比窗滑动鼠标核查异常高差或飞点时，三维视口同步以屏幕恒定尺寸的发光球体
- *        精准追踪对应三维坐标，真正实现 2D/3D 双视口毫秒级联动质检。
- *   3. 【完整保留第一、二阶段全套渲染通道、AutoCAD 导航规范与方格网/横断面/平衡平面叠加】。
+ * 模块化重构说明：
+ *   - 第四阶段新增的水文坡面流向场、低洼积水坑轮廓、RK2 落水径流曲线及三维精密量测标绘全部委托给
+ *     独立子模块 `HydrologyMeasureOverlayManager` (`hydrology_measure_overlay.ts`)，主视口仅暴露精炼
+ *     委托方法并在工程清场与销毁时统一回收显存，确保代码结构清晰、零显存泄漏。
  */
 
 import * as THREE from 'three';
@@ -30,7 +22,9 @@ import {
 } from '../cad/cad_types';
 import {
   DecodedHeatmapMeshPacket,
+  FlowArrowSegment,
   GridCellDetail,
+  PondingBasinSummary,
   RayHitResult,
   SectionStationRecord,
   SlotId,
@@ -46,6 +40,10 @@ import {
   TinRenderMode,
   createTerrainTinMaterial,
 } from '../shaders/terrain_tin_shader';
+import {
+  HydrologyMeasureOverlayManager,
+  WaterDropRenderPath,
+} from './hydrology_measure_overlay';
 import { OctreeLodManager } from './octree_lod_manager';
 import { TinTileManager } from './tin_tile_manager';
 
@@ -66,9 +64,6 @@ export interface ViewportStatsSummary {
   cachedTiles: number;
 }
 
-/**
- * 彻底释放 Three.js Group 内全部子对象的几何体与材质 GPU 显存资源
- */
 function clearThreeGroupResources(group: THREE.Group): void {
   while (group.children.length > 0) {
     const child = group.children[group.children.length - 1];
@@ -89,9 +84,6 @@ function clearThreeGroupResources(group: THREE.Group): void {
   }
 }
 
-/**
- * 创建填挖高差 3D 红蓝热力图定制 GLSL 着色器材质（纯 Uniform 动态调节色标/带宽/透明度，零 CPU 重算）
- */
 function createCutFillHeatmapMaterial(
   maxAbsScaleM: number,
   zeroBandM: number,
@@ -123,7 +115,6 @@ function createCutFillHeatmapMaterial(
         float absDz = abs(dz);
         float maxRange = max(uMaxAbsScale, uZeroBand + 0.1);
 
-        // 平衡零填挖区：柔和翠绿；挖方区：浅橙红 -> 猩红 -> 深暗红；填方区：浅天蓝 -> 皇家蓝 -> 深靛蓝
         vec3 colZero = vec3(0.16, 0.78, 0.48);
         vec3 colCutLow = vec3(0.99, 0.65, 0.35);
         vec3 colCutMid = vec3(0.94, 0.27, 0.27);
@@ -147,7 +138,6 @@ function createCutFillHeatmapMaterial(
           }
         }
 
-        // 叠加柔和的高差分级等值暗纹（每 1/5 色标步距一条微细参考线）
         float stepVal = max(0.25, maxRange * 0.2);
         float frac = abs(fract(dz / stepVal + 0.5) - 0.5);
         float bandLine = 1.0 - smoothstep(0.0, 0.025, frac);
@@ -173,28 +163,23 @@ export class GeoViewport3D {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly controls: OrbitControls;
 
-  // 双通道场景与高程夸张世界容器
   private readonly pointCloudScene: THREE.Scene;
   private readonly pointWorldGroup: THREE.Group;
   private readonly meshOverlayScene: THREE.Scene;
   private readonly terrainWorldGroup: THREE.Group;
 
-  // 三维工程基准参考网格与坐标轴
   private readonly referenceHelperGroup: THREE.Group;
   private referenceGridObj: THREE.GridHelper | null = null;
   private referenceAxesObj: THREE.AxesHelper | null = null;
 
-  // EDL 离屏渲染目标与全屏深度合成 Quad
   private edlRenderTarget: THREE.WebGLRenderTarget;
   private readonly edlQuadScene: THREE.Scene;
   private readonly edlQuadCamera: THREE.OrthographicCamera;
   private readonly edlMaterial: THREE.ShaderMaterial;
 
-  // 任意期数动态点云八叉树管理器池 & 全量三角网管理器池
   private readonly octreeManagers = new Map<SlotId, OctreeLodManager>();
   private readonly tinManagers = new Map<SlotId, TinTileManager>();
 
-  // 全局渲染与独立显示通道状态
   private globalMinZ = -20.0;
   private globalMaxZ = 120.0;
   private globalRtcZ = 0.0;
@@ -216,14 +201,12 @@ export class GeoViewport3D {
   private lastFocusMin: [number, number, number] = [-100, -100, -10];
   private lastFocusMax: [number, number, number] = [100, 100, 30];
 
-  // 常规交互矢量叠加组与光标拾取球体
   private readonly vectorOverlayGroup: THREE.Group;
   private draftLineObj: THREE.Line | null = null;
   private daylightLineObj: THREE.Line | null = null;
   private gradingBaseLineObj: THREE.Line | null = null;
   private cursorMarkerObj: THREE.Mesh;
 
-  // AutoCAD 矢量实体层、实时橡皮筋层、选中三角形高亮层、整网高亮框、捕捉框与焦点球
   private readonly cadEntitiesGroup: THREE.Group;
   private readonly cadPreviewGroup: THREE.Group;
   private readonly selectedTrianglesGroup: THREE.Group;
@@ -231,20 +214,20 @@ export class GeoViewport3D {
   private readonly cadSnapMarkerObj: THREE.LineLoop;
   private readonly cadFocusVertexObj: THREE.Mesh;
 
-  // 第二阶段：方格网法、横断面法（含单桩高亮）与平衡标高三维参考平面叠加组
   private readonly gridEarthworkOverlayGroup: THREE.Group;
   private readonly sectionEarthworkOverlayGroup: THREE.Group;
   private readonly sectionHighlightGroup: THREE.Group;
   private readonly balancePlaneOverlayGroup: THREE.Group;
 
-  // 第三阶段：填挖高差 3D 红蓝热力网格层、3D 实时剖面切线层与 2D/3D 联动定位球
   private readonly cutFillHeatmapGroup: THREE.Group;
   private heatmapShaderMat: THREE.ShaderMaterial | null = null;
   private readonly profileLineOverlayGroup: THREE.Group;
   private readonly profileCursorMarkerObj: THREE.Mesh;
   private profileCursorWorldPos: [number, number, number] | null = null;
 
-  // AutoCAD 命令交互态标志
+  // 第四阶段专属子模块：水文坡面流向 / 积水坑 / 落水径流 / 精密量测叠加管理器
+  private readonly hydroMeasureOverlay: HydrologyMeasureOverlayManager;
+
   private cadDrawingActive = false;
   private cadSelectionCommandActive = false;
   private idlePickfirstBoxEnabled = true;
@@ -254,14 +237,12 @@ export class GeoViewport3D {
   private cadSnapWorldPos: [number, number, number] | null = null;
   private cadFocusWorldPos: [number, number, number] | null = null;
 
-  // AutoCAD 窗选/窗交拉框状态
   private isPointerDownLeft = false;
   private pointerDownOffset = new THREE.Vector2();
   private selectionBoxDragActive = false;
   private selectionBoxTwoClickAnchor: { x: number; y: number } | null = null;
   private activeSelectionRect: CadScreenRect | null = null;
 
-  // 对外回调事件总线
   public onCursorTerrainMove?: (
     localPos: [number, number, number] | null,
     slot: SlotId | null
@@ -305,7 +286,7 @@ export class GeoViewport3D {
   constructor(canvas: HTMLCanvasElement, bridge: IGeoKernelBridge) {
     this.canvas = canvas;
     this.bridge = bridge;
-    frontendLogger.info('VIEWPORT', '正在初始化 WebGL2 Z-up 核验与交付增强型三维主视口 (v3.2)...');
+    frontendLogger.info('VIEWPORT', '正在初始化 WebGL2 Z-up 深化分析全功能三维主视口 (v3.3)...');
 
     this.renderer = new THREE.WebGLRenderer({
       canvas: this.canvas,
@@ -407,7 +388,6 @@ export class GeoViewport3D {
     this.tinManagers.set(SurfaceSlot.GradingMergedTerrain, mergedMgr);
 
     this.vectorOverlayGroup = new THREE.Group();
-    this.vectorOverlayGroup.name = 'InteractiveVectorOverlays';
     this.terrainWorldGroup.add(this.vectorOverlayGroup);
 
     const markerGeo = new THREE.SphereGeometry(0.8, 16, 12);
@@ -418,45 +398,30 @@ export class GeoViewport3D {
     this.meshOverlayScene.add(this.cursorMarkerObj);
 
     this.cadEntitiesGroup = new THREE.Group();
-    this.cadEntitiesGroup.name = 'CadPersistentEntities';
     this.terrainWorldGroup.add(this.cadEntitiesGroup);
-
     this.cadPreviewGroup = new THREE.Group();
-    this.cadPreviewGroup.name = 'CadRubberBandPreview';
     this.terrainWorldGroup.add(this.cadPreviewGroup);
-
     this.selectedTrianglesGroup = new THREE.Group();
-    this.selectedTrianglesGroup.name = 'SelectedTinTrianglesHighlight';
     this.terrainWorldGroup.add(this.selectedTrianglesGroup);
-
     this.wholeTinHighlightGroup = new THREE.Group();
-    this.wholeTinHighlightGroup.name = 'WholeTinSelectionHighlight';
     this.terrainWorldGroup.add(this.wholeTinHighlightGroup);
 
     this.gridEarthworkOverlayGroup = new THREE.Group();
-    this.gridEarthworkOverlayGroup.name = 'GridEarthworkOverlay';
     this.terrainWorldGroup.add(this.gridEarthworkOverlayGroup);
-
     this.sectionEarthworkOverlayGroup = new THREE.Group();
-    this.sectionEarthworkOverlayGroup.name = 'SectionEarthworkOverlay';
     this.terrainWorldGroup.add(this.sectionEarthworkOverlayGroup);
-
     this.sectionHighlightGroup = new THREE.Group();
-    this.sectionHighlightGroup.name = 'SectionStationHighlight';
     this.terrainWorldGroup.add(this.sectionHighlightGroup);
-
     this.balancePlaneOverlayGroup = new THREE.Group();
-    this.balancePlaneOverlayGroup.name = 'BalanceElevationPlaneOverlay';
     this.terrainWorldGroup.add(this.balancePlaneOverlayGroup);
 
-    // 第三阶段：填挖高差 3D 红蓝热力网格容器与实时剖面切线容器
     this.cutFillHeatmapGroup = new THREE.Group();
-    this.cutFillHeatmapGroup.name = 'CutFillHeatmapOverlay';
     this.terrainWorldGroup.add(this.cutFillHeatmapGroup);
-
     this.profileLineOverlayGroup = new THREE.Group();
-    this.profileLineOverlayGroup.name = 'ProfileCutLineOverlay';
     this.terrainWorldGroup.add(this.profileLineOverlayGroup);
+
+    // 挂载第四阶段水文排水与精密量测叠加管理器
+    this.hydroMeasureOverlay = new HydrologyMeasureOverlayManager(this.terrainWorldGroup);
 
     const profCursorGeo = new THREE.SphereGeometry(1.15, 18, 14);
     const profCursorMat = new THREE.MeshBasicMaterial({ color: 0xff2e93, depthTest: false });
@@ -470,15 +435,18 @@ export class GeoViewport3D {
       'position',
       new THREE.Float32BufferAttribute([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0], 3)
     );
-    const snapSquareMat = new THREE.LineBasicMaterial({ color: 0x22ff66, depthTest: false });
-    this.cadSnapMarkerObj = new THREE.LineLoop(snapSquareGeo, snapSquareMat);
+    this.cadSnapMarkerObj = new THREE.LineLoop(
+      snapSquareGeo,
+      new THREE.LineBasicMaterial({ color: 0x22ff66, depthTest: false })
+    );
     this.cadSnapMarkerObj.visible = false;
     this.cadSnapMarkerObj.renderOrder = 1005;
     this.meshOverlayScene.add(this.cadSnapMarkerObj);
 
-    const focusGeo = new THREE.SphereGeometry(1.1, 18, 14);
-    const focusMat = new THREE.MeshBasicMaterial({ color: 0xf43f5e, depthTest: false });
-    this.cadFocusVertexObj = new THREE.Mesh(focusGeo, focusMat);
+    this.cadFocusVertexObj = new THREE.Mesh(
+      new THREE.SphereGeometry(1.1, 18, 14),
+      new THREE.MeshBasicMaterial({ color: 0xf43f5e, depthTest: false })
+    );
     this.cadFocusVertexObj.visible = false;
     this.cadFocusVertexObj.renderOrder = 1010;
     this.meshOverlayScene.add(this.cadFocusVertexObj);
@@ -592,12 +560,60 @@ export class GeoViewport3D {
   }
 
   // ============================================================================
-  // 一、第三阶段：3D 填挖高差红蓝热力图与 2D/3D 实时剖面联动可视化
+  // 一、第四阶段委托接口：水文坡面流向、积水盆地、落水径流与三维精密量测
   // ============================================================================
 
-  /**
-   * 将零拷贝二进制解码的 `GHTM` 热力网格直接上传 GPU 并以红-绿-蓝高差着色器渲染
-   */
+  public updateHydrologyOverlay(
+    arrows: readonly FlowArrowSegment[],
+    pondOutlines: ReadonlyArray<[number, number, number, number, number, number]>,
+    ponds: readonly PondingBasinSummary[],
+    showArrows: boolean,
+    showPonds: boolean
+  ): void {
+    this.hydroMeasureOverlay.updateHydrologyOverlay(
+      arrows,
+      pondOutlines,
+      ponds,
+      showArrows,
+      showPonds
+    );
+  }
+
+  public setHydrologyOverlayVisible(showArrows: boolean, showPonds: boolean): void {
+    this.hydroMeasureOverlay.setHydrologyOverlayVisible(showArrows, showPonds);
+  }
+
+  public highlightPondBasin(pond: PondingBasinSummary | null): void {
+    this.hydroMeasureOverlay.highlightPondBasin(pond);
+  }
+
+  public updateWaterDropPaths(paths: readonly WaterDropRenderPath[]): void {
+    this.hydroMeasureOverlay.updateWaterDropPaths(paths);
+  }
+
+  public clearWaterDropPaths(): void {
+    this.hydroMeasureOverlay.clearWaterDropPaths();
+  }
+
+  public updateMeasurementOverlay(
+    points: ReadonlyArray<[number, number, number]>,
+    closed: boolean
+  ): void {
+    this.hydroMeasureOverlay.updateMeasurementOverlay(points, closed);
+  }
+
+  public clearMeasurementOverlay(): void {
+    this.hydroMeasureOverlay.clearMeasurementOverlay();
+  }
+
+  public clearHydrologyAndMeasureOverlays(): void {
+    this.hydroMeasureOverlay.clearAll();
+  }
+
+  // ============================================================================
+  // 二、第三阶段：3D 填挖高差红蓝热力图与 2D/3D 实时剖面联动可视化
+  // ============================================================================
+
   public setCutFillHeatmapMesh(
     packet: DecodedHeatmapMeshPacket,
     maxAbsScaleM: number,
@@ -624,9 +640,6 @@ export class GeoViewport3D {
     this.cutFillHeatmapGroup.visible = visible;
   }
 
-  /**
-   * 实时更新 3D 热力图色标满量程、零填挖带宽、不透明度与可见性（纯 GPU Uniform，0ms 响应）
-   */
   public updateCutFillHeatmapStyle(
     maxAbsScaleM: number,
     zeroBandM: number,
@@ -641,17 +654,11 @@ export class GeoViewport3D {
     }
   }
 
-  /**
-   * 释放 3D 填挖高差热力图全部显存缓冲
-   */
   public clearCutFillHeatmapMesh(): void {
     clearThreeGroupResources(this.cutFillHeatmapGroup);
     this.heatmapShaderMat = null;
   }
 
-  /**
-   * 在 3D 视口叠加当前实时剖面切线折线及起终点高亮标记
-   */
   public updateProfileLineOverlay(
     planPoints: ReadonlyArray<[number, number, number]>,
     visible = true
@@ -660,9 +667,7 @@ export class GeoViewport3D {
     if (planPoints.length < 2) return;
 
     const verts: number[] = [];
-    for (const p of planPoints) {
-      verts.push(p[0], p[1], p[2] + 0.32);
-    }
+    for (const p of planPoints) verts.push(p[0], p[1], p[2] + 0.32);
     const lineGeo = new THREE.BufferGeometry();
     lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
     const lineObj = new THREE.Line(
@@ -672,7 +677,6 @@ export class GeoViewport3D {
     lineObj.renderOrder = 988;
     this.profileLineOverlayGroup.add(lineObj);
 
-    // 起终点（A 点绿色、B 点品红）醒目标记
     const first = planPoints[0];
     const last = planPoints[planPoints.length - 1];
     const endPtsGeo = new THREE.BufferGeometry();
@@ -683,8 +687,10 @@ export class GeoViewport3D {
         3
       )
     );
-    const endCols = new Float32Array([0.13, 0.9, 0.45, 1.0, 0.18, 0.58]);
-    endPtsGeo.setAttribute('color', new THREE.BufferAttribute(endCols, 3));
+    endPtsGeo.setAttribute(
+      'color',
+      new THREE.BufferAttribute(new Float32Array([0.13, 0.9, 0.45, 1.0, 0.18, 0.58]), 3)
+    );
     const endPts = new THREE.Points(
       endPtsGeo,
       new THREE.PointsMaterial({
@@ -700,9 +706,6 @@ export class GeoViewport3D {
     this.profileLineOverlayGroup.visible = visible;
   }
 
-  /**
-   * 同步移动 2D 剖面窗悬停游标对应的 3D 发光定位球体
-   */
   public setProfileCursorMarker(localPos: [number, number, number] | null): void {
     if (!localPos) {
       this.profileCursorWorldPos = null;
@@ -714,16 +717,13 @@ export class GeoViewport3D {
     this.updateOverlayBillboardMarkers();
   }
 
-  /**
-   * 清除 3D 剖面切线与 2D/3D 联动定位球
-   */
   public clearProfileOverlay(): void {
     clearThreeGroupResources(this.profileLineOverlayGroup);
     this.setProfileCursorMarker(null);
   }
 
   // ============================================================================
-  // 二、第二阶段三大土方算量三维叠加可视化引擎（方格网 / 横断面 / 平衡标高面）
+  // 三、第二阶段：方格网 / 横断面 / 平衡标高三维叠加可视化
   // ============================================================================
 
   public updateGridEarthworkOverlay(
@@ -749,13 +749,9 @@ export class GeoViewport3D {
       for (let i = 0; i < cellCount; ++i) {
         const cell = cells[i];
         let color = cNeutral;
-        if (cell.cutVolumeM3 > 1e-4 && cell.fillVolumeM3 > 1e-4) {
-          color = cMix;
-        } else if (cell.cutVolumeM3 > 1e-4) {
-          color = cCut;
-        } else if (cell.fillVolumeM3 > 1e-4) {
-          color = cFill;
-        }
+        if (cell.cutVolumeM3 > 1e-4 && cell.fillVolumeM3 > 1e-4) color = cMix;
+        else if (cell.cutVolumeM3 > 1e-4) color = cCut;
+        else if (cell.fillVolumeM3 > 1e-4) color = cFill;
 
         let sumValidZ = 0;
         let validCnt = 0;
@@ -770,11 +766,10 @@ export class GeoViewport3D {
 
         const cz: [number, number, number, number] = [0, 0, 0, 0];
         for (let k = 0; k < 4; ++k) {
-          const zBase =
-            (cell.validCornerMask & (1 << k)) !== 0
+          cz[k] =
+            ((cell.validCornerMask & (1 << k)) !== 0
               ? Math.max(cell.origZ[k], cell.designZ[k])
-              : fallbackZ;
-          cz[k] = zBase + 0.14;
+              : fallbackZ) + 0.14;
         }
 
         for (let e = 0; e < 4; ++e) {
@@ -799,13 +794,15 @@ export class GeoViewport3D {
       const gridGeo = new THREE.BufferGeometry();
       gridGeo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
       gridGeo.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
-      const gridMat = new THREE.LineBasicMaterial({
-        vertexColors: true,
-        transparent: true,
-        opacity: 0.78,
-        depthTest: true,
-      });
-      const gridLines = new THREE.LineSegments(gridGeo, gridMat);
+      const gridLines = new THREE.LineSegments(
+        gridGeo,
+        new THREE.LineBasicMaterial({
+          vertexColors: true,
+          transparent: true,
+          opacity: 0.78,
+          depthTest: true,
+        })
+      );
       gridLines.name = 'GridCellsWire';
       gridLines.visible = showGrid;
       gridLines.renderOrder = 930;
@@ -827,13 +824,15 @@ export class GeoViewport3D {
       }
       const zeroGeo = new THREE.BufferGeometry();
       zeroGeo.setAttribute('position', new THREE.BufferAttribute(zeroArr, 3));
-      const zeroMat = new THREE.LineBasicMaterial({
-        color: 0xff2e93,
-        depthTest: false,
-        transparent: true,
-        opacity: 0.96,
-      });
-      const zeroLines = new THREE.LineSegments(zeroGeo, zeroMat);
+      const zeroLines = new THREE.LineSegments(
+        zeroGeo,
+        new THREE.LineBasicMaterial({
+          color: 0xff2e93,
+          depthTest: false,
+          transparent: true,
+          opacity: 0.96,
+        })
+      );
       zeroLines.name = 'GridZeroContours';
       zeroLines.visible = showZeroContours;
       zeroLines.renderOrder = 965;
@@ -858,9 +857,7 @@ export class GeoViewport3D {
 
     if (alignmentPts.length >= 2) {
       const aVerts: number[] = [];
-      for (const p of alignmentPts) {
-        aVerts.push(p[0], p[1], p[2] + 0.26);
-      }
+      for (const p of alignmentPts) aVerts.push(p[0], p[1], p[2] + 0.26);
       const aGeo = new THREE.BufferGeometry();
       aGeo.setAttribute('position', new THREE.Float32BufferAttribute(aVerts, 3));
       const aLine = new THREE.Line(
@@ -883,7 +880,6 @@ export class GeoViewport3D {
           Math.max(st.centerOrigZ, st.centerDesignZ) + 0.28
         );
       }
-
       const op = st.origProfile3d;
       for (let i = 1; i < op.length; ++i) {
         origSegs.push(
@@ -891,7 +887,6 @@ export class GeoViewport3D {
           op[i][0], op[i][1], op[i][2] + 0.16
         );
       }
-
       const dp = st.designProfile3d;
       for (let i = 1; i < dp.length; ++i) {
         designSegs.push(
@@ -906,11 +901,7 @@ export class GeoViewport3D {
       geo.setAttribute('position', new THREE.Float32BufferAttribute(origSegs, 3));
       const lines = new THREE.LineSegments(
         geo,
-        new THREE.LineBasicMaterial({
-          color: 0xf97316,
-          transparent: true,
-          opacity: 0.9,
-        })
+        new THREE.LineBasicMaterial({ color: 0xf97316, transparent: true, opacity: 0.9 })
       );
       lines.renderOrder = 942;
       this.sectionEarthworkOverlayGroup.add(lines);
@@ -921,11 +912,7 @@ export class GeoViewport3D {
       geo.setAttribute('position', new THREE.Float32BufferAttribute(designSegs, 3));
       const lines = new THREE.LineSegments(
         geo,
-        new THREE.LineBasicMaterial({
-          color: 0x38bdf8,
-          transparent: true,
-          opacity: 0.92,
-        })
+        new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.92 })
       );
       lines.renderOrder = 944;
       this.sectionEarthworkOverlayGroup.add(lines);
@@ -1063,14 +1050,16 @@ export class GeoViewport3D {
       }
       const planeGeo = new THREE.BufferGeometry();
       planeGeo.setAttribute('position', new THREE.Float32BufferAttribute(meshVerts, 3));
-      const planeMat = new THREE.MeshBasicMaterial({
-        color: 0x10b981,
-        transparent: true,
-        opacity: 0.34,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      });
-      const planeMesh = new THREE.Mesh(planeGeo, planeMat);
+      const planeMesh = new THREE.Mesh(
+        planeGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0x10b981,
+          transparent: true,
+          opacity: 0.34,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        })
+      );
       planeMesh.renderOrder = 925;
       this.balancePlaneOverlayGroup.add(planeMesh);
     }
@@ -1102,7 +1091,7 @@ export class GeoViewport3D {
   }
 
   // ============================================================================
-  // 三、统一显示配置同步 & AutoCAD 交互模式管理
+  // 四、显示配置同步、AutoCAD 交互、CAD 实体层与多期图层池
   // ============================================================================
 
   public applyDisplaySettings(settings: ViewportDisplaySettings): void {
@@ -1118,16 +1107,12 @@ export class GeoViewport3D {
     this.setContourInterval(settings.contourInterval, settings.contourMajorEvery);
     this.setZExaggeration(settings.zExaggeration);
     this.setGlobalPointBudget(settings.pointBudget);
-    if (this.viewMode !== settings.viewMode) {
-      this.setViewMode(settings.viewMode);
-    }
+    if (this.viewMode !== settings.viewMode) this.setViewMode(settings.viewMode);
   }
 
   public setIdlePickfirstBoxEnabled(enabled: boolean): void {
     this.idlePickfirstBoxEnabled = enabled;
-    if (!enabled && !this.cadSelectionCommandActive) {
-      this.cancelActiveSelectionBoxOverlay();
-    }
+    if (!enabled && !this.cadSelectionCommandActive) this.cancelActiveSelectionBoxOverlay();
   }
 
   public setCadInteractionMode(
@@ -1139,18 +1124,12 @@ export class GeoViewport3D {
     this.cadDrawingActive = drawingActive;
     this.cadSelectionCommandActive = selectionCommandActive;
     this.cadForcedBoxMode = forcedBoxMode;
-
     if (typeof fallbackLocalZ === 'number' && Number.isFinite(fallbackLocalZ)) {
       this.cadFallbackLocalZ = fallbackLocalZ;
       this.lastValidTerrainLocalZ = fallbackLocalZ;
     }
-
-    if (!drawingActive) {
-      this.setCadSnapIndicator(null);
-    }
-    if (!selectionCommandActive) {
-      this.cancelActiveSelectionBoxOverlay();
-    }
+    if (!drawingActive) this.setCadSnapIndicator(null);
+    if (!selectionCommandActive) this.cancelActiveSelectionBoxOverlay();
   }
 
   public cancelActiveSelectionBoxOverlay(): void {
@@ -1166,15 +1145,13 @@ export class GeoViewport3D {
     const height = Math.max(1, this.canvas.clientHeight);
     const zScale = this.zExaggeration;
     const tempVec = new THREE.Vector3();
-
     return (localPos: [number, number, number]) => {
       tempVec.set(localPos[0], localPos[1], localPos[2] * zScale);
       tempVec.project(this.camera);
-      const visible = tempVec.z >= -1.0 && tempVec.z <= 1.0;
       return {
         x: (tempVec.x * 0.5 + 0.5) * width,
         y: (-tempVec.y * 0.5 + 0.5) * height,
-        visible,
+        visible: tempVec.z >= -1.0 && tempVec.z <= 1.0,
       };
     };
   }
@@ -1183,17 +1160,10 @@ export class GeoViewport3D {
     this.camera.updateMatrixWorld();
     const width = Math.max(1, this.canvas.clientWidth);
     const height = Math.max(1, this.canvas.clientHeight);
-
-    const minPxX = Math.min(rect.x1, rect.x2);
-    const maxPxX = Math.max(rect.x1, rect.x2);
-    const minPxY = Math.min(rect.y1, rect.y2);
-    const maxPxY = Math.max(rect.y1, rect.y2);
-
-    const ndcLeft = (minPxX / width) * 2 - 1;
-    const ndcRight = (maxPxX / width) * 2 - 1;
-    const ndcTop = -(minPxY / height) * 2 + 1;
-    const ndcBottom = -(maxPxY / height) * 2 + 1;
-
+    const ndcLeft = (Math.min(rect.x1, rect.x2) / width) * 2 - 1;
+    const ndcRight = (Math.max(rect.x1, rect.x2) / width) * 2 - 1;
+    const ndcTop = -(Math.min(rect.y1, rect.y2) / height) * 2 + 1;
+    const ndcBottom = -(Math.max(rect.y1, rect.y2) / height) * 2 + 1;
     const unproj = (nx: number, ny: number, nz: number): THREE.Vector3 =>
       new THREE.Vector3(nx, ny, nz).unproject(this.camera);
 
@@ -1201,41 +1171,28 @@ export class GeoViewport3D {
     const nTR = unproj(ndcRight, ndcTop, -1);
     const nBL = unproj(ndcLeft, ndcBottom, -1);
     const nBR = unproj(ndcRight, ndcBottom, -1);
-
     const fTL = unproj(ndcLeft, ndcTop, 1);
     const fTR = unproj(ndcRight, ndcTop, 1);
     const fBL = unproj(ndcLeft, ndcBottom, 1);
     const fBR = unproj(ndcRight, ndcBottom, 1);
-
     const centerPt = unproj(0.5 * (ndcLeft + ndcRight), 0.5 * (ndcTop + ndcBottom), 0.0);
     const zScale = this.zExaggeration;
 
-    const buildInwardUnscaledPlane = (
-      pA: THREE.Vector3,
-      pB: THREE.Vector3,
-      pC: THREE.Vector3
-    ): number[] => {
+    const buildPlane = (pA: THREE.Vector3, pB: THREE.Vector3, pC: THREE.Vector3): number[] => {
       const plane = new THREE.Plane().setFromCoplanarPoints(pA, pB, pC);
-      if (plane.distanceToPoint(centerPt) < 0) {
-        plane.negate();
-      }
+      if (plane.distanceToPoint(centerPt) < 0) plane.negate();
       const a = plane.normal.x;
       const b = plane.normal.y;
       const c = plane.normal.z * zScale;
       const d = plane.constant;
       const len = Math.hypot(a, b, c);
-      if (len > 1e-12) {
-        const inv = 1.0 / len;
-        return [a * inv, b * inv, c * inv, d * inv];
-      }
-      return [0, 0, 1, 0];
+      return len > 1e-12 ? [a / len, b / len, c / len, d / len] : [0, 0, 1, 0];
     };
-
     return [
-      buildInwardUnscaledPlane(nBL, nTL, fTL),
-      buildInwardUnscaledPlane(nTR, nBR, fBR),
-      buildInwardUnscaledPlane(nBR, nBL, fBL),
-      buildInwardUnscaledPlane(nTL, nTR, fTR),
+      buildPlane(nBL, nTL, fTL),
+      buildPlane(nTR, nBR, fBR),
+      buildPlane(nBR, nBL, fBL),
+      buildPlane(nTL, nTR, fTR),
     ];
   }
 
@@ -1245,9 +1202,7 @@ export class GeoViewport3D {
     offsetY: number
   ): Promise<number | null> {
     const mgr = this.tinManagers.get(slot);
-    if (!mgr || mgr.getLoadedTileCount() === 0 || !mgr.isLayerVisible()) {
-      return null;
-    }
+    if (!mgr || mgr.getLoadedTileCount() === 0 || !mgr.isLayerVisible()) return null;
     const ray = this.computeUnscaledLocalRayFromOffset(offsetX, offsetY);
     const hit = await this.bridge.pickTinByRay(slot, ray.origin, ray.dir);
     return hit.hit ? hit.triangleId : null;
@@ -1256,15 +1211,9 @@ export class GeoViewport3D {
   public getWorldSnapRadius(): number {
     const dist = this.camera.position.distanceTo(this.controls.target);
     const viewportH = Math.max(1, this.canvas.clientHeight);
-    const fovRad = THREE.MathUtils.degToRad(this.camera.fov);
-    const worldHeightAtTarget = 2.0 * Math.max(1.0, dist) * Math.tan(fovRad * 0.5);
-    const metersPerPixel = worldHeightAtTarget / viewportH;
-    return Math.max(0.15, metersPerPixel * 14.0);
+    const worldH = 2.0 * Math.max(1.0, dist) * Math.tan(THREE.MathUtils.degToRad(this.camera.fov) * 0.5);
+    return Math.max(0.15, (worldH / viewportH) * 14.0);
   }
-
-  // ============================================================================
-  // 四、CAD 持久化实体、高程点、选中三角形与整幅三角网三维高亮渲染
-  // ============================================================================
 
   public syncCadEntities(
     entities: readonly CadPolylineEntity[],
@@ -1279,7 +1228,6 @@ export class GeoViewport3D {
 
     for (const ent of entities) {
       if (!ent.visible || ent.vertices.length === 0) continue;
-
       const isInSelection = selectedEntityIds.has(ent.id);
       const isFocused = ent.id === focusedEntityId;
       const isRoi = ent.id === activeRoiId;
@@ -1295,14 +1243,14 @@ export class GeoViewport3D {
             ? new THREE.Color(0xfff04d)
             : new THREE.Color(ent.colorHex);
 
-        const crossVerts = [
-          v.x - crossHalf, v.y, pz,
-          v.x + crossHalf, v.y, pz,
-          v.x, v.y - crossHalf, pz,
-          v.x, v.y + crossHalf, pz,
-        ];
         const crossGeo = new THREE.BufferGeometry();
-        crossGeo.setAttribute('position', new THREE.Float32BufferAttribute(crossVerts, 3));
+        crossGeo.setAttribute(
+          'position',
+          new THREE.Float32BufferAttribute(
+            [v.x - crossHalf, v.y, pz, v.x + crossHalf, v.y, pz, v.x, v.y - crossHalf, pz, v.x, v.y + crossHalf, pz],
+            3
+          )
+        );
         const crossObj = new THREE.LineSegments(
           crossGeo,
           new THREE.LineBasicMaterial({ color: col, depthTest: false })
@@ -1330,14 +1278,9 @@ export class GeoViewport3D {
       const pts = tessellateEntityToPoints(ent, 0.8, ent.closed);
       if (pts.length < 2) continue;
 
-      const zLift = isInSelection || isFocused ? 0.16 : 0.10;
+      const zLift = isInSelection || isFocused ? 0.16 : 0.1;
       const positions: number[] = [];
-      for (const p of pts) {
-        positions.push(p[0], p[1], p[2] + zLift);
-      }
-
-      const lineGeo = new THREE.BufferGeometry();
-      lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      for (const p of pts) positions.push(p[0], p[1], p[2] + zLift);
 
       let lineColor = new THREE.Color(ent.colorHex);
       if (isInSelection) lineColor = new THREE.Color(0x00f5ff);
@@ -1346,6 +1289,8 @@ export class GeoViewport3D {
       else if (isRoi) lineColor = new THREE.Color(0x22d3ee);
       else if (isGrading) lineColor = new THREE.Color(0xf97316);
 
+      const lineGeo = new THREE.BufferGeometry();
+      lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
       const lineObj = new THREE.Line(
         lineGeo,
         new THREE.LineBasicMaterial({
@@ -1359,13 +1304,12 @@ export class GeoViewport3D {
       this.cadEntitiesGroup.add(lineObj);
 
       if (isInSelection || isFocused || isAlignment || ent.kind === '3DPOLY') {
-        const vPositions: number[] = [];
+        const vPos: number[] = [];
         for (const v of ent.vertices) {
-          const vz = ent.kind === 'PLINE' ? ent.constantLocalZ : v.z;
-          vPositions.push(v.x, v.y, vz + zLift + 0.02);
+          vPos.push(v.x, v.y, (ent.kind === 'PLINE' ? ent.constantLocalZ : v.z) + zLift + 0.02);
         }
         const ptsGeo = new THREE.BufferGeometry();
-        ptsGeo.setAttribute('position', new THREE.Float32BufferAttribute(vPositions, 3));
+        ptsGeo.setAttribute('position', new THREE.Float32BufferAttribute(vPos, 3));
         const ptsObj = new THREE.Points(
           ptsGeo,
           new THREE.PointsMaterial({
@@ -1388,30 +1332,16 @@ export class GeoViewport3D {
 
     const faceVerts = new Float32Array(triCount * 9);
     const edgeVerts = new Float32Array(triCount * 18);
-
     for (let t = 0; t < triCount; ++t) {
       const s = t * 9;
-      const x0 = xyzFlat[s];
-      const y0 = xyzFlat[s + 1];
-      const z0 = xyzFlat[s + 2] + 0.06;
-      const x1 = xyzFlat[s + 3];
-      const y1 = xyzFlat[s + 4];
-      const z1 = xyzFlat[s + 5] + 0.06;
-      const x2 = xyzFlat[s + 6];
-      const y2 = xyzFlat[s + 7];
-      const z2 = xyzFlat[s + 8] + 0.06;
-
-      faceVerts[s] = x0; faceVerts[s + 1] = y0; faceVerts[s + 2] = z0;
-      faceVerts[s + 3] = x1; faceVerts[s + 4] = y1; faceVerts[s + 5] = z1;
-      faceVerts[s + 6] = x2; faceVerts[s + 7] = y2; faceVerts[s + 8] = z2;
-
-      const e = t * 18;
-      edgeVerts[e] = x0; edgeVerts[e + 1] = y0; edgeVerts[e + 2] = z0 + 0.03;
-      edgeVerts[e + 3] = x1; edgeVerts[e + 4] = y1; edgeVerts[e + 5] = z1 + 0.03;
-      edgeVerts[e + 6] = x1; edgeVerts[e + 7] = y1; edgeVerts[e + 8] = z1 + 0.03;
-      edgeVerts[e + 9] = x2; edgeVerts[e + 10] = y2; edgeVerts[e + 11] = z2 + 0.03;
-      edgeVerts[e + 12] = x2; edgeVerts[e + 13] = y2; edgeVerts[e + 14] = z2 + 0.03;
-      edgeVerts[e + 15] = x0; edgeVerts[e + 16] = y0; edgeVerts[e + 17] = z0 + 0.03;
+      const x0 = xyzFlat[s], y0 = xyzFlat[s + 1], z0 = xyzFlat[s + 2] + 0.06;
+      const x1 = xyzFlat[s + 3], y1 = xyzFlat[s + 4], z1 = xyzFlat[s + 5] + 0.06;
+      const x2 = xyzFlat[s + 6], y2 = xyzFlat[s + 7], z2 = xyzFlat[s + 8] + 0.06;
+      faceVerts.set([x0, y0, z0, x1, y1, z1, x2, y2, z2], s);
+      edgeVerts.set(
+        [x0, y0, z0 + 0.03, x1, y1, z1 + 0.03, x1, y1, z1 + 0.03, x2, y2, z2 + 0.03, x2, y2, z2 + 0.03, x0, y0, z0 + 0.03],
+        t * 18
+      );
     }
 
     const faceGeo = new THREE.BufferGeometry();
@@ -1434,12 +1364,7 @@ export class GeoViewport3D {
     edgeGeo.setAttribute('position', new THREE.BufferAttribute(edgeVerts, 3));
     const edgeLines = new THREE.LineSegments(
       edgeGeo,
-      new THREE.LineBasicMaterial({
-        color: 0xffe066,
-        depthTest: true,
-        transparent: true,
-        opacity: 0.95,
-      })
+      new THREE.LineBasicMaterial({ color: 0xffe066, depthTest: true, transparent: true, opacity: 0.95 })
     );
     edgeLines.renderOrder = 955;
     this.selectedTrianglesGroup.add(edgeLines);
@@ -1451,22 +1376,16 @@ export class GeoViewport3D {
     clearThreeGroupResources(this.wholeTinHighlightGroup);
     for (const b of boxes) {
       const box3 = new THREE.Box3(
-        new THREE.Vector3(b.min[0], b.min[1], b.min[2]),
-        new THREE.Vector3(b.max[0], b.max[1], b.max[2])
+        new THREE.Vector3(...b.min),
+        new THREE.Vector3(...b.max)
       );
       const size = new THREE.Vector3();
       const center = new THREE.Vector3();
       box3.getSize(size);
       box3.getCenter(center);
-
-      const boxGeo = new THREE.BoxGeometry(
-        Math.max(1, size.x),
-        Math.max(1, size.y),
-        Math.max(1, size.z)
-      );
+      const boxGeo = new THREE.BoxGeometry(Math.max(1, size.x), Math.max(1, size.y), Math.max(1, size.z));
       const edgesGeo = new THREE.EdgesGeometry(boxGeo);
       boxGeo.dispose();
-
       const wire = new THREE.LineSegments(
         edgesGeo,
         new THREE.LineBasicMaterial({ color: 0xff4d6d, depthTest: false })
@@ -1481,49 +1400,23 @@ export class GeoViewport3D {
     clearThreeGroupResources(this.cadPreviewGroup);
     if (!preview.active) return;
 
-    if (preview.committedPoints.length >= 2) {
+    const addLine = (pts: Array<[number, number, number]>, zOff: number, color: number, order: number, opacity = 1.0): void => {
+      if (pts.length < 2) return;
       const verts: number[] = [];
-      for (const p of preview.committedPoints) verts.push(p[0], p[1], p[2] + 0.18);
+      for (const p of pts) verts.push(p[0], p[1], p[2] + zOff);
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
-      const line = new THREE.Line(
+      const obj = new THREE.Line(
         geo,
-        new THREE.LineBasicMaterial({ color: 0x38bdf8, depthTest: false })
+        new THREE.LineBasicMaterial({ color, transparent: opacity < 1, opacity, depthTest: false })
       );
-      line.renderOrder = 975;
-      this.cadPreviewGroup.add(line);
-    }
+      obj.renderOrder = order;
+      this.cadPreviewGroup.add(obj);
+    };
 
-    if (preview.previewSegmentPoints.length >= 2) {
-      const verts: number[] = [];
-      for (const p of preview.previewSegmentPoints) verts.push(p[0], p[1], p[2] + 0.19);
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
-      const line = new THREE.Line(
-        geo,
-        new THREE.LineBasicMaterial({ color: 0xfacc15, depthTest: false })
-      );
-      line.renderOrder = 980;
-      this.cadPreviewGroup.add(line);
-    }
-
-    if (preview.closeHintSegment.length >= 2) {
-      const verts: number[] = [];
-      for (const p of preview.closeHintSegment) verts.push(p[0], p[1], p[2] + 0.17);
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
-      const line = new THREE.Line(
-        geo,
-        new THREE.LineBasicMaterial({
-          color: 0x94a3b8,
-          transparent: true,
-          opacity: 0.45,
-          depthTest: false,
-        })
-      );
-      line.renderOrder = 972;
-      this.cadPreviewGroup.add(line);
-    }
+    addLine(preview.committedPoints, 0.18, 0x38bdf8, 975);
+    addLine(preview.previewSegmentPoints, 0.19, 0xfacc15, 980);
+    addLine(preview.closeHintSegment, 0.17, 0x94a3b8, 972, 0.45);
 
     if (preview.vertexMarkers.length > 0) {
       const verts: number[] = [];
@@ -1574,37 +1467,28 @@ export class GeoViewport3D {
         this.cadSnapWorldPos[2] * this.zExaggeration
       );
       this.cadSnapMarkerObj.quaternion.copy(this.camera.quaternion);
-      const dist = this.camera.position.distanceTo(this.cadSnapMarkerObj.position);
-      const s = Math.max(0.35, dist * 0.0085);
+      const s = Math.max(0.35, this.camera.position.distanceTo(this.cadSnapMarkerObj.position) * 0.0085);
       this.cadSnapMarkerObj.scale.set(s, s, s);
     }
-
     if (this.cadFocusWorldPos && this.cadFocusVertexObj.visible) {
       this.cadFocusVertexObj.position.set(
         this.cadFocusWorldPos[0],
         this.cadFocusWorldPos[1],
         this.cadFocusWorldPos[2] * this.zExaggeration
       );
-      const dist = this.camera.position.distanceTo(this.cadFocusVertexObj.position);
-      const s = Math.max(0.45, dist * 0.009);
+      const s = Math.max(0.45, this.camera.position.distanceTo(this.cadFocusVertexObj.position) * 0.009);
       this.cadFocusVertexObj.scale.set(s, s, s);
     }
-
     if (this.profileCursorWorldPos && this.profileCursorMarkerObj.visible) {
       this.profileCursorMarkerObj.position.set(
         this.profileCursorWorldPos[0],
         this.profileCursorWorldPos[1],
         this.profileCursorWorldPos[2] * this.zExaggeration
       );
-      const dist = this.camera.position.distanceTo(this.profileCursorMarkerObj.position);
-      const s = Math.max(0.5, dist * 0.0095);
+      const s = Math.max(0.5, this.camera.position.distanceTo(this.profileCursorMarkerObj.position) * 0.0095);
       this.profileCursorMarkerObj.scale.set(s, s, s);
     }
   }
-
-  // ============================================================================
-  // 五、多期渲染图层池与独立显示通道控制
-  // ============================================================================
 
   registerPeriodLayer(
     slot: SlotId,
@@ -1646,14 +1530,7 @@ export class GeoViewport3D {
         majorContourEvery: this.globalMajorContourEvery,
         zExaggeration: this.zExaggeration,
       });
-      tin = new TinTileManager(
-        this.bridge,
-        slot,
-        this.terrainWorldGroup,
-        tinMat,
-        colorHex,
-        zBias
-      );
+      tin = new TinTileManager(this.bridge, slot, this.terrainWorldGroup, tinMat, colorHex, zBias);
       tin.setWireframeVisible(this.globalShowWireframe);
       this.tinManagers.set(slot, tin);
     } else {
@@ -1671,16 +1548,10 @@ export class GeoViewport3D {
       this.tinManagers.get(slot)?.clearAll();
       return;
     }
-    const oct = this.octreeManagers.get(slot);
-    if (oct) {
-      oct.dispose();
-      this.octreeManagers.delete(slot);
-    }
-    const tin = this.tinManagers.get(slot);
-    if (tin) {
-      tin.dispose();
-      this.tinManagers.delete(slot);
-    }
+    this.octreeManagers.get(slot)?.dispose();
+    this.octreeManagers.delete(slot);
+    this.tinManagers.get(slot)?.dispose();
+    this.tinManagers.delete(slot);
     if (this.activeInteractionSlot === slot) {
       this.activeInteractionSlot = null;
       this.cursorMarkerObj.visible = false;
@@ -1694,9 +1565,8 @@ export class GeoViewport3D {
       this.octreeManagers.delete(slot);
     }
     for (const [slot, tin] of this.tinManagers.entries()) {
-      if (isSystemDerivedSlot(slot)) {
-        tin.clearAll();
-      } else {
+      if (isSystemDerivedSlot(slot)) tin.clearAll();
+      else {
         tin.dispose();
         this.tinManagers.delete(slot);
       }
@@ -1710,88 +1580,58 @@ export class GeoViewport3D {
     this.clearAllEarthworkAnalysisOverlays();
     this.clearCutFillHeatmapMesh();
     this.clearProfileOverlay();
+    this.hydroMeasureOverlay.clearAll();
   }
 
-  getOctreeManager(slot: SlotId): OctreeLodManager | undefined {
-    return this.octreeManagers.get(slot);
-  }
-
-  getTinManager(slot: SlotId): TinTileManager | undefined {
-    return this.tinManagers.get(slot);
-  }
-
+  getOctreeManager(slot: SlotId): OctreeLodManager | undefined { return this.octreeManagers.get(slot); }
+  getTinManager(slot: SlotId): TinTileManager | undefined { return this.tinManagers.get(slot); }
   setActiveInteractionSlot(slot: SlotId | null): void {
     this.activeInteractionSlot = slot;
-    if (slot === null) {
-      this.cursorMarkerObj.visible = false;
-    }
+    if (slot === null) this.cursorMarkerObj.visible = false;
   }
-
   setGlobalPointCloudVisible(visible: boolean): void {
     this.globalShowPointClouds = visible;
     this.pointWorldGroup.visible = visible;
   }
-
   setGlobalPointBudget(totalBudget: number): void {
     this.globalPointBudget = Math.max(500_000, Math.floor(totalBudget));
     this.rebalancePointBudgets();
   }
-
   rebalancePointBudgets(): void {
-    const activeOctrees: OctreeLodManager[] = [];
+    let activeCount = 0;
     for (const oct of this.octreeManagers.values()) {
-      if (oct.isLayerVisible() && oct.isOctreeBuilt()) {
-        activeOctrees.push(oct);
-      }
+      if (oct.isLayerVisible() && oct.isOctreeBuilt()) ++activeCount;
     }
-    const activeCount = Math.max(1, activeOctrees.length);
-    const perSlotBudget = Math.max(250_000, Math.floor(this.globalPointBudget / activeCount));
-    for (const oct of this.octreeManagers.values()) {
-      oct.setPointBudget(perSlotBudget);
-    }
+    const perSlotBudget = Math.max(250_000, Math.floor(this.globalPointBudget / Math.max(1, activeCount)));
+    for (const oct of this.octreeManagers.values()) oct.setPointBudget(perSlotBudget);
   }
-
   setPointCloudTintMix(mix: number): void {
     this.globalPointTintMix = Math.max(0.0, Math.min(1.0, mix));
-    for (const oct of this.octreeManagers.values()) {
-      oct.setTintMix(this.globalPointTintMix);
-    }
+    for (const oct of this.octreeManagers.values()) oct.setTintMix(this.globalPointTintMix);
   }
-
-  setEdlEnabled(enabled: boolean): void {
-    this.edlMaterial.uniforms.uEnableEdl.value = enabled ? 1 : 0;
-  }
-
+  setEdlEnabled(enabled: boolean): void { this.edlMaterial.uniforms.uEnableEdl.value = enabled ? 1 : 0; }
   updateGlobalElevationBounds(minZ: number, maxZ: number, rtcZ?: number): void {
     this.globalMinZ = minZ;
     this.globalMaxZ = maxZ;
-    if (typeof rtcZ === 'number' && Number.isFinite(rtcZ)) {
-      this.globalRtcZ = rtcZ;
-    }
-    for (const oct of this.octreeManagers.values()) {
-      oct.updateElevationRange(minZ, maxZ);
-    }
+    if (typeof rtcZ === 'number' && Number.isFinite(rtcZ)) this.globalRtcZ = rtcZ;
+    for (const oct of this.octreeManagers.values()) oct.updateElevationRange(minZ, maxZ);
     for (const mgr of this.tinManagers.values()) {
       mgr.updateElevationRange(minZ, maxZ);
       mgr.setRtcOriginZ(this.globalRtcZ);
     }
   }
-
   setAllTinSurfaceVisible(show: boolean): void {
     this.globalShowSurface = show;
     for (const mgr of this.tinManagers.values()) mgr.setSurfaceVisible(show);
   }
-
   setAllTinWireframe(show: boolean): void {
     this.globalShowWireframe = show;
     for (const mgr of this.tinManagers.values()) mgr.setWireframeVisible(show);
   }
-
   setAllTinContoursVisible(show: boolean): void {
     this.globalShowContours = show;
     for (const mgr of this.tinManagers.values()) mgr.setContoursVisible(show);
   }
-
   setContourInterval(intervalM: number, majorEvery = 5.0): void {
     this.globalContourInterval = Math.max(0.05, intervalM);
     this.globalMajorContourEvery = Math.max(1.0, majorEvery);
@@ -1799,43 +1639,34 @@ export class GeoViewport3D {
       mgr.setContourInterval(this.globalContourInterval, this.globalMajorContourEvery);
     }
   }
-
   set3DShadingEnabled(enabled: boolean): void {
     this.globalEnable3DShading = enabled;
     for (const mgr of this.tinManagers.values()) mgr.set3DShadingEnabled(enabled);
   }
-
   setReferenceGridVisible(visible: boolean): void {
     this.globalShowRefGrid = visible;
     this.referenceHelperGroup.visible = visible;
   }
-
   setAllUserTinRenderMode(mode: TinRenderMode): void {
     this.globalTinRenderMode = mode;
     for (const [slot, mgr] of this.tinManagers.entries()) {
-      if (slot !== SurfaceSlot.GradingDesignOnly) {
-        mgr.setRenderMode(mode);
-      }
+      if (slot !== SurfaceSlot.GradingDesignOnly) mgr.setRenderMode(mode);
     }
   }
-
   setZExaggeration(factor: number): void {
     const safe = Math.max(0.5, Math.min(10.0, factor));
     if (Math.abs(safe - this.zExaggeration) < 1e-4) return;
     const ratio = safe / this.zExaggeration;
     this.zExaggeration = safe;
-
     this.pointWorldGroup.scale.set(1, 1, safe);
     this.terrainWorldGroup.scale.set(1, 1, safe);
     for (const mgr of this.tinManagers.values()) mgr.setZExaggeration(safe);
     for (const oct of this.octreeManagers.values()) oct.setZExaggeration(safe);
-
     this.controls.target.z *= ratio;
     this.camera.position.z *= ratio;
     this.controls.update();
     this.updateOverlayBillboardMarkers();
   }
-
   setViewMode(mode: ViewportCameraMode): void {
     this.viewMode = mode;
     if (mode === '2d') {
@@ -1851,15 +1682,9 @@ export class GeoViewport3D {
     }
     this.focusOnLocalBounds(this.lastFocusMin, this.lastFocusMax);
   }
+  getViewMode(): ViewportCameraMode { return this.viewMode; }
 
-  getViewMode(): ViewportCameraMode {
-    return this.viewMode;
-  }
-
-  focusOnLocalBounds(
-    minPt: [number, number, number],
-    maxPt: [number, number, number]
-  ): void {
+  focusOnLocalBounds(minPt: [number, number, number], maxPt: [number, number, number]): void {
     this.lastFocusMin = [...minPt];
     this.lastFocusMax = [...maxPt];
     this.rebuildReferenceGrid(minPt, maxPt);
@@ -1867,10 +1692,11 @@ export class GeoViewport3D {
     const cx = 0.5 * (minPt[0] + maxPt[0]);
     const cy = 0.5 * (minPt[1] + maxPt[1]);
     const cz = 0.5 * (minPt[2] + maxPt[2]) * this.zExaggeration;
-    const spanX = Math.max(10, maxPt[0] - minPt[0]);
-    const spanY = Math.max(10, maxPt[1] - minPt[1]);
-    const spanZ = Math.max(5, (maxPt[2] - minPt[2]) * this.zExaggeration);
-    const diag = Math.hypot(spanX, spanY, spanZ);
+    const diag = Math.hypot(
+      Math.max(10, maxPt[0] - minPt[0]),
+      Math.max(10, maxPt[1] - minPt[1]),
+      Math.max(5, (maxPt[2] - minPt[2]) * this.zExaggeration)
+    );
 
     this.controls.target.set(cx, cy, cz);
     if (this.viewMode === '2d') {
@@ -1878,7 +1704,6 @@ export class GeoViewport3D {
     } else {
       this.camera.position.set(cx - diag * 0.25, cy - diag * 0.68, cz + diag * 0.58);
     }
-
     this.camera.near = Math.max(0.2, diag * 0.0005);
     this.camera.far = Math.max(20000, diag * 28.0);
     this.camera.updateProjectionMatrix();
@@ -1892,12 +1717,9 @@ export class GeoViewport3D {
       this.draftLineObj = null;
     }
     if (points.length === 0) return;
-
     const verts: number[] = [];
     for (const p of points) verts.push(p[0], p[1], p[2] + 0.15);
-    if (closeLoop && points.length >= 3) {
-      verts.push(points[0][0], points[0][1], points[0][2] + 0.15);
-    }
+    if (closeLoop && points.length >= 3) verts.push(points[0][0], points[0][1], points[0][2] + 0.15);
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
     this.draftLineObj = new THREE.Line(
@@ -1963,24 +1785,16 @@ export class GeoViewport3D {
       totalTris += mgr.getTotalTriangleCount();
       totalTiles += mgr.getLoadedTileCount();
     }
-    return {
-      fps: this.currentFps,
-      visiblePoints: totalVisPts,
-      tinTriangles: totalTris,
-      cachedTiles: totalTiles,
-    };
+    return { fps: this.currentFps, visiblePoints: totalVisPts, tinTriangles: totalTris, cachedTiles: totalTiles };
   }
 
   // ============================================================================
-  // 六、射线计算、AutoCAD 选框与统一鼠标事件路由
+  // 五、射线计算、鼠标交互路由与 60FPS 主渲染循环
   // ============================================================================
 
   private getCanvasOffset(clientX: number, clientY: number): { x: number; y: number } {
     const rect = this.canvas.getBoundingClientRect();
-    return {
-      x: clientX - rect.left,
-      y: clientY - rect.top,
-    };
+    return { x: clientX - rect.left, y: clientY - rect.top };
   }
 
   private computeUnscaledLocalRayFromOffset(offsetX: number, offsetY: number): {
@@ -1989,20 +1803,13 @@ export class GeoViewport3D {
   } {
     const w = Math.max(1, this.canvas.clientWidth);
     const h = Math.max(1, this.canvas.clientHeight);
-    const ndcX = (offsetX / w) * 2 - 1;
-    const ndcY = -(offsetY / h) * 2 + 1;
-
     const raycaster = new THREE.Raycaster();
-    raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
-
+    raycaster.setFromCamera(new THREE.Vector2((offsetX / w) * 2 - 1, -(offsetY / h) * 2 + 1), this.camera);
     const invZ = 1.0 / this.zExaggeration;
     const o = raycaster.ray.origin;
     const d = raycaster.ray.direction;
     const unscaledDir = new THREE.Vector3(d.x, d.y, d.z * invZ).normalize();
-    return {
-      origin: [o.x, o.y, o.z * invZ],
-      dir: [unscaledDir.x, unscaledDir.y, unscaledDir.z],
-    };
+    return { origin: [o.x, o.y, o.z * invZ], dir: [unscaledDir.x, unscaledDir.y, unscaledDir.z] };
   }
 
   private intersectWorkingPlane(
@@ -2013,19 +1820,13 @@ export class GeoViewport3D {
     if (Math.abs(rayDir[2]) < 1e-6) return null;
     const t = (planeLocalZ - rayOrigin[2]) / rayDir[2];
     if (!Number.isFinite(t) || t <= 0) return null;
-    return [
-      rayOrigin[0] + t * rayDir[0],
-      rayOrigin[1] + t * rayDir[1],
-      planeLocalZ,
-    ];
+    return [rayOrigin[0] + t * rayDir[0], rayOrigin[1] + t * rayDir[1], planeLocalZ];
   }
 
   private resolvePickTargetSlot(): SlotId | null {
     if (this.activeInteractionSlot !== null) {
       const activeMgr = this.tinManagers.get(this.activeInteractionSlot);
-      if (activeMgr && activeMgr.getLoadedTileCount() > 0) {
-        return this.activeInteractionSlot;
-      }
+      if (activeMgr && activeMgr.getLoadedTileCount() > 0) return this.activeInteractionSlot;
     }
     for (const [slot, mgr] of this.tinManagers.entries()) {
       if (!isSystemDerivedSlot(slot) && mgr.isLayerVisible() && mgr.getLoadedTileCount() > 0) {
@@ -2035,39 +1836,23 @@ export class GeoViewport3D {
     return null;
   }
 
-  private buildAutoCadSelectionRect(
-    x1: number,
-    y1: number,
-    x2: number,
-    y2: number
-  ): CadScreenRect {
-    const autoMode: CadSelectionBoxMode = x2 >= x1 ? 'window' : 'crossing';
-    return {
-      x1,
-      y1,
-      x2,
-      y2,
-      mode: this.cadForcedBoxMode ?? autoMode,
-    };
+  private buildAutoCadSelectionRect(x1: number, y1: number, x2: number, y2: number): CadScreenRect {
+    return { x1, y1, x2, y2, mode: this.cadForcedBoxMode ?? (x2 >= x1 ? 'window' : 'crossing') };
   }
 
   private isLeftBoxSelectionPermitted(): boolean {
-    if (this.cadDrawingActive) return false;
-    return this.cadSelectionCommandActive || this.idlePickfirstBoxEnabled;
+    return !this.cadDrawingActive && (this.cadSelectionCommandActive || this.idlePickfirstBoxEnabled);
   }
 
   private handlePointerDown = (e: PointerEvent): void => {
     this.pointerDownClientPos.set(e.clientX, e.clientY);
     const off = this.getCanvasOffset(e.clientX, e.clientY);
     this.pointerDownOffset.set(off.x, off.y);
-    if (e.button === 0) {
-      this.isPointerDownLeft = true;
-    }
+    if (e.button === 0) this.isPointerDownLeft = true;
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
     const off = this.getCanvasOffset(e.clientX, e.clientY);
-
     if (this.isLeftBoxSelectionPermitted()) {
       if (this.selectionBoxTwoClickAnchor) {
         this.activeSelectionRect = this.buildAutoCadSelectionRect(
@@ -2077,21 +1862,15 @@ export class GeoViewport3D {
           off.y
         );
         this.onSelectionBoxOverlayChanged?.(this.activeSelectionRect);
-      } else if (this.isPointerDownLeft) {
-        const dragDist = Math.hypot(
-          off.x - this.pointerDownOffset.x,
-          off.y - this.pointerDownOffset.y
+      } else if (this.isPointerDownLeft && Math.hypot(off.x - this.pointerDownOffset.x, off.y - this.pointerDownOffset.y) > 5.0) {
+        this.selectionBoxDragActive = true;
+        this.activeSelectionRect = this.buildAutoCadSelectionRect(
+          this.pointerDownOffset.x,
+          this.pointerDownOffset.y,
+          off.x,
+          off.y
         );
-        if (dragDist > 5.0) {
-          this.selectionBoxDragActive = true;
-          this.activeSelectionRect = this.buildAutoCadSelectionRect(
-            this.pointerDownOffset.x,
-            this.pointerDownOffset.y,
-            off.x,
-            off.y
-          );
-          this.onSelectionBoxOverlayChanged?.(this.activeSelectionRect);
-        }
+        this.onSelectionBoxOverlayChanged?.(this.activeSelectionRect);
       }
     }
 
@@ -2099,16 +1878,10 @@ export class GeoViewport3D {
     const targetSlot = this.resolvePickTargetSlot();
 
     if (this.cadDrawingActive) {
-      const planePt = this.intersectWorkingPlane(
-        ray.origin,
-        ray.dir,
-        this.lastValidTerrainLocalZ
-      );
+      const planePt = this.intersectWorkingPlane(ray.origin, ray.dir, this.lastValidTerrainLocalZ);
       if (planePt) {
         this.onCadPointerMove?.(planePt, false, e.clientX, e.clientY);
-        if (targetSlot === null) {
-          this.onCursorTerrainMove?.(planePt, null);
-        }
+        if (targetSlot === null) this.onCursorTerrainMove?.(planePt, null);
       }
     }
 
@@ -2118,9 +1891,7 @@ export class GeoViewport3D {
 
     if (targetSlot === null) {
       this.cursorMarkerObj.visible = false;
-      if (!this.cadDrawingActive) {
-        this.onCursorTerrainMove?.(null, null);
-      }
+      if (!this.cadDrawingActive) this.onCursorTerrainMove?.(null, null);
       return;
     }
 
@@ -2135,19 +1906,13 @@ export class GeoViewport3D {
             hit.hitLocalPos[1],
             hit.hitLocalPos[2] * this.zExaggeration
           );
-          const dist = this.camera.position.distanceTo(this.cursorMarkerObj.position);
-          const s = Math.max(0.25, dist * 0.0055);
+          const s = Math.max(0.25, this.camera.position.distanceTo(this.cursorMarkerObj.position) * 0.0055);
           this.cursorMarkerObj.scale.set(s, s, s);
           this.onCursorTerrainMove?.(hit.hitLocalPos, targetSlot);
-
-          if (this.cadDrawingActive) {
-            this.onCadPointerMove?.(hit.hitLocalPos, true, e.clientX, e.clientY);
-          }
+          if (this.cadDrawingActive) this.onCadPointerMove?.(hit.hitLocalPos, true, e.clientX, e.clientY);
         } else {
           this.cursorMarkerObj.visible = false;
-          if (!this.cadDrawingActive) {
-            this.onCursorTerrainMove?.(null, targetSlot);
-          }
+          if (!this.cadDrawingActive) this.onCursorTerrainMove?.(null, targetSlot);
         }
       })
       .catch((err) => {
@@ -2160,38 +1925,23 @@ export class GeoViewport3D {
 
   private handlePointerUp = (e: PointerEvent): void => {
     const off = this.getCanvasOffset(e.clientX, e.clientY);
-    const moveDist = Math.hypot(
-      e.clientX - this.pointerDownClientPos.x,
-      e.clientY - this.pointerDownClientPos.y
-    );
-
-    if (e.button === 0) {
-      this.isPointerDownLeft = false;
-    }
+    const moveDist = Math.hypot(e.clientX - this.pointerDownClientPos.x, e.clientY - this.pointerDownClientPos.y);
+    if (e.button === 0) this.isPointerDownLeft = false;
 
     if (e.button === 0 && this.selectionBoxDragActive && this.activeSelectionRect) {
       const finishedRect = { ...this.activeSelectionRect };
       this.cancelActiveSelectionBoxOverlay();
-      void this.onCadSelectionBoxComplete?.(
-        finishedRect,
-        this.createScreenProjector(),
-        e.shiftKey
-      );
+      void this.onCadSelectionBoxComplete?.(finishedRect, this.createScreenProjector(), e.shiftKey);
       return;
     }
 
     if (this.cadSelectionCommandActive) {
       if (e.button === 2 && moveDist <= 5.0) {
-        if (this.selectionBoxTwoClickAnchor) {
-          this.cancelActiveSelectionBoxOverlay();
-        } else {
-          this.onCadSelectionRightClick?.();
-        }
+        if (this.selectionBoxTwoClickAnchor) this.cancelActiveSelectionBoxOverlay();
+        else this.onCadSelectionRightClick?.();
         return;
       }
-
       if (e.button !== 0 || moveDist > 5.0) return;
-
       if (this.selectionBoxTwoClickAnchor) {
         const finishedRect = this.buildAutoCadSelectionRect(
           this.selectionBoxTwoClickAnchor.x,
@@ -2200,37 +1950,26 @@ export class GeoViewport3D {
           off.y
         );
         this.cancelActiveSelectionBoxOverlay();
-        void this.onCadSelectionBoxComplete?.(
-          finishedRect,
-          this.createScreenProjector(),
-          e.shiftKey
-        );
+        void this.onCadSelectionBoxComplete?.(finishedRect, this.createScreenProjector(), e.shiftKey);
         return;
       }
-
       if (this.cadForcedBoxMode !== null) {
         this.selectionBoxTwoClickAnchor = { x: off.x, y: off.y };
         return;
       }
-
       if (this.onCadSelectionPointClick) {
-        void this.onCadSelectionPointClick(
-          off.x,
-          off.y,
-          this.createScreenProjector(),
-          e.shiftKey,
-          false
-        ).then((hitAnything) => {
-          if (!hitAnything && this.cadSelectionCommandActive) {
-            this.selectionBoxTwoClickAnchor = { x: off.x, y: off.y };
+        void this.onCadSelectionPointClick(off.x, off.y, this.createScreenProjector(), e.shiftKey, false).then(
+          (hitAnything) => {
+            if (!hitAnything && this.cadSelectionCommandActive) {
+              this.selectionBoxTwoClickAnchor = { x: off.x, y: off.y };
+            }
           }
-        });
+        );
       }
       return;
     }
 
     if (moveDist > 5.0) return;
-
     const ray = this.computeUnscaledLocalRayFromOffset(off.x, off.y);
     const targetSlot = this.resolvePickTargetSlot();
 
@@ -2240,7 +1979,6 @@ export class GeoViewport3D {
         return;
       }
       if (e.button !== 0) return;
-
       if (targetSlot !== null) {
         void this.bridge
           .pickTinByRay(targetSlot, ray.origin, ray.dir)
@@ -2249,20 +1987,12 @@ export class GeoViewport3D {
               this.lastValidTerrainLocalZ = hit.hitLocalPos[2];
               this.onCadPointerClick?.(hit.hitLocalPos, true, 0);
             } else {
-              const planePt = this.intersectWorkingPlane(
-                ray.origin,
-                ray.dir,
-                this.lastValidTerrainLocalZ
-              );
+              const planePt = this.intersectWorkingPlane(ray.origin, ray.dir, this.lastValidTerrainLocalZ);
               if (planePt) this.onCadPointerClick?.(planePt, false, 0);
             }
           })
           .catch(() => {
-            const planePt = this.intersectWorkingPlane(
-              ray.origin,
-              ray.dir,
-              this.cadFallbackLocalZ
-            );
+            const planePt = this.intersectWorkingPlane(ray.origin, ray.dir, this.cadFallbackLocalZ);
             if (planePt) this.onCadPointerClick?.(planePt, false, 0);
           });
       } else {
@@ -2290,50 +2020,27 @@ export class GeoViewport3D {
         });
         return;
       }
-
       void this.bridge
         .pickTinByRay(targetSlot, ray.origin, ray.dir)
         .then((hit) => {
-          this.onViewportClickPick?.({
-            slot: targetSlot,
-            button: e.button,
-            rayOrigin: ray.origin,
-            rayDir: ray.dir,
-            hit,
-          });
+          this.onViewportClickPick?.({ slot: targetSlot, button: e.button, rayOrigin: ray.origin, rayDir: ray.dir, hit });
         })
         .catch((err) => {
-          frontendLogger.error(
-            'PICK',
-            () => `点击射线拾取失败 (slot=${targetSlot}, button=${e.button})`,
-            err
-          );
+          frontendLogger.error('PICK', () => `点击射线拾取失败 (slot=${targetSlot})`, err);
         });
     };
 
     if (e.button === 0 && this.onCadSelectionPointClick) {
-      void this.onCadSelectionPointClick(
-        off.x,
-        off.y,
-        this.createScreenProjector(),
-        e.shiftKey,
-        true
-      ).then((pickedCadEntity) => {
-        if (!pickedCadEntity) {
-          dispatchTerrainPick();
+      void this.onCadSelectionPointClick(off.x, off.y, this.createScreenProjector(), e.shiftKey, true).then(
+        (pickedCadEntity) => {
+          if (!pickedCadEntity) dispatchTerrainPick();
         }
-      });
+      );
       return;
     }
 
-    if (e.button === 0 || e.button === 2) {
-      dispatchTerrainPick();
-    }
+    if (e.button === 0 || e.button === 2) dispatchTerrainPick();
   };
-
-  // ============================================================================
-  // 七、60FPS 双通道深度混合主渲染循环与显存资源销毁
-  // ============================================================================
 
   private startRenderLoop(): void {
     const tick = (): void => {
@@ -2374,9 +2081,7 @@ export class GeoViewport3D {
         ++this.frameCountSinceLastFps;
         const now = performance.now();
         if (now - this.lastFpsTime >= 500) {
-          this.currentFps = Math.round(
-            (this.frameCountSinceLastFps * 1000) / (now - this.lastFpsTime)
-          );
+          this.currentFps = Math.round((this.frameCountSinceLastFps * 1000) / (now - this.lastFpsTime));
           this.frameCountSinceLastFps = 0;
           this.lastFpsTime = now;
         }
@@ -2393,9 +2098,7 @@ export class GeoViewport3D {
     this.canvas.removeEventListener('contextmenu', this.handleCanvasContextMenu);
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
-    this.canvas.removeEventListener('pointerdown', this.handlePointerDownCapture, {
-      capture: true,
-    });
+    this.canvas.removeEventListener('pointerdown', this.handlePointerDownCapture, { capture: true });
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
@@ -2410,6 +2113,7 @@ export class GeoViewport3D {
     clearThreeGroupResources(this.balancePlaneOverlayGroup);
     this.clearCutFillHeatmapMesh();
     this.clearProfileOverlay();
+    this.hydroMeasureOverlay.dispose();
 
     this.cadSnapMarkerObj.geometry.dispose();
     (this.cadSnapMarkerObj.material as THREE.Material).dispose();
@@ -2420,7 +2124,6 @@ export class GeoViewport3D {
 
     for (const oct of this.octreeManagers.values()) oct.dispose();
     this.octreeManagers.clear();
-
     for (const mgr of this.tinManagers.values()) mgr.dispose();
     this.tinManagers.clear();
 

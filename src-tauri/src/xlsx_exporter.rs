@@ -1,45 +1,37 @@
-//! GeoStudio 3D 原生标准 OOXML `.xlsx` 审计级土方工程计算书生成引擎 (v3.2.1)
+//! GeoStudio 3D 原生标准 OOXML `.xlsx` 审计级土方工程计算书生成引擎 (v3.3.0)
 //!
 //! 企业级工程特性与健壮性设计：
 //!   1. 【零外部依赖纯 Rust 原生 OOXML 封装】：
-//!      - 不依赖任何易受离线网络或版本冲突影响的第三方 Excel/ZIP Crate，直接基于 Rust 标准库
-//!        严格按照 ECMA-376 Open Packaging Conventions (OPC) 与 PKWARE ZIP 规范（带精确 IEEE 802.3
-//!        CRC-32 校验和与标准 DOS 时间戳）生成标准 `.xlsx` 工作簿；
-//!      - 严格遵守 Microsoft Excel 2007~365（含 32 位/64 位）、WPS 表格与 LibreOffice Calc
-//!        的样式表、保留填充槽位（`none` / `gray125`）、控制字符净化与单元格类型规范，打开零报错、零修复弹窗；
-//!      - 静态 XML 模板统一采用三重井号原始字符串定界符 `r###"..."###`，彻底杜绝 Excel 数字格式串
-//!        `#,##0.00` 中的 `"#` 触发原始字符串提前闭合。
-//!   2. 【多工作表审计级土方计算书结构】：
-//!      - 工作表 1《`1_工程概况与土方汇总`》：工程名称、导出时间、统一主 RTC 坐标原点、多期测绘数据与
-//!        三角网台账、全部已归档土方算量方案对比总表（三棱柱 / 微分 / 方格网 / 横断面 / 平衡标高）；
-//!      - 工作表 2《`2_方格网逐格明细`》（存在方格网算量成果时自动生成）：无截断全量导出全部有效方格，
-//!        含行列编号、标准/残缺标记、格心大地坐标 (E, N)、四角点原地面高程/设计高程/施工高差及单格
-//!        挖填方量与面积，末尾自带可交互复核的 Excel `SUM(...)` 审计汇总公式与预计算缓存值；
-//!      - 工作表 3《`3_横断面逐桩号明细`》（存在横断面算量成果时自动生成）：无截断全量导出按里程升序排列的
-//!        逐桩号明细（标准 `K0+020.00` 桩号、里程、桩距、中桩大地坐标与原/设高程、有效断面宽度、挖填面积、
-//!        分段挖填方量及累计挖填方量），末尾自带 `SUM(...)` 审计公式；
-//!      - 工作表 4《`4_实时剖面核验数据`》（存在实时剖面对比成果时自动生成）：逐采样点导出里程、大地坐标 (E, N)、
-//!        各期实测/设计大地高程及首两期高差，便于甲方或监理在 Excel 中直接绘制二次核验折线图。
-//!   3. 【企业级原子防损落盘与安全边界防护】：
-//!      - 先写入同目录 `.tmp` 临时文件并调用 `sync_all()` 强制落盘，再通过 `.bak` 备份回滚保护原子替换
-//!        目标 `.xlsx`，防止文件被 Excel 独占打开或中途断电造成原有计算书损毁；
-//!      - 严格防御 Excel 1,048,576 行上限、非有限浮点 (`NaN`/`Inf`) 污染与非法 XML 1.0 控制字符。
+//!      - 直接基于 Rust 标准库严格按照 ECMA-376 OPC 与 PKWARE ZIP 规范（带精确 IEEE 802.3 CRC-32
+//!        校验和与标准 MS-DOS 时间戳）生成标准 `.xlsx` 工作簿；
+//!      - 静态 XML 样式与关系模板统一采用三重井号原始字符串定界符 `r###"..."###`，彻底免疫 Excel
+//!        千分位数字格式 `#,##0.00` 中的 `"#` 序列，零报错、零修复弹窗兼容 Excel 2007~365 与 WPS。
+//!   2. 【五工作表审计级土方工程计算书体系】：
+//!      - 工作表 1《`1_工程概况与土方汇总`》：工程档案、统一主 RTC 坐标原点、多期测绘数据台账、
+//!        全部已归档算量方案对比总表（含三棱柱 / 微分 / 方格网 / 横断面 / 平衡标高 / 多地层剥离）；
+//!      - 工作表 2《`2_方格网逐格明细`》：全量无截断导出所有有效方格四角大地高程与挖填方量，带 `SUM` 公式；
+//!      - 工作表 3《`3_横断面逐桩号明细`》：全量无截断导出逐桩号中桩高程、挖填面积、分段及累计方量，带 `SUM` 公式；
+//!      - 工作表 4《`4_实时剖面核验数据`》：逐采样点导出里程、大地坐标 (E, N)、各期高程及首两期高差；
+//!      - 工作表 5《`5_多地层土石方剥离计量`》（第四阶段新增）：无截断导出表土、土方、强风化、坚石等各岩土
+//!        分层的精确挖方体积、开挖面积、平均/最大厚度、体积占比、定额综合单价与分项预算造价，末尾自动附带
+//!        `SUM(...)` 总挖方量与估算总造价实时复核公式。
+//!   3. 【企业级原子防损落盘】：
+//!      - 先写同目录 `.tmp` 临时文件并 `sync_all()` 刷盘，再通过 `.bak` 回滚保护原子替换目标文件。
 
-use crate::kernel_ffi::{GeoGridCellDetail, GeoSectionStationSummary};
+use crate::kernel_ffi::{GeoGridCellDetail, GeoSectionStationSummary, StratumLayerRecordDto};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Excel 单个工作表允许的最大数据行安全上限（预留表头与汇总行，避免突破 1,048,576 行硬上限）
+/// Excel 单工作表数据行安全上限（预留表头与合计行，防突破 1,048,576 硬上限）
 const EXCEL_MAX_DATA_ROWS: usize = 1_048_500;
 
 // ==============================================================================
 // 一、外部调用入参与导出统计 DTO（与前端 TypeScript 契约严格对齐）
 // ==============================================================================
 
-/// 单个测绘期数摘要（用于写入工作表 1 的测绘数据台账）
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExcelPeriodSummaryDto {
@@ -52,7 +44,6 @@ pub struct ExcelPeriodSummaryDto {
     pub max_global_z: f64,
 }
 
-/// 单个归档土方算量方案摘要（用于写入工作表 1 的算量汇总对比总表）
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExcelEarthworkTaskDto {
@@ -71,7 +62,6 @@ pub struct ExcelEarthworkTaskDto {
     pub created_at_text: String,
 }
 
-/// 实时剖面核验单期高程列 DTO（用于写入工作表 4）
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExcelProfileSeriesDto {
@@ -79,7 +69,6 @@ pub struct ExcelProfileSeriesDto {
     pub global_z: Vec<Option<f64>>,
 }
 
-/// 实时剖面核验完整表 DTO（可选）
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExcelProfileSheetDto {
@@ -90,7 +79,7 @@ pub struct ExcelProfileSheetDto {
     pub series: Vec<ExcelProfileSeriesDto>,
 }
 
-/// 前端发起 `.xlsx` 审计级土方计算书导出时的顶层输入载荷
+/// 前端发起 `.xlsx` 审计级土方计算书导出时的顶层输入载荷 (v3.3.0)
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExcelExportRequestDto {
@@ -107,6 +96,8 @@ pub struct ExcelExportRequestDto {
     pub include_grid_sheet: bool,
     #[serde(default = "default_true")]
     pub include_section_sheet: bool,
+    #[serde(default = "default_true")]
+    pub include_strata_sheet: bool,
     #[serde(default)]
     pub profile_sheet: Option<ExcelProfileSheetDto>,
 }
@@ -115,7 +106,7 @@ fn default_true() -> bool {
     true
 }
 
-/// `.xlsx` 导出成果统计摘要
+/// `.xlsx` 导出成果统计摘要 (v3.3.0)
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExcelExportSummaryDto {
@@ -123,6 +114,7 @@ pub struct ExcelExportSummaryDto {
     pub grid_rows_written: u32,
     pub section_rows_written: u32,
     pub profile_rows_written: u32,
+    pub strata_rows_written: u32,
     pub bytes_written: u64,
     pub elapsed_seconds: f64,
 }
@@ -168,18 +160,17 @@ impl PureZipWriter {
 
         let crc = compute_crc32(data);
 
-        // 写入 Local File Header（固定 30 字节 + UTF-8 文件名）
-        self.buffer.extend_from_slice(&0x0403_4B50u32.to_le_bytes()); // 本地文件头签名
-        self.buffer.extend_from_slice(&20u16.to_le_bytes()); // 解压所需最低版本 2.0
-        self.buffer.extend_from_slice(&0x0800u16.to_le_bytes()); // 通用位标志：Bit11 UTF-8 路径
-        self.buffer.extend_from_slice(&0u16.to_le_bytes()); // 压缩方式 0 = STORED（全平台零依赖兼容）
+        self.buffer.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        self.buffer.extend_from_slice(&20u16.to_le_bytes());
+        self.buffer.extend_from_slice(&0x0800u16.to_le_bytes());
+        self.buffer.extend_from_slice(&0u16.to_le_bytes());
         self.buffer.extend_from_slice(&self.dos_time.to_le_bytes());
         self.buffer.extend_from_slice(&self.dos_date.to_le_bytes());
         self.buffer.extend_from_slice(&crc.to_le_bytes());
         self.buffer.extend_from_slice(&size_u32.to_le_bytes());
         self.buffer.extend_from_slice(&size_u32.to_le_bytes());
         self.buffer.extend_from_slice(&name_len.to_le_bytes());
-        self.buffer.extend_from_slice(&0u16.to_le_bytes()); // Extra field length
+        self.buffer.extend_from_slice(&0u16.to_le_bytes());
         self.buffer.extend_from_slice(name_bytes);
         self.buffer.extend_from_slice(data);
 
@@ -196,26 +187,25 @@ impl PureZipWriter {
         let cd_offset = u32::try_from(self.buffer.len())
             .map_err(|_| "Excel 工作簿中央目录偏移超过 ZIP32 上限".to_string())?;
 
-        // 写入 Central Directory Headers
         for e in &self.entries {
             let name_bytes = e.name.as_bytes();
             let name_len = name_bytes.len() as u16;
-            self.buffer.extend_from_slice(&0x0201_4B50u32.to_le_bytes()); // 中央目录签名
-            self.buffer.extend_from_slice(&20u16.to_le_bytes()); // 创建版本
-            self.buffer.extend_from_slice(&20u16.to_le_bytes()); // 解压版本
-            self.buffer.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 标志
-            self.buffer.extend_from_slice(&0u16.to_le_bytes()); // STORED
+            self.buffer.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            self.buffer.extend_from_slice(&20u16.to_le_bytes());
+            self.buffer.extend_from_slice(&20u16.to_le_bytes());
+            self.buffer.extend_from_slice(&0x0800u16.to_le_bytes());
+            self.buffer.extend_from_slice(&0u16.to_le_bytes());
             self.buffer.extend_from_slice(&self.dos_time.to_le_bytes());
             self.buffer.extend_from_slice(&self.dos_date.to_le_bytes());
             self.buffer.extend_from_slice(&e.crc32.to_le_bytes());
             self.buffer.extend_from_slice(&e.size.to_le_bytes());
             self.buffer.extend_from_slice(&e.size.to_le_bytes());
             self.buffer.extend_from_slice(&name_len.to_le_bytes());
-            self.buffer.extend_from_slice(&0u16.to_le_bytes()); // Extra len
-            self.buffer.extend_from_slice(&0u16.to_le_bytes()); // Comment len
-            self.buffer.extend_from_slice(&0u16.to_le_bytes()); // Disk number start
-            self.buffer.extend_from_slice(&0u16.to_le_bytes()); // Internal attrs
-            self.buffer.extend_from_slice(&0u32.to_le_bytes()); // External attrs
+            self.buffer.extend_from_slice(&0u16.to_le_bytes());
+            self.buffer.extend_from_slice(&0u16.to_le_bytes());
+            self.buffer.extend_from_slice(&0u16.to_le_bytes());
+            self.buffer.extend_from_slice(&0u16.to_le_bytes());
+            self.buffer.extend_from_slice(&0u32.to_le_bytes());
             self.buffer
                 .extend_from_slice(&e.local_header_offset.to_le_bytes());
             self.buffer.extend_from_slice(name_bytes);
@@ -226,21 +216,18 @@ impl PureZipWriter {
         let entry_count = u16::try_from(self.entries.len())
             .map_err(|_| "Excel 工作簿内部条目数超限".to_string())?;
 
-        // 写入 End of Central Directory Record (EOCD, 固定 22 字节)
         self.buffer.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
-        self.buffer.extend_from_slice(&0u16.to_le_bytes()); // Disk number
-        self.buffer.extend_from_slice(&0u16.to_le_bytes()); // Start disk
+        self.buffer.extend_from_slice(&0u16.to_le_bytes());
+        self.buffer.extend_from_slice(&0u16.to_le_bytes());
         self.buffer.extend_from_slice(&entry_count.to_le_bytes());
         self.buffer.extend_from_slice(&entry_count.to_le_bytes());
         self.buffer.extend_from_slice(&cd_size.to_le_bytes());
         self.buffer.extend_from_slice(&cd_offset.to_le_bytes());
-        self.buffer.extend_from_slice(&0u16.to_le_bytes()); // Comment len
-
+        self.buffer.extend_from_slice(&0u16.to_le_bytes());
         Ok(self.buffer)
     }
 }
 
-/// 标准 IEEE 802.3 CRC-32（多项式 0xEDB88320）快速查表实现
 fn compute_crc32(data: &[u8]) -> u32 {
     static CRC_TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     let table = CRC_TABLE.get_or_init(|| {
@@ -267,7 +254,6 @@ fn compute_crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// 获取当前 UTC 日历年月日时分秒（不依赖外部时间库）
 fn current_calendar_ymd_hms() -> (i32, u32, u32, u32, u32, u32) {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -307,7 +293,10 @@ fn current_iso_timestamp() -> String {
 
 fn current_display_timestamp() -> String {
     let (y, m, d, hh, mm, ss) = current_calendar_ymd_hms();
-    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} (UTC)", y, m, d, hh, mm, ss)
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} (UTC)",
+        y, m, d, hh, mm, ss
+    )
 }
 
 // ==============================================================================
@@ -315,21 +304,20 @@ fn current_display_timestamp() -> String {
 // ==============================================================================
 
 mod style {
-    pub const TITLE_BANNER: u32 = 1; // 深蓝白字 14pt 居中标题通栏
-    pub const SECTION_HDR: u32 = 2; // 浅蓝深字 11pt 章节副标题
-    pub const TABLE_HDR: u32 = 3; // 钢蓝白字 10pt 表头（自动换行）
-    pub const TEXT_LEFT: u32 = 4; // 正文左对齐带细边框
-    pub const TEXT_CENTER: u32 = 5; // 正文居中带细边框
-    pub const NUM_DEC2: u32 = 6; // 两位小数千分位 (#,##0.00)
-    pub const NUM_DEC3: u32 = 7; // 三位小数千分位 (#,##0.000)
-    pub const NUM_INT: u32 = 8; // 整数千分位 (#,##0)
-    pub const TOTAL_TEXT: u32 = 9; // 汇总行粗体居中浅底
-    pub const TOTAL_DEC2: u32 = 10; // 汇总行粗体两位小数
-    pub const CUT_DEC2: u32 = 11; // 挖方深红高亮两位小数
-    pub const FILL_DEC2: u32 = 12; // 填方深蓝高亮两位小数
+    pub const TITLE_BANNER: u32 = 1;
+    pub const SECTION_HDR: u32 = 2;
+    pub const TABLE_HDR: u32 = 3;
+    pub const TEXT_LEFT: u32 = 4;
+    pub const TEXT_CENTER: u32 = 5;
+    pub const NUM_DEC2: u32 = 6;
+    pub const NUM_DEC3: u32 = 7;
+    pub const NUM_INT: u32 = 8;
+    pub const TOTAL_TEXT: u32 = 9;
+    pub const TOTAL_DEC2: u32 = 10;
+    pub const CUT_DEC2: u32 = 11;
+    pub const FILL_DEC2: u32 = 12;
 }
 
-/// 将 0-based 列号转换为 Excel 列字母（0 -> "A", 25 -> "Z", 26 -> "AA"）
 fn col_letter(col_zero_based: usize) -> String {
     let mut n = col_zero_based + 1;
     let mut chars = Vec::new();
@@ -342,7 +330,6 @@ fn col_letter(col_zero_based: usize) -> String {
     chars.into_iter().collect()
 }
 
-/// XML 1.0 严格文本转义并剔除会导致 Excel 弹出修复提示的非法低位控制字符
 fn escape_xml_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 8);
     for ch in raw.chars() {
@@ -362,7 +349,6 @@ fn escape_xml_text(raw: &str) -> String {
     out
 }
 
-/// 净化 Excel 工作表标签名（禁用 `: \ / ? * [ ]` 并截断至 31 字符以内）
 fn sanitize_sheet_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -377,7 +363,6 @@ fn sanitize_sheet_name(raw: &str) -> String {
     }
 }
 
-/// 格式化国内工程标准桩号文本（如 125.5 -> "K0+125.50"）
 fn format_station_mileage(mileage_m: f64) -> String {
     if !mileage_m.is_finite() {
         return "K0+000.00".to_string();
@@ -389,7 +374,6 @@ fn format_station_mileage(mileage_m: f64) -> String {
     format!("{}K{}+{:06.2}", sign, km, rem)
 }
 
-/// 高性能流式工作表 XML 构建器（预分配缓冲，减少高频堆分配）
 struct SheetXmlBuilder {
     name: String,
     col_widths: Vec<f64>,
@@ -470,7 +454,6 @@ impl SheetXmlBuilder {
         ));
     }
 
-    /// 写入带实时审计公式与预计算缓存值的单元格（打开 Excel 即显数值且点击可复核公式）
     fn cell_formula_number(
         &mut self,
         col_idx: usize,
@@ -498,7 +481,6 @@ impl SheetXmlBuilder {
         ));
     }
 
-    /// 写入跨全表宽度的通栏标题或章节副标题行（自动补齐整行边框避免合并单元格缺边）
     fn push_merged_banner(&mut self, title: &str, col_span: usize, style_id: u32, height_pt: f64) {
         let span = col_span.max(1);
         let r = self.begin_row(Some(height_pt));
@@ -536,7 +518,6 @@ impl SheetXmlBuilder {
         xml.push_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">");
         xml.push_str(&format!("<dimension ref=\"A1:{}{}\"/>", last_col, last_row));
 
-        // 视图配置与冻结表头窗格
         xml.push_str("<sheetViews><sheetView ");
         if is_first_sheet {
             xml.push_str("tabSelected=\"1\" ");
@@ -552,7 +533,6 @@ impl SheetXmlBuilder {
         xml.push_str("</sheetView></sheetViews>");
         xml.push_str("<sheetFormatPr defaultRowHeight=\"19\"/>");
 
-        // 列宽定义
         if !self.col_widths.is_empty() {
             xml.push_str("<cols>");
             for (idx, &w) in self.col_widths.iter().enumerate() {
@@ -571,7 +551,6 @@ impl SheetXmlBuilder {
         xml.push_str(&self.body);
         xml.push_str("</sheetData>");
 
-        // 合并单元格清单（必须严格位于 </sheetData> 之后）
         if !self.merges.is_empty() {
             xml.push_str(&format!("<mergeCells count=\"{}\">", self.merges.len()));
             for m in &self.merges {
@@ -580,7 +559,6 @@ impl SheetXmlBuilder {
             xml.push_str("</mergeCells>");
         }
 
-        // 页面默认横向适配打印（便于直接打印交付甲方审计）
         xml.push_str("<pageMargins left=\"0.5\" right=\"0.5\" top=\"0.6\" bottom=\"0.6\" header=\"0.3\" footer=\"0.3\"/>");
         xml.push_str("<pageSetup orientation=\"landscape\" fitToWidth=\"1\" fitToHeight=\"0\"/>");
         xml.push_str("</worksheet>");
@@ -590,19 +568,16 @@ impl SheetXmlBuilder {
 }
 
 // ==============================================================================
-// 四、四大标准审计级工作表生成器
+// 四、五大标准审计级工作表生成器
 // ==============================================================================
 
-/// 工作表 1：《1_工程概况与土方汇总》
 fn build_overview_sheet(req: &ExcelExportRequestDto) -> (String, String) {
-    let widths = vec![18.0, 14.0, 22.0, 22.0, 20.0, 15.0, 15.0, 15.0, 15.0, 26.0, 20.0];
+    let widths = vec![18.0, 16.0, 22.0, 22.0, 20.0, 15.0, 15.0, 15.0, 15.0, 28.0, 20.0];
     let mut sh = SheetXmlBuilder::new("1_工程概况与土方汇总", widths, 0, 16 * 1024);
 
-    // 1. 顶部工程计算书通栏标题
     let title = format!("{} — 土方工程计量与审计计算书", req.project_name);
     sh.push_merged_banner(&title, 11, style::TITLE_BANNER, 30.0);
 
-    // 2. 工程基本信息档案块
     sh.push_merged_banner("一、工程基础档案与坐标基准", 11, style::SECTION_HDR, 22.0);
     let rtc_str = if req.rtc_initialized {
         format!(
@@ -650,7 +625,6 @@ fn build_overview_sheet(req: &ExcelExportRequestDto) -> (String, String) {
 
     sh.push_blank_row();
 
-    // 3. 多期测绘数据与地形三角网台账
     sh.push_merged_banner(
         "二、多期测绘原始数据与地形三角网 (TIN) 台账",
         11,
@@ -720,7 +694,6 @@ fn build_overview_sheet(req: &ExcelExportRequestDto) -> (String, String) {
 
     sh.push_blank_row();
 
-    // 4. 全部已归档土方算量方案汇总对比总表
     sh.push_merged_banner("三、土方工程量算量方案汇总总表", 11, style::SECTION_HDR, 22.0);
     sh.push_header_row(&[
         "方案名称",
@@ -764,7 +737,6 @@ fn build_overview_sheet(req: &ExcelExportRequestDto) -> (String, String) {
     sh.into_xml(true)
 }
 
-/// 工作表 2：《2_方格网逐格明细》（全量无截断，带四角点大地高程与实时 SUM 审计公式）
 fn build_grid_cells_sheet(
     project_name: &str,
     rtc: [f64; 3],
@@ -788,27 +760,10 @@ fn build_grid_cells_sheet(
     );
     sh.push_merged_banner(&banner, 21, style::TITLE_BANNER, 26.0);
     sh.push_header_row(&[
-        "序号",
-        "方格编号",
-        "单元格类型",
-        "格心大地E(m)",
-        "格心大地N(m)",
-        "左下原高H0",
-        "左下设高H0'",
-        "左下高差ΔH0",
-        "右下原高H1",
-        "右下设高H1'",
-        "右下高差ΔH1",
-        "右上原高H2",
-        "右上设高H2'",
-        "右上高差ΔH2",
-        "左上原高H3",
-        "左上设高H3'",
-        "左上高差ΔH3",
-        "挖方量(m³)",
-        "填方量(m³)",
-        "挖方面积(m²)",
-        "填方面积(m²)",
+        "序号", "方格编号", "单元格类型", "格心大地E(m)", "格心大地N(m)", "左下原高H0",
+        "左下设高H0'", "左下高差ΔH0", "右下原高H1", "右下设高H1'", "右下高差ΔH1", "右上原高H2",
+        "右上设高H2'", "右上高差ΔH2", "左上原高H3", "左上设高H3'", "左上高差ΔH3", "挖方量(m³)",
+        "填方量(m³)", "挖方面积(m²)", "填方面积(m²)",
     ]);
 
     let first_data_row = sh.current_row + 1;
@@ -826,18 +781,10 @@ fn build_grid_cells_sheet(
 
         sh.begin_row(None);
         sh.cell_u64(0, (idx + 1) as u64, style::NUM_INT);
-        sh.cell_text(
-            1,
-            &format!("R{}C{}", c.row + 1, c.col + 1),
-            style::TEXT_CENTER,
-        );
+        sh.cell_text(1, &format!("R{}C{}", c.row + 1, c.col + 1), style::TEXT_CENTER);
         sh.cell_text(
             2,
-            if c.is_partial_cell {
-                "边缘残缺格"
-            } else {
-                "标准完整格"
-            },
+            if c.is_partial_cell { "边缘残缺格" } else { "标准完整格" },
             style::TEXT_CENTER,
         );
         sh.cell_number(3, rtc[0] + c.center_local_x, style::NUM_DEC3);
@@ -878,37 +825,16 @@ fn build_grid_cells_sheet(
         for c in 2..17 {
             sh.cell_text(c, "", style::TOTAL_TEXT);
         }
-        sh.cell_formula_number(
-            17,
-            &format!("SUM(R{}:R{})", first_data_row, last_data_row),
-            sum_cut_v,
-            style::TOTAL_DEC2,
-        );
-        sh.cell_formula_number(
-            18,
-            &format!("SUM(S{}:S{})", first_data_row, last_data_row),
-            sum_fill_v,
-            style::TOTAL_DEC2,
-        );
-        sh.cell_formula_number(
-            19,
-            &format!("SUM(T{}:T{})", first_data_row, last_data_row),
-            sum_cut_a,
-            style::TOTAL_DEC2,
-        );
-        sh.cell_formula_number(
-            20,
-            &format!("SUM(U{}:U{})", first_data_row, last_data_row),
-            sum_fill_a,
-            style::TOTAL_DEC2,
-        );
+        sh.cell_formula_number(17, &format!("SUM(R{}:R{})", first_data_row, last_data_row), sum_cut_v, style::TOTAL_DEC2);
+        sh.cell_formula_number(18, &format!("SUM(S{}:S{})", first_data_row, last_data_row), sum_fill_v, style::TOTAL_DEC2);
+        sh.cell_formula_number(19, &format!("SUM(T{}:T{})", first_data_row, last_data_row), sum_cut_a, style::TOTAL_DEC2);
+        sh.cell_formula_number(20, &format!("SUM(U{}:U{})", first_data_row, last_data_row), sum_fill_a, style::TOTAL_DEC2);
         sh.end_row();
     }
 
     (sh.into_xml(false), max_rows as u32)
 }
 
-/// 工作表 3：《3_横断面逐桩号明细》（全量无截断，含桩号、桩距、中桩大地高程、累计方量与实时 SUM 公式）
 fn build_section_stations_sheet(
     project_name: &str,
     rtc: [f64; 3],
@@ -932,22 +858,9 @@ fn build_section_stations_sheet(
     );
     sh.push_merged_banner(&banner, 16, style::TITLE_BANNER, 26.0);
     sh.push_header_row(&[
-        "序号",
-        "里程桩号",
-        "里程数值(m)",
-        "桩距L(m)",
-        "中桩大地E(m)",
-        "中桩大地N(m)",
-        "中桩原高H(m)",
-        "中桩设高H'(m)",
-        "中桩高差ΔH",
-        "有效宽度(m)",
-        "挖方面积(m²)",
-        "填方面积(m²)",
-        "分段挖方(m³)",
-        "分段填方(m³)",
-        "累计挖方(m³)",
-        "累计填方(m³)",
+        "序号", "里程桩号", "里程数值(m)", "桩距L(m)", "中桩大地E(m)", "中桩大地N(m)",
+        "中桩原高H(m)", "中桩设高H'(m)", "中桩高差ΔH", "有效宽度(m)", "挖方面积(m²)",
+        "填方面积(m²)", "分段挖方(m³)", "分段填方(m³)", "累计挖方(m³)", "累计填方(m³)",
     ]);
 
     let first_data_row = sh.current_row + 1;
@@ -1012,18 +925,8 @@ fn build_section_stations_sheet(
         for c in 2..12 {
             sh.cell_text(c, "", style::TOTAL_TEXT);
         }
-        sh.cell_formula_number(
-            12,
-            &format!("SUM(M{}:M{})", first_data_row, last_data_row),
-            cum_cut,
-            style::TOTAL_DEC2,
-        );
-        sh.cell_formula_number(
-            13,
-            &format!("SUM(N{}:N{})", first_data_row, last_data_row),
-            cum_fill,
-            style::TOTAL_DEC2,
-        );
+        sh.cell_formula_number(12, &format!("SUM(M{}:M{})", first_data_row, last_data_row), cum_cut, style::TOTAL_DEC2);
+        sh.cell_formula_number(13, &format!("SUM(N{}:N{})", first_data_row, last_data_row), cum_fill, style::TOTAL_DEC2);
         sh.cell_number(14, cum_cut, style::TOTAL_DEC2);
         sh.cell_number(15, cum_fill, style::TOTAL_DEC2);
         sh.end_row();
@@ -1032,7 +935,6 @@ fn build_section_stations_sheet(
     (sh.into_xml(false), max_rows as u32)
 }
 
-/// 工作表 4：《4_实时剖面核验数据》（导出多期高程对比采样表及首两期高差列）
 fn build_profile_sheet(
     project_name: &str,
     prof: &ExcelProfileSheetDto,
@@ -1090,8 +992,7 @@ fn build_profile_sheet(
         sh.cell_number(3, prof.plan_northing[i], style::NUM_DEC3);
 
         for (s_idx, s) in prof.series.iter().enumerate() {
-            let val = s.global_z.get(i).copied().flatten();
-            if let Some(h) = val {
+            if let Some(h) = s.global_z.get(i).copied().flatten() {
                 sh.cell_number(4 + s_idx, h, style::NUM_DEC3);
             } else {
                 sh.cell_text(4 + s_idx, "---", style::TEXT_CENTER);
@@ -1120,18 +1021,103 @@ fn build_profile_sheet(
                 _ => sh.cell_text(diff_col, "---", style::TEXT_CENTER),
             }
         }
-
         sh.end_row();
     }
 
     (sh.into_xml(false), row_cnt as u32)
 }
 
+/// 工作表 5（第四阶段新增）：《5_多地层土石方剥离计量》（含分项预算造价与实时 SUM 审计公式）
+fn build_strata_layers_sheet(
+    project_name: &str,
+    layers: &[StratumLayerRecordDto],
+) -> ((String, String), u32) {
+    let widths = vec![8.0, 22.0, 16.0, 15.0, 14.0, 14.0, 12.0, 15.0, 18.0];
+    let mut sh = SheetXmlBuilder::new("5_多地层土石方剥离计量", widths, 2, 12 * 1024);
+
+    let banner = format!(
+        "{} — 多地层土石方分层剥离计量与预算造价汇总表（共 {} 个岩土分层）",
+        project_name,
+        layers.len()
+    );
+    sh.push_merged_banner(&banner, 9, style::TITLE_BANNER, 26.0);
+    sh.push_header_row(&[
+        "层号",
+        "岩土分层名称",
+        "精确挖方量(m³)",
+        "开挖面积(m²)",
+        "平均开挖厚(m)",
+        "最大开挖厚(m)",
+        "挖方占比(%)",
+        "综合单价(元/m³)",
+        "分项估算造价(元)",
+    ]);
+
+    let first_data_row = sh.current_row + 1;
+    let mut sum_vol = 0.0f64;
+    let mut sum_pct = 0.0f64;
+    let mut sum_cost = 0.0f64;
+
+    for (idx, l) in layers.iter().enumerate() {
+        sum_vol += l.cut_volume_m3;
+        sum_pct += l.volume_ratio_pct;
+        sum_cost += l.estimated_cost_cny;
+
+        sh.begin_row(Some(21.0));
+        sh.cell_u64(0, (idx + 1) as u64, style::NUM_INT);
+        sh.cell_text(1, &l.name, style::TEXT_LEFT);
+        sh.cell_number(2, l.cut_volume_m3, style::CUT_DEC2);
+        sh.cell_number(3, l.cut_area_m2, style::NUM_DEC2);
+        sh.cell_number(4, l.avg_cut_thickness_m, style::NUM_DEC3);
+        sh.cell_number(5, l.max_cut_thickness_m, style::NUM_DEC3);
+        sh.cell_number(6, l.volume_ratio_pct, style::NUM_DEC2);
+        sh.cell_number(7, l.unit_price_cny, style::NUM_DEC2);
+        sh.cell_formula_number(
+            8,
+            &format!("C{}*H{}", sh.current_row, sh.current_row),
+            l.estimated_cost_cny,
+            style::NUM_DEC2,
+        );
+        sh.end_row();
+    }
+
+    let last_data_row = sh.current_row;
+    if last_data_row >= first_data_row {
+        sh.begin_row(Some(23.0));
+        sh.cell_text(0, "合计", style::TOTAL_TEXT);
+        sh.cell_text(1, &format!("共 {} 岩土层", layers.len()), style::TOTAL_TEXT);
+        sh.cell_formula_number(
+            2,
+            &format!("SUM(C{}:C{})", first_data_row, last_data_row),
+            sum_vol,
+            style::TOTAL_DEC2,
+        );
+        sh.cell_text(3, "---", style::TOTAL_TEXT);
+        sh.cell_text(4, "---", style::TOTAL_TEXT);
+        sh.cell_text(5, "---", style::TOTAL_TEXT);
+        sh.cell_formula_number(
+            6,
+            &format!("SUM(G{}:G{})", first_data_row, last_data_row),
+            sum_pct,
+            style::TOTAL_DEC2,
+        );
+        sh.cell_text(7, "---", style::TOTAL_TEXT);
+        sh.cell_formula_number(
+            8,
+            &format!("SUM(I{}:I{})", first_data_row, last_data_row),
+            sum_cost,
+            style::TOTAL_DEC2,
+        );
+        sh.end_row();
+    }
+
+    (sh.into_xml(false), layers.len() as u32)
+}
+
 // ==============================================================================
 // 五、OOXML 核心元文件生成与原子防损写盘主入口
 // ==============================================================================
 
-/// 生成符合 ECMA-376 规范的样式表 XML（采用三重井号原始字符串 `r###"..."###` 彻底免疫 `#,##0.00` 中的 `"#`）
 fn build_styles_xml() -> String {
     r###"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -1217,7 +1203,7 @@ fn build_root_rels_xml() -> String {
     r###"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
   <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
 </Relationships>"###
         .to_string()
@@ -1270,8 +1256,8 @@ fn build_core_props_xml(project_name: &str) -> String {
          xmlns:dcterms=\"http://purl.org/dc/terms/\" \
          xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
          <dc:title>{} 土方工程计算书</dc:title>\
-         <dc:creator>GeoStudio 3D v3.2</dc:creator>\
-         <cp:lastModifiedBy>GeoStudio 3D v3.2</cp:lastModifiedBy>\
+         <dc:creator>GeoStudio 3D v3.3</dc:creator>\
+         <cp:lastModifiedBy>GeoStudio 3D v3.3</cp:lastModifiedBy>\
          <dcterms:created xsi:type=\"dcterms:W3CDTF\">{}</dcterms:created>\
          <dcterms:modified xsi:type=\"dcterms:W3CDTF\">{}</dcterms:modified>\
          </cp:coreProperties>",
@@ -1298,7 +1284,6 @@ fn build_app_props_xml(sheet_names: &[String]) -> String {
     )
 }
 
-/// 原子防损写出 `.xlsx` 文件至磁盘（写 `.tmp` -> `sync_all()` -> `.bak` 回滚保护替换）
 fn write_bytes_atomically(file_path: &str, bytes: &[u8]) -> Result<(), String> {
     let trimmed = file_path.trim();
     if trimmed.is_empty() {
@@ -1355,31 +1340,30 @@ fn write_bytes_atomically(file_path: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// 导出审计级多工作表 `.xlsx` 土方工程计算书主入口函数
+/// 导出审计级多工作表 `.xlsx` 土方工程计算书主入口（含第四阶段附表 5 多地层剥离计量）
 pub fn export_earthwork_xlsx_report(
     file_path: &str,
     req: &ExcelExportRequestDto,
     rtc_origin: [f64; 3],
     grid_cells: &[GeoGridCellDetail],
     section_stations: &[GeoSectionStationSummary],
+    strata_layers: &[StratumLayerRecordDto],
 ) -> Result<ExcelExportSummaryDto, String> {
     let t0 = Instant::now();
-    let mut sheets: Vec<(String, String)> = Vec::with_capacity(4);
+    let mut sheets: Vec<(String, String)> = Vec::with_capacity(5);
     let mut grid_rows_written: u32 = 0;
     let mut section_rows_written: u32 = 0;
     let mut profile_rows_written: u32 = 0;
+    let mut strata_rows_written: u32 = 0;
 
-    // 工作表 1：工程概况与土方汇总（恒定包含）
     sheets.push(build_overview_sheet(req));
 
-    // 工作表 2：国标方格网法全量逐格明细表
     if req.include_grid_sheet && !grid_cells.is_empty() {
         let (sheet, rows) = build_grid_cells_sheet(&req.project_name, rtc_origin, grid_cells);
         sheets.push(sheet);
         grid_rows_written = rows;
     }
 
-    // 工作表 3：线性工程横断面法全量逐桩号明细表
     if req.include_section_sheet && !section_stations.is_empty() {
         let (sheet, rows) =
             build_section_stations_sheet(&req.project_name, rtc_origin, section_stations);
@@ -1387,7 +1371,6 @@ pub fn export_earthwork_xlsx_report(
         section_rows_written = rows;
     }
 
-    // 工作表 4：实时多期高程剖面核验采样明细表
     if let Some(ref prof) = req.profile_sheet {
         if !prof.distances_m.is_empty() && !prof.series.is_empty() {
             let (sheet, rows) = build_profile_sheet(&req.project_name, prof);
@@ -1396,36 +1379,26 @@ pub fn export_earthwork_xlsx_report(
         }
     }
 
+    if req.include_strata_sheet && !strata_layers.is_empty() {
+        let (sheet, rows) = build_strata_layers_sheet(&req.project_name, strata_layers);
+        sheets.push(sheet);
+        strata_rows_written = rows;
+    }
+
     let sheet_names: Vec<String> = sheets.iter().map(|(n, _)| n.clone()).collect();
     let sheet_count = sheets.len();
 
     let mut zip = PureZipWriter::new();
-    zip.add_file(
-        "[Content_Types].xml",
-        build_content_types_xml(sheet_count).as_bytes(),
-    )?;
+    zip.add_file("[Content_Types].xml", build_content_types_xml(sheet_count).as_bytes())?;
     zip.add_file("_rels/.rels", build_root_rels_xml().as_bytes())?;
-    zip.add_file(
-        "docProps/core.xml",
-        build_core_props_xml(&req.project_name).as_bytes(),
-    )?;
-    zip.add_file(
-        "docProps/app.xml",
-        build_app_props_xml(&sheet_names).as_bytes(),
-    )?;
-    zip.add_file(
-        "xl/workbook.xml",
-        build_workbook_xml(&sheet_names).as_bytes(),
-    )?;
-    zip.add_file(
-        "xl/_rels/workbook.xml.rels",
-        build_workbook_rels_xml(sheet_count).as_bytes(),
-    )?;
+    zip.add_file("docProps/core.xml", build_core_props_xml(&req.project_name).as_bytes())?;
+    zip.add_file("docProps/app.xml", build_app_props_xml(&sheet_names).as_bytes())?;
+    zip.add_file("xl/workbook.xml", build_workbook_xml(&sheet_names).as_bytes())?;
+    zip.add_file("xl/_rels/workbook.xml.rels", build_workbook_rels_xml(sheet_count).as_bytes())?;
     zip.add_file("xl/styles.xml", build_styles_xml().as_bytes())?;
 
     for (idx, (_, sheet_xml)) in sheets.into_iter().enumerate() {
-        let part_path = format!("xl/worksheets/sheet{}.xml", idx + 1);
-        zip.add_file(&part_path, sheet_xml.as_bytes())?;
+        zip.add_file(&format!("xl/worksheets/sheet{}.xml", idx + 1), sheet_xml.as_bytes())?;
     }
 
     let xlsx_bytes = zip.finish()?;
@@ -1436,6 +1409,7 @@ pub fn export_earthwork_xlsx_report(
         grid_rows_written,
         section_rows_written,
         profile_rows_written,
+        strata_rows_written,
         bytes_written: xlsx_bytes.len() as u64,
         elapsed_seconds: t0.elapsed().as_secs_f64(),
     })

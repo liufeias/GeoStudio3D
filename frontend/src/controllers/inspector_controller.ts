@@ -1,22 +1,25 @@
 /**
  * @file inspector_controller.ts
- * @brief 顶部 6 步工程流水线 (Ribbon)、视口悬浮视图条与右侧上下文动态属性面板 (Context Inspector) 控制器 (v3.2.0)
+ * @brief 顶部 7 步工程作业流水线 (Ribbon)、视口悬浮视图条与右侧上下文动态属性面板控制器 (v3.3.0)
  *
- * 第三阶段核心升级要点：
- *   1. 【完整的六步工程作业流水线闭环】：
- *      - 顶部 Ribbon 正式纳入第 6 步【6. 核验与交付 (`delivery`)】，点击标签即自动展开右侧专属
- *        `#inspector-task-delivery`【成果核验与行业交付工作台】；
- *   2. 【右侧上下文动态检查器全状态路由】：
- *      - 支持 `overview`、`period`、`derived_surface`、`cad_entity`、`tin_edit_task`、
- *        `grading_task`、`earthwork_task` 以及第三阶段新增的 `delivery_task` 八种上下文视图无闪烁切换；
- *   3. 【工程总览升级为六步标准化作业导引】：
- *      - 完整串联“数据导入 → 地形构网修编 → CAD 绘测 → 多级放坡 → 四大土方算量 → 剖面/热力图核验与 DXF/Excel 交付”。
+ * 第四阶段核心升级要点：
+ *   1. 【完整七步工程全过程协同流水线】：
+ *      - 新增第 6 步【6. 深化分析 (`analysis`)】，与【7. 核验与交付 (`delivery`)】协同构成企业级全流程；
+ *   2. 【右侧上下文动态检查器 9 种任务视图无缝切换】：
+ *      - 新增 `case 'analysis_task'` 专属路由，自动联动展示 `#inspector-task-analysis` 深化分析工作台
+ *        （多地层土石方剥离计量 / 场地水文排水与落水追踪 / 三维精密空间量测）；
+ *   3. 【工程总览升级为七步全流程导引】：
+ *      - 清晰引导从 `.dat`/`.sjw`/`.dxf` 多源导入到多地层结算、水文排涝与 DXF/Excel 审计交付的全部步骤。
  */
 
 import { CadPolylineEntity, computeEntityMetrics } from '../cad/cad_types';
 import { TinRenderMode } from '../shaders/terrain_tin_shader';
 import { SlotId, SurfaceSlot } from '../types/geo_protocol';
-import { EarthworkSubMode, RibbonTabId } from '../types/project_schema';
+import {
+  AdvancedAnalysisSubMode,
+  EarthworkSubMode,
+  RibbonTabId,
+} from '../types/project_schema';
 import { AppSharedContext } from './app_state';
 
 export interface InspectorControllerHooks {
@@ -52,6 +55,7 @@ export interface InspectorControllerHooks {
   onSampleCadVertexFromTin: (entityId: string, vertexIndex: number) => Promise<void>;
   onSwitchEarthworkSubMode: (mode: EarthworkSubMode) => void;
   onDisplayHistoricalEarthworkTask: (taskId: string) => void;
+  onSwitchAnalysisSubMode: (mode: AdvancedAnalysisSubMode) => void;
 }
 
 const MAX_INLINE_VERTEX_TABLE_ROWS = 120;
@@ -71,7 +75,7 @@ export class InspectorController {
   }
 
   // ============================================================================
-  // 一、顶部 6 步工程流水线 Ribbon 切换
+  // 一、顶部 7 步工程流水线 Ribbon 切换
   // ============================================================================
 
   private bindRibbonTabEvents(): void {
@@ -105,6 +109,11 @@ export class InspectorController {
           taskId: null,
           subMode: this.ctx.activeEarthworkSubMode,
         });
+      } else if (tab === 'analysis') {
+        this.ctx.setInspectorTarget({
+          kind: 'analysis_task',
+          subMode: this.ctx.activeAnalysisSubMode,
+        });
       } else if (tab === 'delivery') {
         this.ctx.setInspectorTarget({ kind: 'delivery_task' });
       }
@@ -112,7 +121,7 @@ export class InspectorController {
   }
 
   // ============================================================================
-  // 二、三维视口悬浮视图控制条（与业务逻辑完全解耦）
+  // 二、三维视口悬浮视图控制条
   // ============================================================================
 
   private bindViewportFloatingBarEvents(): void {
@@ -140,7 +149,7 @@ export class InspectorController {
       this.ctx.viewport.setViewMode('2d');
       this.syncViewModeButtons();
       this.ctx.markProjectDirty();
-      this.ctx.setStatus('已切换至 2D 正射俯视模式（北朝上，最适合 AutoCAD 绘线、拉剖面与核对热力图）');
+      this.ctx.setStatus('已切换至 2D 正射俯视模式（北朝上，最适合 AutoCAD 绘线、拉剖面与水文核查）');
     });
 
     document.getElementById('chk-show-3d-surface')?.addEventListener('change', (e) => {
@@ -315,6 +324,7 @@ export class InspectorController {
     const taskEdit = document.getElementById('inspector-task-tin-edit');
     const taskGrading = document.getElementById('inspector-task-grading');
     const taskEw = document.getElementById('inspector-task-earthwork');
+    const taskAnalysis = document.getElementById('inspector-task-analysis');
     const taskDelivery = document.getElementById('inspector-task-delivery');
 
     const showOnly = (activeId: string): void => {
@@ -322,6 +332,7 @@ export class InspectorController {
       if (taskEdit) taskEdit.style.display = activeId === 'tin_edit' ? 'block' : 'none';
       if (taskGrading) taskGrading.style.display = activeId === 'grading' ? 'block' : 'none';
       if (taskEw) taskEw.style.display = activeId === 'earthwork' ? 'block' : 'none';
+      if (taskAnalysis) taskAnalysis.style.display = activeId === 'analysis' ? 'block' : 'none';
       if (taskDelivery) taskDelivery.style.display = activeId === 'delivery' ? 'block' : 'none';
     };
 
@@ -358,13 +369,23 @@ export class InspectorController {
         return;
       }
 
+      case 'analysis_task':
+        if (target.subMode) {
+          this.hooks.onSwitchAnalysisSubMode(target.subMode);
+        }
+        if (titleEl) {
+          titleEl.textContent = this.getAnalysisModeTitle(this.ctx.activeAnalysisSubMode);
+        }
+        showOnly('analysis');
+        return;
+
       case 'delivery_task':
         if (titleEl) titleEl.textContent = '成果核验与行业交付工作台';
         showOnly('delivery');
         return;
 
       case 'overview':
-        if (titleEl) titleEl.textContent = '工程概况与六步作业导引';
+        if (titleEl) titleEl.textContent = '工程概况与七步作业导引';
         showOnly('dynamic');
         if (dynView) this.renderProjectOverviewInspector(dynView);
         return;
@@ -403,11 +424,23 @@ export class InspectorController {
     }
   }
 
+  private getAnalysisModeTitle(mode: AdvancedAnalysisSubMode): string {
+    switch (mode) {
+      case 'hydrology':
+        return '深化分析 · 场地水文排水与落水追踪';
+      case 'measure':
+        return '深化分析 · 三维空间精密量测';
+      case 'strata':
+      default:
+        return '深化分析 · 多地层土石方剥离计量';
+    }
+  }
+
   private renderProjectOverviewInspector(container: HTMLElement): void {
     const rtc = this.ctx.masterRtcOrigin;
     const rtcStr = rtc
       ? `E = ${rtc[0].toFixed(1)}, N = ${rtc[1].toFixed(1)}, H = ${rtc[2].toFixed(1)}`
-      : '尚未建立（导入首个数据文件自动锁定）';
+      : '尚未建立（导入首个数据或 DXF 自动锁定）';
 
     let totalTris = 0;
     let totalPts = 0;
@@ -445,14 +478,15 @@ export class InspectorController {
     const guide = document.createElement('div');
     guide.className = 'panel-card';
     guide.innerHTML = `
-      <h3 class="card-title">六步标准化土方工程生产闭环</h3>
+      <h3 class="card-title">七步标准化土石方工程全过程闭环</h3>
       <ol class="workflow-guide-list">
-        <li><strong>1. 工程与数据</strong>：导入多期 <code>.dat</code> 点云或 <code>.sjw</code> 三角网，自动统一主 RTC 原点并支持 <code>.geoproj</code> 原子存档。</li>
+        <li><strong>1. 工程与数据</strong>：导入多期 <code>.dat</code> 点云、<code>.sjw</code> 三角网或甲方 <code>.dxf</code> 红线图，自动统一主 RTC 原点。</li>
         <li><strong>2. 地形曲面</strong>：执行抽稀重构、外围长边裁剪、翻转边、嵌入特征线及 AutoCAD 窗选删面。</li>
-        <li><strong>3. CAD 绘测</strong>：使用 <code>PLINE</code> / <code>3DPOLY</code> / <code>POINT</code> 绘测范围线 (ROI)、路线中心线与放坡轮廓。</li>
-        <li><strong>4. 场地与放坡</strong>：配置向内/向外多级边坡与马道（支持末级自动延长求交原地面）并生成缝合地形。</li>
+        <li><strong>3. CAD 绘测</strong>：使用 <code>PLINE</code> / <code>3DPOLY</code> / <code>POINT</code> 绘测或导入 DXF 红线，一键绑定为算量范围 (ROI) 与中心线。</li>
+        <li><strong>4. 场地与放坡</strong>：配置向内/向外多级边坡与马道（末级自动延长求交原地面）并生成缝合地形。</li>
         <li><strong>5. 土方算量</strong>：内置<strong>三棱柱法</strong>、<strong>国标方格网法</strong>、<strong>横断面法</strong>与<strong>零填挖平衡标高自动试算</strong>。</li>
-        <li><strong>6. 核验与交付</strong>：拉线打开<strong>实时 2D 多期剖面窗</strong>、生成<strong>3D 红蓝高差热力图</strong>，一键导出 AutoCAD 分层 <code>.dxf</code> 图纸与审计级 <code>.xlsx</code> 计算书。</li>
+        <li><strong>6. 深化分析</strong>：执行<strong>多地层土石方剥离计量与造价核算</strong>、<strong>场地水文积水检测与落水径流追踪</strong>及<strong>三维贴地表面积精密量测</strong>。</li>
+        <li><strong>7. 核验与交付</strong>：拉线打开<strong>实时 2D 多期剖面窗</strong>、生成<strong>3D 红蓝高差热力图</strong>，一键导出 AutoCAD 分层 <code>.dxf</code> 与五表审计级 <code>.xlsx</code> 计算书。</li>
       </ol>
     `;
     container.appendChild(guide);
@@ -665,7 +699,7 @@ export class InspectorController {
         isRoi ? 'btn-cad active' : '',
         !ent.closed,
         () => this.hooks.onToggleCadRoi(ent.id),
-        '闭合多段线可设为三棱柱、方格网、平衡标高及 3D 热力图的场地范围线 (ROI)'
+        '闭合多段线可设为三棱柱、方格网、平衡标高、多地层、水文与 3D 热力图的场地范围线 (ROI)'
       );
       addActBtn(
         isAlignment ? '取消中心线' : '设中心线',

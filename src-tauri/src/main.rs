@@ -1,38 +1,26 @@
-//! GeoStudio 3D Tauri v2 桌面端后端宿主入口 (v3.2.0 — 第三阶段核验分析与行业交付闭环版)
+//! GeoStudio 3D Tauri v2 桌面端后端宿主入口 (v3.3.0 — 第四阶段模块化生产架构版)
 //!
-//! 企业级健壮性与架构能力说明：
-//!   1. 【跨平台 UTF-8 零乱码日志与全局 Rust Panic 全栈回溯】：
-//!      - Windows 平台启动即锁定标准流为 `_O_TEXT` 并通过 Win32 `WriteConsoleW` / `WriteFile`
-//!        直写中文日志，彻底免疫 MSVC UCRT Debug 断言；
-//!      - 全局捕获 Rust Panic 与 C++20 崩溃/断言日志，同步汇聚至控制台与 `logs/geostudio3d.log`。
-//!   2. 【企业级 `.geoproj` 工程文件原子防损读写】：
-//!      - `cmd_save_project_file` 先写同目录 `.tmp` 并强制 `sync_all()` 落盘，再通过 `.bak` 备份
-//!        原子替换目标 `.geoproj`，确保任意异常中断均不损毁已有工程文件。
-//!   3. 【第三阶段核验与交付闭环全量原生命令】：
-//!      - `cmd_sample_multi_period_profile`：后台线程池并发采样任意多期三角网沿指定切线的高程剖面；
-//!      - `cmd_generate_cutfill_heatmap` + `geotile://heatmap/latest`：后台并行生成紧凑 3D 填挖高差
-//!        热力网格并经自定义二进制协议以小端序 `GHTM` 零拷贝直传 WebGL2，杜绝大数组 JSON 序列化卡顿；
-//!      - `cmd_export_dxf`：后台流式导出 AutoCAD R12 分层 `.dxf` 施工图纸（含 3DFACE、首/计曲线等高线、
-//!        共享去重方格网与零填挖线、平面路线与多列排版 2D 横断面大样图集、放坡面与 CAD 矢量）；
-//!      - `cmd_export_xlsx_report`：直连 C++20 内存无截断读取全量方格网与横断面明细，基于纯 Rust
-//!        原生 OOXML 引擎原子写出审计级多工作表 `.xlsx` 土方工程计算书（自带实时 `SUM(...)` 复核公式）。
-//!   4. 【完整保留第一、二阶段全套核心引擎能力】：
-//!      - 任意多期 `.dat`/`.sjw` 点云与三角网、八叉树 LOD、AutoCAD 视锥体框选/批量删面/清网、
-//!        统一 Undo/Redo、四大土方算量引擎（三棱柱 / 国标方格网 / 横断面 / 零填挖平衡标高）及多级放坡。
+//! 模块职责清晰拆分（遵循高内聚、低耦合原则）：
+//!   - `kernel_ffi_types.rs` ：C++20 `v2.8.0` 全量 `#[repr(C)]` 内存契约与 Serde DTO；
+//!   - `kernel_ffi.rs`       ：动态库同级目录装载、符号绑定与 `SafeGeoProject` RAII 线程安全封装；
+//!   - `xlsx_exporter.rs`    ：零依赖纯 Rust 原生 OOXML 多工作表审计级 `.xlsx` 土方计算书引擎；
+//!   - `commands_advanced.rs`：第三、四阶段全部高阶核验、行业交付与深化工程分析并发 IPC 命令；
+//!   - `main.rs`（本文件）   ：跨平台 UTF-8 零乱码日志与 Panic 追踪、`.geoproj` 原子防损读写、
+//!     第一/二阶段基础测绘/构网/修编/算量/放坡命令、自定义零拷贝 `geotile://` 协议及桌面主进程引导。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod commands_advanced;
 mod kernel_ffi;
+mod kernel_ffi_types;
 mod xlsx_exporter;
 
 use kernel_ffi::{
-    DxfCadEntityInputDto, GeoBalanceElevationParams, GeoBalanceElevationSummary, GeoCameraQuery,
-    GeoDatSummary, GeoDxfExportParams, GeoDxfExportSummary, GeoEarthworkSummary, GeoGradingParams,
-    GeoGradingSummary, GeoGridEarthworkParams, GeoHeatmapParams, GeoHeatmapSummary, GeoKernelLib,
-    GeoOctreeSummary, GeoProfileSampleParams, GeoRayHitResult, GeoSectionEarthworkParams,
-    GeoSjwExportSummary, GeoSjwImportSummary, GeoSlopeStageSpec, GeoStatus, GeoTinSummary,
-    GridEarthworkFullResult, MultiPeriodProfileFullResult, SafeGeoProject,
-    SectionEarthworkFullResult,
+    GeoBalanceElevationParams, GeoBalanceElevationSummary, GeoCameraQuery, GeoDatSummary,
+    GeoEarthworkSummary, GeoGradingParams, GeoGradingSummary, GeoGridEarthworkParams, GeoKernelLib,
+    GeoOctreeSummary, GeoRayHitResult, GeoSectionEarthworkParams, GeoSjwExportSummary,
+    GeoSjwImportSummary, GeoSlopeStageSpec, GeoStatus, GeoTinSummary, GridEarthworkFullResult,
+    SafeGeoProject, SectionEarthworkFullResult,
 };
 use serde::{Deserialize, Serialize};
 use std::backtrace::Backtrace;
@@ -49,7 +37,6 @@ use tauri::http::{
     Response, StatusCode,
 };
 use tauri::State;
-use xlsx_exporter::{export_earthwork_xlsx_report, ExcelExportRequestDto, ExcelExportSummaryDto};
 
 // ==============================================================================
 // 1. 跨平台企业级双通道 UTF-8 日志与全局 Panic 诊断系统
@@ -234,7 +221,7 @@ fn init_app_logger() {
     }));
 }
 
-fn app_log(level: &str, module: &str, msg: &str) {
+pub(crate) fn app_log(level: &str, module: &str, msg: &str) {
     let ts = format_timestamp_now();
     let tid = std::thread::current().id();
     let formatted = format!("[{}] [{:<5}] [{:?}] [{}] {}\n", ts, level, tid, module, msg);
@@ -345,11 +332,11 @@ fn show_native_fatal_dialog(title: &str, message: &str) {
 }
 
 // ==============================================================================
-// 2. Tauri 应用状态与数据传输对象 (DTO)
+// 2. Tauri 共享状态与基础命令 DTO
 // ==============================================================================
 
-struct AppKernelState {
-    project: Arc<SafeGeoProject>,
+pub(crate) struct AppKernelState {
+    pub(crate) project: Arc<SafeGeoProject>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -394,7 +381,7 @@ struct GradingSummaryDto {
 }
 
 // ==============================================================================
-// 3. `.geoproj` 工程文件原子防损持久化命令
+// 3. `.geoproj` 工程文件原子防损读写与基础日志/槽位/构网/修编/算量命令
 // ==============================================================================
 
 #[tauri::command]
@@ -403,7 +390,6 @@ fn cmd_save_project_file(file_path: String, content: String) -> Result<u64, Stri
     if trimmed.is_empty() {
         return Err("保存工程失败：目标文件路径为空".to_string());
     }
-
     let target_path = PathBuf::from(trimmed);
     if let Some(parent) = target_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -454,7 +440,6 @@ fn cmd_save_project_file(file_path: String, content: String) -> Result<u64, Stri
     if had_existing {
         let _ = fs::remove_file(&bak_path);
     }
-
     app_log(
         "INFO",
         "PROJECT_IO",
@@ -492,10 +477,6 @@ fn cmd_read_project_file(file_path: String) -> Result<String, String> {
     Ok(text)
 }
 
-// ==============================================================================
-// 4. Tauri 业务命令集（涵盖第一、二、三阶段全套几何、算量、核验与出图接口）
-// ==============================================================================
-
 #[tauri::command]
 fn cmd_is_debug_mode() -> bool {
     cfg!(debug_assertions)
@@ -505,37 +486,23 @@ fn cmd_is_debug_mode() -> bool {
 fn cmd_write_frontend_log(level: String, module: String, message: String) {
     let is_important = level.eq_ignore_ascii_case("ERROR") || level.eq_ignore_ascii_case("WARN");
     if cfg!(debug_assertions) || is_important {
-        let mod_name = format!("FE:{}", module);
-        app_log(&level, &mod_name, &message);
+        app_log(&level, &format!("FE:{}", module), &message);
     }
 }
 
 #[tauri::command]
 fn cmd_create_period_slot(state: State<'_, AppKernelState>) -> Result<i32, String> {
-    let slot_id = state.project.create_period_slot().map_err(|e| {
-        app_log("ERROR", "PERIOD", &format!("分配新期数槽位失败: {}", e));
-        e
-    })?;
-    app_log("INFO", "PERIOD", &format!("动态创建新期数槽位: slot={}", slot_id));
-    Ok(slot_id)
+    state.project.create_period_slot()
 }
 
 #[tauri::command]
 fn cmd_remove_period_slot(state: State<'_, AppKernelState>, slot: i32) -> Result<(), String> {
-    app_log("INFO", "PERIOD", &format!("卸载并释放期数槽位: slot={}", slot));
-    state.project.remove_slot(slot).map_err(|e| {
-        app_log("ERROR", "PERIOD", &format!("卸载槽位 {} 失败: {}", slot, e));
-        e
-    })
+    state.project.remove_slot(slot)
 }
 
 #[tauri::command]
 fn cmd_clear_all_periods(state: State<'_, AppKernelState>) -> Result<(), String> {
-    app_log("INFO", "PERIOD", "清空工程全部期数数据");
-    state.project.clear_all_periods().map_err(|e| {
-        app_log("ERROR", "PERIOD", &format!("清空工程期数失败: {}", e));
-        e
-    })
+    state.project.clear_all_periods()
 }
 
 #[tauri::command]
@@ -550,17 +517,9 @@ async fn cmd_load_dat(
     file_path: String,
     coord_order: i32,
 ) -> Result<GeoDatSummary, String> {
-    app_log(
-        "INFO",
-        "IPC",
-        &format!(
-            "开始导入点云: slot={}, coord_order={}, path={}",
-            slot, coord_order, file_path
-        ),
-    );
     let t0 = Instant::now();
     let proj = Arc::clone(&state.project);
-    let path_for_log = file_path.clone();
+    let path_log = file_path.clone();
     let res =
         tauri::async_runtime::spawn_blocking(move || proj.load_dat(slot, &file_path, coord_order))
             .await
@@ -570,17 +529,13 @@ async fn cmd_load_dat(
             "INFO",
             "IPC",
             &format!(
-                "导入点云完成: slot={}, valid_pts={}, 耗时 {:.1} ms",
+                "导入点云完成: slot={}, pts={}, 耗时 {:.1} ms",
                 slot,
                 s.valid_points,
                 t0.elapsed().as_secs_f64() * 1000.0
             ),
         ),
-        Err(e) => app_log(
-            "ERROR",
-            "IPC",
-            &format!("导入点云失败: slot={}, path={}, 原因={}", slot, path_for_log, e),
-        ),
+        Err(e) => app_log("ERROR", "IPC", &format!("导入点云失败 ({}): {}", path_log, e)),
     }
     res
 }
@@ -593,37 +548,10 @@ async fn cmd_load_sjw(
     tile_size: Option<f64>,
 ) -> Result<GeoSjwImportSummary, String> {
     let ts = tile_size.unwrap_or(128.0);
-    app_log(
-        "INFO",
-        "SJW",
-        &format!("开始无损导入 SJW 三角网: slot={}, tile_size={}, path={}", slot, ts, file_path),
-    );
-    let t0 = Instant::now();
     let proj = Arc::clone(&state.project);
-    let path_for_log = file_path.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || proj.load_sjw(slot, &file_path, ts))
+    tauri::async_runtime::spawn_blocking(move || proj.load_sjw(slot, &file_path, ts))
         .await
-        .map_err(|e| format!("后台任务调度异常: {}", e))?;
-    match &res {
-        Ok(s) => app_log(
-            "INFO",
-            "SJW",
-            &format!(
-                "导入 SJW 完成: slot={}, valid_tris={}, unique_verts={}, tiles={}, 耗时 {:.1} ms",
-                slot,
-                s.valid_triangles,
-                s.unique_vertices,
-                s.total_tiles,
-                t0.elapsed().as_secs_f64() * 1000.0
-            ),
-        ),
-        Err(e) => app_log(
-            "ERROR",
-            "SJW",
-            &format!("导入 SJW 失败: slot={}, path={}, 原因={}", slot, path_for_log, e),
-        ),
-    }
-    res
+        .map_err(|e| format!("后台任务调度异常: {}", e))?
 }
 
 #[tauri::command]
@@ -632,36 +560,10 @@ async fn cmd_export_sjw(
     slot: i32,
     file_path: String,
 ) -> Result<GeoSjwExportSummary, String> {
-    app_log(
-        "INFO",
-        "SJW",
-        &format!("开始无损导出 SJW 三角网: slot={}, path={}", slot, file_path),
-    );
-    let t0 = Instant::now();
     let proj = Arc::clone(&state.project);
-    let path_for_log = file_path.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || proj.export_sjw(slot, &file_path))
+    tauri::async_runtime::spawn_blocking(move || proj.export_sjw(slot, &file_path))
         .await
-        .map_err(|e| format!("后台任务调度异常: {}", e))?;
-    match &res {
-        Ok(s) => app_log(
-            "INFO",
-            "SJW",
-            &format!(
-                "导出 SJW 完成: slot={}, exported_tris={}, bytes={}, 耗时 {:.1} ms",
-                slot,
-                s.exported_triangles,
-                s.bytes_written,
-                t0.elapsed().as_secs_f64() * 1000.0
-            ),
-        ),
-        Err(e) => app_log(
-            "ERROR",
-            "SJW",
-            &format!("导出 SJW 失败: slot={}, path={}, 原因={}", slot, path_for_log, e),
-        ),
-    }
-    res
+        .map_err(|e| format!("后台任务调度异常: {}", e))?
 }
 
 #[tauri::command]
@@ -670,7 +572,7 @@ async fn cmd_build_octree(
     slot: i32,
 ) -> Result<GeoOctreeSummary, String> {
     let proj = Arc::clone(&state.project);
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let params = unsafe { (proj.lib.geo_default_octree_params)() };
         let mut summary = GeoOctreeSummary::default();
         let st = unsafe {
@@ -680,11 +582,7 @@ async fn cmd_build_octree(
         Ok(summary)
     })
     .await
-    .map_err(|e| format!("后台任务调度异常: {}", e))?;
-    if let Err(ref e) = res {
-        app_log("ERROR", "OCTREE", &format!("构建八叉树失败 (slot={}): {}", slot, e));
-    }
-    res
+    .map_err(|e| format!("后台任务调度异常: {}", e))?
 }
 
 #[tauri::command]
@@ -697,15 +595,7 @@ async fn cmd_build_tin(
 ) -> Result<GeoTinSummary, String> {
     let proj = Arc::clone(&state.project);
     let max_edge = max_edge_length.unwrap_or(0.0).max(0.0);
-    app_log(
-        "INFO",
-        "TIN",
-        &format!(
-            "开始构建三角网: slot={}, decimation={}, tile_size={}, max_edge={}",
-            slot, decimation_grid_size, tile_size, max_edge
-        ),
-    );
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let mut params = unsafe { (proj.lib.geo_default_tin_params)() };
         params.decimation_grid_size = decimation_grid_size.max(0.0);
         params.tile_size = if tile_size > 1.0 { tile_size } else { 128.0 };
@@ -725,11 +615,7 @@ async fn cmd_build_tin(
         Ok(summary)
     })
     .await
-    .map_err(|e| format!("后台任务调度异常: {}", e))?;
-    if let Err(ref e) = res {
-        app_log("ERROR", "TIN", &format!("构建三角网失败 (slot={}): {}", slot, e));
-    }
-    res
+    .map_err(|e| format!("后台任务调度异常: {}", e))?
 }
 
 #[tauri::command]
@@ -742,9 +628,7 @@ fn cmd_query_visible_octree_nodes(
         return Err("视锥体裁剪平面数量必须严格为 6 个".to_string());
     }
     let mut planes = [[0.0f64; 4]; 6];
-    for i in 0..6 {
-        planes[i] = query.frustum_planes[i];
-    }
+    planes.copy_from_slice(&query.frustum_planes);
     let c_query = GeoCameraQuery {
         camera_local_pos: query.camera_local_pos,
         frustum_planes: planes,
@@ -754,7 +638,6 @@ fn cmd_query_visible_octree_nodes(
         max_point_budget: query.max_point_budget,
         enable_frustum_culling: query.enable_frustum_culling,
     };
-
     let proj = &state.project;
     let mut count: u32 = 0;
     let mut est_pts: u64 = 0;
@@ -770,7 +653,6 @@ fn cmd_query_visible_octree_nodes(
         )
     };
     proj.lib.check_status(st1)?;
-
     let mut node_ids = vec![0u32; count as usize];
     if count > 0 {
         let st2 = unsafe {
@@ -786,7 +668,6 @@ fn cmd_query_visible_octree_nodes(
         };
         proj.lib.check_status(st2)?;
     }
-
     Ok(VisibleOctreeNodesDto {
         node_ids,
         estimated_points: est_pts,
@@ -821,23 +702,13 @@ fn cmd_query_elevation(
 }
 
 #[tauri::command]
-fn cmd_get_dirty_tin_tiles(
-    state: State<'_, AppKernelState>,
-    slot: i32,
-) -> Result<Vec<u32>, String> {
+fn cmd_get_dirty_tin_tiles(state: State<'_, AppKernelState>, slot: i32) -> Result<Vec<u32>, String> {
     let proj = &state.project;
     let mut count: u32 = 0;
     let st1 = unsafe {
-        (proj.lib.geo_project_get_dirty_tin_tiles)(
-            proj.handle,
-            slot,
-            ptr::null_mut(),
-            0,
-            &mut count,
-        )
+        (proj.lib.geo_project_get_dirty_tin_tiles)(proj.handle, slot, ptr::null_mut(), 0, &mut count)
     };
     proj.lib.check_status(st1)?;
-
     let mut tiles = vec![0u32; count as usize];
     if count > 0 {
         let st2 = unsafe {
@@ -866,16 +737,13 @@ fn cmd_select_tin_triangles_frustum(
         return Err("选框视锥体裁剪平面数量必须严格为 4 个".to_string());
     }
     let mut planes = [[0.0f64; 4]; 4];
-    for i in 0..4 {
-        planes[i] = frustum_planes[i];
-    }
-    state
-        .project
-        .select_tin_triangles_frustum(slot, &planes, crossing_mode, max_results.unwrap_or(100_000))
-        .map_err(|e| {
-            app_log("ERROR", "SELECT", &format!("视锥体框选三角形失败 (slot={}): {}", slot, e));
-            e
-        })
+    planes.copy_from_slice(&frustum_planes);
+    state.project.select_tin_triangles_frustum(
+        slot,
+        &planes,
+        crossing_mode,
+        max_results.unwrap_or(100_000),
+    )
 }
 
 #[tauri::command]
@@ -884,13 +752,7 @@ fn cmd_get_tin_triangles_xyz(
     slot: i32,
     triangle_ids: Vec<u32>,
 ) -> Result<Vec<f64>, String> {
-    state
-        .project
-        .get_tin_triangles_xyz(slot, &triangle_ids)
-        .map_err(|e| {
-            app_log("ERROR", "SELECT", &format!("提取选中三角形坐标失败 (slot={}): {}", slot, e));
-            e
-        })
+    state.project.get_tin_triangles_xyz(slot, &triangle_ids)
 }
 
 #[tauri::command]
@@ -899,27 +761,12 @@ fn cmd_tin_delete_triangles(
     slot: i32,
     triangle_ids: Vec<u32>,
 ) -> Result<u32, String> {
-    app_log(
-        "INFO",
-        "ERASE",
-        &format!("批量删除三角网三角形: slot={}, count={}", slot, triangle_ids.len()),
-    );
-    state
-        .project
-        .tin_delete_triangles(slot, &triangle_ids)
-        .map_err(|e| {
-            app_log("ERROR", "ERASE", &format!("批量删除三角形失败 (slot={}): {}", slot, e));
-            e
-        })
+    state.project.tin_delete_triangles(slot, &triangle_ids)
 }
 
 #[tauri::command]
 fn cmd_tin_clear(state: State<'_, AppKernelState>, slot: i32) -> Result<(), String> {
-    app_log("INFO", "ERASE", &format!("删除整幅三角网: slot={}", slot));
-    state.project.tin_clear(slot).map_err(|e| {
-        app_log("ERROR", "ERASE", &format!("删除整幅三角网失败 (slot={}): {}", slot, e));
-        e
-    })
+    state.project.tin_clear(slot)
 }
 
 #[tauri::command]
@@ -954,18 +801,9 @@ fn cmd_tin_flip_edge(
 ) -> Result<(), String> {
     let proj = &state.project;
     let st = unsafe {
-        (proj.lib.geo_project_tin_flip_edge)(
-            proj.handle,
-            slot,
-            triangle_id,
-            edge_slot,
-            force_flip,
-        )
+        (proj.lib.geo_project_tin_flip_edge)(proj.handle, slot, triangle_id, edge_slot, force_flip)
     };
-    proj.lib.check_status(st).map_err(|e| {
-        app_log("ERROR", "EDIT", &format!("翻转边失败 (slot={}, tri={}): {}", slot, triangle_id, e));
-        e
-    })
+    proj.lib.check_status(st)
 }
 
 #[tauri::command]
@@ -979,10 +817,7 @@ fn cmd_tin_modify_vertex_z(
     let st = unsafe {
         (proj.lib.geo_project_tin_modify_vertex_z)(proj.handle, slot, vertex_id, new_local_z)
     };
-    proj.lib.check_status(st).map_err(|e| {
-        app_log("ERROR", "EDIT", &format!("修改点高程失败 (slot={}, vid={}): {}", slot, vertex_id, e));
-        e
-    })
+    proj.lib.check_status(st)
 }
 
 #[tauri::command]
@@ -1004,10 +839,7 @@ fn cmd_tin_insert_vertex(
             &mut out_vid,
         )
     };
-    proj.lib.check_status(st).map_err(|e| {
-        app_log("ERROR", "EDIT", &format!("插入新测点失败 (slot={}): {}", slot, e));
-        e
-    })?;
+    proj.lib.check_status(st)?;
     Ok(out_vid)
 }
 
@@ -1031,10 +863,7 @@ fn cmd_tin_insert_breakline(
             interpolate_z_from_tin,
         )
     };
-    proj.lib.check_status(st).map_err(|e| {
-        app_log("ERROR", "EDIT", &format!("嵌入特征线失败 (slot={}, pts={}): {}", slot, polyline.len(), e));
-        e
-    })
+    proj.lib.check_status(st)
 }
 
 #[tauri::command]
@@ -1045,10 +874,7 @@ fn cmd_tin_delete_vertex(
 ) -> Result<(), String> {
     let proj = &state.project;
     let st = unsafe { (proj.lib.geo_project_tin_delete_vertex)(proj.handle, slot, vertex_id) };
-    proj.lib.check_status(st).map_err(|e| {
-        app_log("ERROR", "EDIT", &format!("删除顶点失败 (slot={}, vid={}): {}", slot, vertex_id, e));
-        e
-    })
+    proj.lib.check_status(st)
 }
 
 #[tauri::command]
@@ -1069,24 +895,21 @@ fn cmd_tin_clip_polygon(
             keep_inside,
         )
     };
-    proj.lib.check_status(st).map_err(|e| {
-        app_log("ERROR", "EDIT", &format!("多边形裁剪失败 (slot={}, pts={}): {}", slot, polygon.len(), e));
-        e
-    })
+    proj.lib.check_status(st)
 }
 
 #[tauri::command]
 fn cmd_tin_undo(state: State<'_, AppKernelState>, slot: i32) -> Result<(), String> {
     let proj = &state.project;
-    let st = unsafe { (proj.lib.geo_project_tin_undo)(proj.handle, slot) };
-    proj.lib.check_status(st)
+    proj.lib
+        .check_status(unsafe { (proj.lib.geo_project_tin_undo)(proj.handle, slot) })
 }
 
 #[tauri::command]
 fn cmd_tin_redo(state: State<'_, AppKernelState>, slot: i32) -> Result<(), String> {
     let proj = &state.project;
-    let st = unsafe { (proj.lib.geo_project_tin_redo)(proj.handle, slot) };
-    proj.lib.check_status(st)
+    proj.lib
+        .check_status(unsafe { (proj.lib.geo_project_tin_redo)(proj.handle, slot) })
 }
 
 #[tauri::command]
@@ -1116,27 +939,16 @@ async fn cmd_compute_earthwork_exact(
     period2_slot: i32,
     roi_polygon: Vec<[f64; 3]>,
 ) -> Result<GeoEarthworkSummary, String> {
-    app_log(
-        "INFO",
-        "EARTHWORK",
-        &format!(
-            "开始精确三棱柱土方算量: slot1={}, slot2={}, roi_pts={}",
-            period1_slot,
-            period2_slot,
-            roi_polygon.len()
-        ),
-    );
     let proj = Arc::clone(&state.project);
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let flat: Vec<f64> = roi_polygon.iter().flat_map(|p| p.iter().copied()).collect();
-        let roi_ptr = if flat.is_empty() { ptr::null() } else { flat.as_ptr() };
         let mut summary = GeoEarthworkSummary::default();
         let st = unsafe {
             (proj.lib.geo_project_compute_earthwork_exact)(
                 proj.handle,
                 period1_slot,
                 period2_slot,
-                roi_ptr,
+                if flat.is_empty() { ptr::null() } else { flat.as_ptr() },
                 roi_polygon.len() as u32,
                 0,
                 &mut summary,
@@ -1146,11 +958,7 @@ async fn cmd_compute_earthwork_exact(
         Ok(summary)
     })
     .await
-    .map_err(|e| format!("后台任务调度异常: {}", e))?;
-    if let Err(ref e) = res {
-        app_log("ERROR", "EARTHWORK", &format!("精确土方算量失败: {}", e));
-    }
-    res
+    .map_err(|e| format!("后台任务调度异常: {}", e))?
 }
 
 #[tauri::command]
@@ -1162,9 +970,8 @@ async fn cmd_compute_earthwork_grid(
     roi_polygon: Vec<[f64; 3]>,
 ) -> Result<GeoEarthworkSummary, String> {
     let proj = Arc::clone(&state.project);
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let flat: Vec<f64> = roi_polygon.iter().flat_map(|p| p.iter().copied()).collect();
-        let roi_ptr = if flat.is_empty() { ptr::null() } else { flat.as_ptr() };
         let mut summary = GeoEarthworkSummary::default();
         let st = unsafe {
             (proj.lib.geo_project_compute_earthwork_grid)(
@@ -1172,7 +979,7 @@ async fn cmd_compute_earthwork_grid(
                 period1_slot,
                 period2_slot,
                 grid_step,
-                roi_ptr,
+                if flat.is_empty() { ptr::null() } else { flat.as_ptr() },
                 roi_polygon.len() as u32,
                 0,
                 &mut summary,
@@ -1182,11 +989,7 @@ async fn cmd_compute_earthwork_grid(
         Ok(summary)
     })
     .await
-    .map_err(|e| format!("后台任务调度异常: {}", e))?;
-    if let Err(ref e) = res {
-        app_log("ERROR", "EARTHWORK", &format!("网格微分土方估算失败: {}", e));
-    }
-    res
+    .map_err(|e| format!("后台任务调度异常: {}", e))?
 }
 
 #[tauri::command]
@@ -1199,24 +1002,8 @@ async fn cmd_compute_earthwork_grid_cells(
     max_detail_cells: Option<u32>,
 ) -> Result<GridEarthworkFullResult, String> {
     let detail_cap = max_detail_cells.unwrap_or(20_000).clamp(1, 250_000);
-    app_log(
-        "INFO",
-        "GRID_EW",
-        &format!(
-            "开始方格网法土方算量: slot1={}, slot2={}, cell_size={}, rot_deg={}, uniform_z={}, roi_pts={}, detail_cap={}",
-            period1_slot,
-            period2_slot,
-            params.cell_size,
-            params.rotation_deg,
-            params.use_uniform_design_elevation,
-            roi_polygon.len(),
-            detail_cap
-        ),
-    );
-
-    let t0 = Instant::now();
     let proj = Arc::clone(&state.project);
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         proj.compute_earthwork_grid_cells(
             period1_slot,
             period2_slot,
@@ -1226,27 +1013,7 @@ async fn cmd_compute_earthwork_grid_cells(
         )
     })
     .await
-    .map_err(|e| format!("方格网法后台任务调度异常: {}", e))?;
-
-    match &res {
-        Ok(r) => app_log(
-            "INFO",
-            "GRID_EW",
-            &format!(
-                "方格网法算量完成: {}x{} ({} 有效格, 回传 {} 格, 零线 {} 段) | 挖={:.2} m³, 填={:.2} m³, 耗时 {:.1} ms",
-                r.summary.grid_cols,
-                r.summary.grid_rows,
-                r.summary.valid_cell_count,
-                r.cells.len(),
-                r.zero_contours.len(),
-                r.summary.cut_volume_m3,
-                r.summary.fill_volume_m3,
-                t0.elapsed().as_secs_f64() * 1000.0
-            ),
-        ),
-        Err(e) => app_log("ERROR", "GRID_EW", &format!("方格网法算量失败: {}", e)),
-    }
-    res
+    .map_err(|e| format!("方格网法后台任务调度异常: {}", e))?
 }
 
 #[tauri::command]
@@ -1258,49 +1025,14 @@ async fn cmd_compute_earthwork_sections(
     params: GeoSectionEarthworkParams,
 ) -> Result<SectionEarthworkFullResult, String> {
     if alignment_polyline.len() < 2 {
-        return Err("横断面法中心线至少需要 2 个顶点，请先绘制并指定中心线".to_string());
+        return Err("横断面法中心线至少需要 2 个顶点".to_string());
     }
-
-    app_log(
-        "INFO",
-        "SECTION_EW",
-        &format!(
-            "开始横断面法土方算量: slot1={}, slot2={}, align_pts={}, interval={}, L/R={}/{}, step={}, method={}",
-            period1_slot,
-            period2_slot,
-            alignment_polyline.len(),
-            params.station_interval,
-            params.left_width,
-            params.right_width,
-            params.sample_step,
-            params.volume_method
-        ),
-    );
-
-    let t0 = Instant::now();
     let proj = Arc::clone(&state.project);
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         proj.compute_earthwork_sections(period1_slot, period2_slot, &alignment_polyline, &params)
     })
     .await
-    .map_err(|e| format!("横断面法后台任务调度异常: {}", e))?;
-
-    match &res {
-        Ok(r) => app_log(
-            "INFO",
-            "SECTION_EW",
-            &format!(
-                "横断面法算量完成: {} 桩号 (总长 {:.2} m) | 挖={:.2} m³, 填={:.2} m³, 耗时 {:.1} ms",
-                r.summary.station_count,
-                r.summary.total_alignment_length_m,
-                r.summary.cut_volume_m3,
-                r.summary.fill_volume_m3,
-                t0.elapsed().as_secs_f64() * 1000.0
-            ),
-        ),
-        Err(e) => app_log("ERROR", "SECTION_EW", &format!("横断面法算量失败: {}", e)),
-    }
-    res
+    .map_err(|e| format!("横断面法后台任务调度异常: {}", e))?
 }
 
 #[tauri::command]
@@ -1310,45 +1042,12 @@ async fn cmd_solve_balance_elevation(
     roi_polygon: Vec<[f64; 3]>,
     params: GeoBalanceElevationParams,
 ) -> Result<GeoBalanceElevationSummary, String> {
-    app_log(
-        "INFO",
-        "BALANCE_Z",
-        &format!(
-            "开始土方平衡标高自动试算: slot={}, roi_pts={}, ratio={}, target_net={}, tol={}",
-            terrain_slot,
-            roi_polygon.len(),
-            params.cut_to_fill_ratio,
-            params.target_net_volume_m3,
-            params.elevation_tolerance_m
-        ),
-    );
-
-    let t0 = Instant::now();
     let proj = Arc::clone(&state.project);
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         proj.solve_balance_elevation(terrain_slot, &roi_polygon, &params)
     })
     .await
-    .map_err(|e| format!("平衡标高试算后台任务调度异常: {}", e))?;
-
-    match &res {
-        Ok(s) => app_log(
-            "INFO",
-            "BALANCE_Z",
-            &format!(
-                "平衡标高试算完成: H*={:.4} m (local={:.4} m), 挖={:.2} m³, 填={:.2} m³, 残差={:.4} m³, 迭代 {} 次, 耗时 {:.1} ms",
-                s.balanced_global_z,
-                s.balanced_local_z,
-                s.cut_volume_m3,
-                s.fill_volume_m3,
-                s.residual_volume_m3,
-                s.iterations,
-                t0.elapsed().as_secs_f64() * 1000.0
-            ),
-        ),
-        Err(e) => app_log("ERROR", "BALANCE_Z", &format!("平衡标高试算失败: {}", e)),
-    }
-    res
+    .map_err(|e| format!("平衡标高试算后台任务调度异常: {}", e))?
 }
 
 #[tauri::command]
@@ -1360,25 +1059,8 @@ async fn cmd_compute_slope_grading(
     params: GeoGradingParams,
     generate_merged_terrain: bool,
 ) -> Result<GradingSummaryDto, String> {
-    app_log(
-        "INFO",
-        "GRADING",
-        &format!(
-            "开始多级放坡建模: orig_slot={}, base_pts={}, stages={}, dir={}, vmode={}, auto_daylight={}, extend_last={}, max_ext_h={}, stitch={}",
-            original_slot,
-            base_polygon.len(),
-            stages.len(),
-            params.direction,
-            params.vertical_mode,
-            params.auto_daylight_to_terrain,
-            params.extend_last_stage_to_terrain,
-            params.max_extension_height,
-            generate_merged_terrain
-        ),
-    );
-
     let proj = Arc::clone(&state.project);
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let flat_base: Vec<f64> = base_polygon.iter().flat_map(|p| p.iter().copied()).collect();
         let max_daylight_pts: u32 = 8192;
         let mut daylight_flat = vec![0.0f64; (max_daylight_pts as usize) * 3];
@@ -1415,263 +1097,11 @@ async fn cmd_compute_slope_grading(
         })
     })
     .await
-    .map_err(|e| format!("后台任务调度异常: {}", e))?;
-
-    match &res {
-        Ok(dto) => app_log(
-            "INFO",
-            "GRADING",
-            &format!(
-                "多级放坡完成: stages_used={}, converged={}, dl_pts={}, cut={:.2} m³, fill={:.2} m³, 耗时 {:.1} ms",
-                dto.base.actual_stages_used,
-                dto.base.daylight_converged,
-                dto.daylight_polyline.len(),
-                dto.base.earthwork.cut_volume_m3,
-                dto.base.earthwork.fill_volume_m3,
-                dto.base.elapsed_seconds * 1000.0
-            ),
-        ),
-        Err(e) => app_log("ERROR", "GRADING", &format!("多级放坡建模失败: {}", e)),
-    }
-
-    res
-}
-
-// ------------------------------------------------------------------------------
-// 第三阶段新增 4 个原生核验分析与行业交付命令
-// ------------------------------------------------------------------------------
-
-/// 第三阶段命令 1：沿指定折线并发采样任意多期地形高程剖面（供实时 2D 剖面对比窗核查）
-#[tauri::command]
-async fn cmd_sample_multi_period_profile(
-    state: State<'_, AppKernelState>,
-    slot_ids: Vec<i32>,
-    polyline: Vec<[f64; 3]>,
-    params: GeoProfileSampleParams,
-) -> Result<MultiPeriodProfileFullResult, String> {
-    if slot_ids.is_empty() {
-        return Err("请至少选择 1 个有效地形曲面期数执行剖面采样".to_string());
-    }
-    if polyline.len() < 2 {
-        return Err("剖面切线至少需要 2 个坐标顶点".to_string());
-    }
-
-    app_log(
-        "INFO",
-        "PROFILE",
-        &format!(
-            "开始多期实时剖面采样: slots={:?}, poly_pts={}, step={:.2}m",
-            slot_ids,
-            polyline.len(),
-            params.sample_step_m
-        ),
-    );
-    let t0 = Instant::now();
-    let proj = Arc::clone(&state.project);
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        proj.sample_multi_period_profile(&slot_ids, &polyline, &params)
-    })
-    .await
-    .map_err(|e| format!("多期剖面采样后台任务调度异常: {}", e))?;
-
-    match &res {
-        Ok(r) => app_log(
-            "INFO",
-            "PROFILE",
-            &format!(
-                "多期实时剖面采样完成: {} 期, {} 点 (全长 {:.2}m), 耗时 {:.1} ms",
-                r.summary.series_count,
-                r.summary.sample_count,
-                r.summary.total_length_m,
-                t0.elapsed().as_secs_f64() * 1000.0
-            ),
-        ),
-        Err(e) => app_log("ERROR", "PROFILE", &format!("多期实时剖面采样失败: {}", e)),
-    }
-    res
-}
-
-/// 第三阶段命令 2：后台并行生成填挖高差 3D 红蓝热力网格（随后由前端经 geotile://heatmap/latest 零拷贝拉取）
-#[tauri::command]
-async fn cmd_generate_cutfill_heatmap(
-    state: State<'_, AppKernelState>,
-    period1_slot: i32,
-    period2_slot: i32,
-    roi_polygon: Vec<[f64; 3]>,
-    params: GeoHeatmapParams,
-) -> Result<GeoHeatmapSummary, String> {
-    app_log(
-        "INFO",
-        "HEATMAP",
-        &format!(
-            "开始生成填挖高差 3D 红蓝热力图: slot1={}, slot2={}, step={}, max_cells={}, uniform_z={}, roi_pts={}",
-            period1_slot,
-            period2_slot,
-            params.grid_step_m,
-            params.max_grid_cells,
-            params.use_uniform_design_elevation,
-            roi_polygon.len()
-        ),
-    );
-    let t0 = Instant::now();
-    let proj = Arc::clone(&state.project);
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        proj.generate_cutfill_heatmap(period1_slot, period2_slot, &roi_polygon, &params)
-    })
-    .await
-    .map_err(|e| format!("3D 热力图后台任务调度异常: {}", e))?;
-
-    match &res {
-        Ok(s) => app_log(
-            "INFO",
-            "HEATMAP",
-            &format!(
-                "3D 填挖热力网格就绪: {} 顶点, {} 三角形 (步长 {:.2}m), ΔZ=[{:.2}, {:.2}]m, 耗时 {:.1} ms",
-                s.vertex_count,
-                s.triangle_count,
-                s.effective_grid_step_m,
-                s.min_delta_z_m,
-                s.max_delta_z_m,
-                t0.elapsed().as_secs_f64() * 1000.0
-            ),
-        ),
-        Err(e) => app_log("ERROR", "HEATMAP", &format!("生成 3D 热力图失败: {}", e)),
-    }
-    res
-}
-
-/// 第三阶段命令 3：后台流式原子导出 AutoCAD R12 分层 `.dxf` 工程图纸
-#[tauri::command]
-async fn cmd_export_dxf(
-    state: State<'_, AppKernelState>,
-    file_path: String,
-    base_tin_slot: i32,
-    params: GeoDxfExportParams,
-    cad_entities: Vec<DxfCadEntityInputDto>,
-) -> Result<GeoDxfExportSummary, String> {
-    if file_path.trim().is_empty() {
-        return Err("DXF 导出失败：目标文件路径为空".to_string());
-    }
-    app_log(
-        "INFO",
-        "DXF_EXPORT",
-        &format!(
-            "开始导出 AutoCAD 分层 DXF 图纸: path={}, base_slot={}, cad_entities={}",
-            file_path,
-            base_tin_slot,
-            cad_entities.len()
-        ),
-    );
-    let t0 = Instant::now();
-    let proj = Arc::clone(&state.project);
-    let path_for_log = file_path.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        proj.export_dxf(&file_path, base_tin_slot, &params, &cad_entities)
-    })
-    .await
-    .map_err(|e| format!("DXF 导出后台任务调度异常: {}", e))?;
-
-    match &res {
-        Ok(s) => app_log(
-            "INFO",
-            "DXF_EXPORT",
-            &format!(
-                "分层 DXF 导出完成: path={}, total_entities={}, faces={}, contours={}, grid_cells={}, section_sheets={}, size={:.1} KB, 耗时 {:.1} ms",
-                path_for_log,
-                s.total_entities_written,
-                s.tin_faces_written,
-                s.contour_segments_written,
-                s.grid_cells_written,
-                s.section_sheets_written,
-                (s.bytes_written as f64) / 1024.0,
-                t0.elapsed().as_secs_f64() * 1000.0
-            ),
-        ),
-        Err(e) => app_log(
-            "ERROR",
-            "DXF_EXPORT",
-            &format!("分层 DXF 导出失败: path={}, 原因={}", path_for_log, e),
-        ),
-    }
-    res
-}
-
-/// 第三阶段命令 4：后台原子导出审计级多工作表 `.xlsx` 土方工程计算书（全量无截断直连 C++20 缓存）
-#[tauri::command]
-async fn cmd_export_xlsx_report(
-    state: State<'_, AppKernelState>,
-    file_path: String,
-    request: ExcelExportRequestDto,
-) -> Result<ExcelExportSummaryDto, String> {
-    if file_path.trim().is_empty() {
-        return Err("Excel 计算书导出失败：目标文件路径为空".to_string());
-    }
-    app_log(
-        "INFO",
-        "XLSX_EXPORT",
-        &format!(
-            "开始导出审计级 .xlsx 土方计算书: path={}, periods={}, tasks={}, grid={}, section={}",
-            file_path,
-            request.periods.len(),
-            request.tasks.len(),
-            request.include_grid_sheet,
-            request.include_section_sheet
-        ),
-    );
-    let t0 = Instant::now();
-    let proj = Arc::clone(&state.project);
-    let path_for_log = file_path.clone();
-
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        // 优先从 C++20 内核实时获取权威主 RTC 原点，若尚未初始化则回退至前端传入值
-        let rtc_origin = proj
-            .get_master_rtc()
-            .ok()
-            .flatten()
-            .unwrap_or(request.master_rtc_origin);
-
-        let grid_cells = if request.include_grid_sheet {
-            proj.get_last_grid_cells_all().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let section_stations = if request.include_section_sheet {
-            proj.get_last_section_stations_all().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        export_earthwork_xlsx_report(&file_path, &request, rtc_origin, &grid_cells, &section_stations)
-    })
-    .await
-    .map_err(|e| format!("Excel 导出后台任务调度异常: {}", e))?;
-
-    match &res {
-        Ok(s) => app_log(
-            "INFO",
-            "XLSX_EXPORT",
-            &format!(
-                "审计级 .xlsx 计算书导出完成: path={}, sheets={}, grid_rows={}, section_rows={}, profile_rows={}, size={:.1} KB, 耗时 {:.1} ms",
-                path_for_log,
-                s.sheet_count,
-                s.grid_rows_written,
-                s.section_rows_written,
-                s.profile_rows_written,
-                (s.bytes_written as f64) / 1024.0,
-                t0.elapsed().as_secs_f64() * 1000.0
-            ),
-        ),
-        Err(e) => app_log(
-            "ERROR",
-            "XLSX_EXPORT",
-            &format!("导出 .xlsx 计算书失败: path={}, 原因={}", path_for_log, e),
-        ),
-    }
-    res
+    .map_err(|e| format!("后台任务调度异常: {}", e))?
 }
 
 // ==============================================================================
-// 5. Tauri 主应用启动入口与自定义零拷贝二进制协议注册
+// 4. Tauri 主应用启动入口与自定义零拷贝二进制协议注册
 // ==============================================================================
 
 fn try_run_app() -> Result<(), String> {
@@ -1683,7 +1113,7 @@ fn try_run_app() -> Result<(), String> {
     app_log(
         "INFO",
         "BOOT",
-        &format!("=== GeoStudio 3D v3.2 ({}) 核验分析与行业交付工程系统启动 ===", mode_label),
+        &format!("=== GeoStudio 3D v3.3 ({}) 深化分析与全流程土方协同系统启动 ===", mode_label),
     );
 
     let kernel_lib = Arc::new(GeoKernelLib::load_auto(|msg| {
@@ -1695,12 +1125,11 @@ fn try_run_app() -> Result<(), String> {
     let project = Arc::new(SafeGeoProject::new(kernel_lib)?);
     let protocol_project = Arc::clone(&project);
 
-    app_log("INFO", "TAURI", "正在初始化 Tauri v2 桌面窗口与 WebView2 渲染引擎...");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppKernelState { project })
         .setup(|_app| {
-            app_log("INFO", "TAURI", "主窗口与自定义二进制协议 geotile:// (点云/TIN/热力图) 就绪");
+            app_log("INFO", "TAURI", "主窗口与 geotile:// (点云/TIN/热力图) 零拷贝协议就绪");
             Ok(())
         })
         .register_uri_scheme_protocol("geotile", move |_ctx, request| {
@@ -1712,29 +1141,17 @@ fn try_run_app() -> Result<(), String> {
 
             let result: Result<Vec<u8>, String> = match segments.as_slice() {
                 ["octree", slot_str, node_str] => {
-                    let slot = slot_str
-                        .parse::<i32>()
-                        .map_err(|_| "非法期数槽位编号".to_string());
-                    let node_id = node_str
-                        .parse::<u32>()
-                        .map_err(|_| "非法八叉树节点编号".to_string());
-                    match (slot, node_id) {
+                    match (slot_str.parse::<i32>(), node_str.parse::<u32>()) {
                         (Ok(s), Ok(nid)) => protocol_project.fetch_octree_packet(s, nid),
-                        (Err(e), _) | (_, Err(e)) => Err(e),
+                        _ => Err("非法八叉树节点参数".to_string()),
                     }
                 }
                 ["tin", slot_str, tile_str] => {
-                    let slot = slot_str
-                        .parse::<i32>()
-                        .map_err(|_| "非法期数槽位编号".to_string());
-                    let tile_idx = tile_str
-                        .parse::<u32>()
-                        .map_err(|_| "非法三角网瓦片编号".to_string());
-                    match (slot, tile_idx) {
+                    match (slot_str.parse::<i32>(), tile_str.parse::<u32>()) {
                         (Ok(s), Ok(tidx)) => {
                             protocol_project.fetch_tin_tile_packet(s, tidx, clear_dirty)
                         }
-                        (Err(e), _) | (_, Err(e)) => Err(e),
+                        _ => Err("非法三角网瓦片参数".to_string()),
                     }
                 }
                 ["heatmap", _tag] => protocol_project.fetch_last_heatmap_binary(),
@@ -1798,10 +1215,15 @@ fn try_run_app() -> Result<(), String> {
             cmd_compute_earthwork_sections,
             cmd_solve_balance_elevation,
             cmd_compute_slope_grading,
-            cmd_sample_multi_period_profile,
-            cmd_generate_cutfill_heatmap,
-            cmd_export_dxf,
-            cmd_export_xlsx_report,
+            commands_advanced::cmd_sample_multi_period_profile,
+            commands_advanced::cmd_generate_cutfill_heatmap,
+            commands_advanced::cmd_export_dxf,
+            commands_advanced::cmd_export_xlsx_report,
+            commands_advanced::cmd_import_dxf,
+            commands_advanced::cmd_compute_strata_earthwork,
+            commands_advanced::cmd_analyze_hydrology,
+            commands_advanced::cmd_trace_water_drop,
+            commands_advanced::cmd_measure_polygon_surface,
         ])
         .run(tauri::generate_context!())
         .map_err(|e| format!("Tauri 桌面窗口引擎启动失败: {}", e))

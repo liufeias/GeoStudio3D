@@ -1,21 +1,22 @@
 /**
  * @file period_controller.ts
- * @brief 多期测绘数据生命周期（.dat / .sjw 导入导出）、分块 TIN 构网、拓扑修编与实时剖面拉线控制器 (v3.2.0)
+ * @brief 多期测绘数据生命周期（.dat / .sjw 导入导出）、分块 TIN 构网、拓扑修编与三维深化交互工具控制器 (v3.3.0)
  *
  * 企业级核心能力与容错设计：
  *   1. 【多期测绘数据全量统一管理】：
- *      - 支持单选/批量多选导入 `.dat` 点云与 `.sjw` 三角网，自动按导入顺序分配全局统一主 RTC 坐标原点，
- *        确保任意多期曲面在亚毫米精度下无缝叠加对比；
- *      - 支持从 `.geoproj` 工程存档无损按原样式（名称、颜色、透明度、抽稀步长、长边裁剪）批量恢复期数；
- *      - 支持对任意测绘期数或系统派生放坡曲面（放坡设计面/缝合地形）无损导出标准 `.sjw` 三角网文件。
+ *      - 支持单选/批量多选导入 `.dat` 点云与 `.sjw` 三角网，自动按导入顺序锁定或复用全局统一主 RTC 原点，
+ *        确保任意多期曲面、CAD 红线与放坡模型在亚毫米精度下无缝叠加；
+ *      - 支持从 `.geoproj` 工程存档无损按原视觉样式恢复期数，支持对任意期数或派生放坡面导出标准 `.sjw`。
  *   2. 【交互式三角网拓扑修编与统一 Undo/Redo】：
- *      - 完整覆盖对角线翻转、修改顶点高程、插入新测点、删除顶点、直接绘特征线、多边形边界裁剪、
- *        手动绘制放坡轮廓以及第三阶段新增的 **三维视口直接拉线实时剖切 (`profile-line`)**；
- *      - 每次拓扑修改后自动增量同步脏瓦片 (`syncDirtyTiles`)，全网删面/清网后自动执行全瓦片重建刷新。
- *   3. 【第三阶段 `profile-line` 实时拉线剖切交互】：
- *      - 在三维视口左键连续点击地形任意点位确定剖面折线（支持直线与多段折线），黄色橡皮筋实时贴地预览；
- *      - 右键短按或点击“完成剖切”即可将折线送入 `VerificationDeliveryController.runProfileComparison()`，
- *        毫秒级弹出 2D 多期高程剖面对比窗并与 3D 视口联动。
+ *      - 覆盖对角线翻转、修改顶点高程、插入新测点、删除顶点、直接画特征线、多边形边界裁剪、
+ *        手动绘制放坡轮廓以及第三阶段实时剖面拉线 (`profile-line`)；
+ *   3. 【第四阶段三维深化分析交互路由】：
+ *      - `water-drop`   ：落水点连续追踪模式 — 左键点击地形任意处实时沿最陡下坡追踪 RK2 连续径流轨迹
+ *        （可连续多点投放对比排水路径），右键短按或按 `Esc` 退出；
+ *      - `measure-dist` ：三维空间精密测距模式 — 左键连续拾取测点，每新增一节点即时刷新总水平距、
+ *        总空间斜距、净高差与工程坡比 `1:m`，右键短按锁定最终结果；
+ *      - `measure-area` ：三维贴地表面积量测模式 — 左键顺次拾取至少 3 个顶点围合任意凸/凹区域，
+ *        右键短按或点击提交按钮调用 C++20 引擎精确积分 3D 贴地斜表面积与地形坡度。
  */
 
 import { ViewportPickEvent } from '../renderer/geo_viewport';
@@ -42,6 +43,9 @@ export interface PeriodControllerHooks {
   onBusinessBindingsChanged: () => void;
   onClearTinSelectionAfterMutation: () => void;
   onCommitProfileLine: (polyline: Array<[number, number, number]>) => void;
+  onWaterDropClick: (localPos: [number, number, number]) => void;
+  onMeasureDistanceUpdate: (points: Array<[number, number, number]>) => void;
+  onCommitMeasureArea: (polygon: Array<[number, number, number]>) => void;
 }
 
 const TOOL_HINT_TEXT: Record<EditorToolMode, string> = {
@@ -54,6 +58,9 @@ const TOOL_HINT_TEXT: Record<EditorToolMode, string> = {
   'clip-poly': '多边形裁剪模式：左键沿地形顺次点选至少 3 个顶点构成闭合区，右键短按保留内部并裁剪外部。',
   'grading-poly': '放坡轮廓模式：左键沿地形顺次点选至少 3 个顶点构成闭合平台轮廓，右键短按设为设计轮廓。',
   'profile-line': '实时剖面拉线模式：左键在地形上点击至少 2 个点拉出剖面切线，右键短按立即打开 2D 多期剖面对比窗。',
+  'water-drop': '落水径流追踪模式：左键点击地形任意点位即时追踪水流路径（可连续多点点击），右键短按或 Esc 退出。',
+  'measure-dist': '三维空间测距模式：左键顺次点击地形测点即时读取平距/斜距/高差/坡比，右键短按结束测距。',
+  'measure-area': '三维贴地表面积模式：左键顺次点选至少 3 个顶点圈定闭合区，右键短按计算真实 3D 贴地斜表面积。',
 };
 
 export class PeriodController {
@@ -146,10 +153,10 @@ export class PeriodController {
     });
     document.getElementById('btn-cancel-poly')?.addEventListener('click', () => {
       this.switchTool('orbit');
-      this.ctx.setStatus('已取消当前折线/轮廓绘制，返回浏览模式');
+      this.ctx.setStatus('已取消当前交互草图绘制，返回浏览模式');
     });
 
-    // 全局 Esc 退出非浏览的地形交互工具（如实时剖面拉线或特征线绘制）
+    // 全局 Esc 一键退出非浏览模式（含特征线、实时剖面、落水追踪与三维量测）
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.ctx.activeTool !== 'orbit') {
         this.switchTool('orbit');
@@ -183,12 +190,14 @@ export class PeriodController {
     this.ctx.isImportBusy = true;
     const decInput = document.getElementById('num-tin-decimate') as HTMLInputElement | null;
     const edgeInput = document.getElementById('num-tin-max-edge') as HTMLInputElement | null;
-    const defaultDec = decInput && Number.isFinite(Number.parseFloat(decInput.value))
-      ? Math.max(0, Number.parseFloat(decInput.value))
-      : 0.5;
-    const defaultMaxEdge = edgeInput && Number.isFinite(Number.parseFloat(edgeInput.value))
-      ? Math.max(0, Number.parseFloat(edgeInput.value))
-      : 0.0;
+    const defaultDec =
+      decInput && Number.isFinite(Number.parseFloat(decInput.value))
+        ? Math.max(0, Number.parseFloat(decInput.value))
+        : 0.5;
+    const defaultMaxEdge =
+      edgeInput && Number.isFinite(Number.parseFloat(edgeInput.value))
+        ? Math.max(0, Number.parseFloat(edgeInput.value))
+        : 0.0;
 
     let importedCount = 0;
     try {
@@ -243,9 +252,6 @@ export class PeriodController {
     }
   }
 
-  /**
-   * 按元数据条目导入单期测绘数据（新建导入与 `.geoproj` 打开恢复共用，保证行为 100% 一致）
-   */
   public async importSavedPeriodEntry(entry: SavedPeriodEntry): Promise<SlotId> {
     const slot = await this.ctx.bridge.createPeriodSlot();
     const shortName = extractShortFileName(entry.filePath);
@@ -291,7 +297,6 @@ export class PeriodController {
         );
       }
 
-      // 构建八叉树点云索引（SJW 顶点集同样支持，容错不阻断主流程）
       let octreeSummary = null;
       try {
         octreeSummary = await this.ctx.bridge.buildOctree(slot);
@@ -301,7 +306,6 @@ export class PeriodController {
         });
       }
 
-      // 若为全工程首期数据，锁定全局主 RTC 原点并向全界面推送默认高程建议值
       const wasFirstPeriod = this.ctx.masterRtcOrigin === null;
       if (wasFirstPeriod) {
         this.ctx.masterRtcOrigin = [...datSummary.rtcOrigin];
@@ -349,7 +353,6 @@ export class PeriodController {
         this.ctx.periods.length + 1
       );
 
-      // 自动为未绑定的核心工作槽位赋默认初值
       if (this.ctx.activeEditSlot === null) {
         this.ctx.activeEditSlot = slot;
         this.ctx.viewport.setActiveInteractionSlot(slot);
@@ -374,7 +377,6 @@ export class PeriodController {
       this.ctx.viewport.rebalancePointBudgets();
       return slot;
     } catch (err) {
-      // 导入失败时回滚释放已申请的原生槽位，避免内存泄漏
       try {
         await this.ctx.bridge.removePeriodSlot(slot);
       } catch {
@@ -480,11 +482,8 @@ export class PeriodController {
       await tinMgr.syncDirtyTiles();
     }
     const p = this.ctx.findPeriodBySlot(slot);
-    if (p && tinMgr) {
-      const latestTris = tinMgr.getTotalTriangleCount();
-      if (p.tinSummary) {
-        p.tinSummary.tinTriangles = latestTris;
-      }
+    if (p && tinMgr && p.tinSummary) {
+      p.tinSummary.tinTriangles = tinMgr.getTotalTriangleCount();
     }
     this.hooks.onClearTinSelectionAfterMutation();
     await this.refreshUndoRedoButtons();
@@ -510,9 +509,7 @@ export class PeriodController {
         this.ctx.selectedCadTinSlot = fallbackSlot;
         this.hooks.onCadTinSlotUpdated(fallbackSlot);
       }
-      if (this.ctx.selectedEwBaseSlot === slot) {
-        this.ctx.selectedEwBaseSlot = fallbackSlot;
-      }
+      if (this.ctx.selectedEwBaseSlot === slot) this.ctx.selectedEwBaseSlot = fallbackSlot;
       if (this.ctx.selectedEwTargetSlot === slot) {
         this.ctx.selectedEwTargetSlot =
           this.ctx.periods.length > 1 ? this.ctx.periods[1].slot : fallbackSlot;
@@ -561,6 +558,10 @@ export class PeriodController {
     this.ctx.selectedHmBaseSlot = null;
     this.ctx.selectedHmTargetSlot = null;
     this.ctx.selectedDxfBaseSlot = null;
+    this.ctx.selectedStrataBaseSlot = null;
+    this.ctx.selectedStrataTargetSlot = null;
+    this.ctx.selectedHydroSlot = null;
+    this.ctx.selectedMeasureSlot = null;
     this.hooks.onCadTinSlotUpdated(null);
     this.switchTool('orbit');
     this.ctx.recomputeGlobalBounds();
@@ -571,7 +572,7 @@ export class PeriodController {
     await this.refreshUndoRedoButtons();
   }
 
-  private updateRtcHudDisplay(): void {
+  public updateRtcHudDisplay(): void {
     const el = document.getElementById('hud-rtc-origin');
     if (!el) return;
     if (!this.ctx.masterRtcOrigin) {
@@ -583,7 +584,7 @@ export class PeriodController {
   }
 
   // ============================================================================
-  // 三、交互式地形修编工具路由与第三阶段实时剖面拉线交互
+  // 三、交互式地形修编、实时剖面拉线、落水追踪与三维精密量测路由
   // ============================================================================
 
   public switchTool(tool: EditorToolMode): void {
@@ -594,7 +595,7 @@ export class PeriodController {
     this.ctx.draftVertices = [];
     this.ctx.viewport.updateDraftPolyline([], false);
 
-    // 仅在浏览/预选模式下启用空闲 Pickfirst 框选，防止与修编点击或拉线剖切冲突
+    // 仅在浏览/预选模式下启用空闲 Pickfirst 框选，防止与其他交互点击冲突
     this.ctx.viewport.setIdlePickfirstBoxEnabled(tool === 'orbit');
 
     document.querySelectorAll<HTMLButtonElement>('.tool-btn').forEach((btn) => {
@@ -610,7 +611,9 @@ export class PeriodController {
       tool === 'breakline' ||
       tool === 'clip-poly' ||
       tool === 'grading-poly' ||
-      tool === 'profile-line';
+      tool === 'profile-line' ||
+      tool === 'measure-dist' ||
+      tool === 'measure-area';
 
     const actionsEl = document.getElementById('poly-edit-actions');
     if (actionsEl) {
@@ -619,6 +622,8 @@ export class PeriodController {
     const commitBtn = document.getElementById('btn-commit-poly');
     if (commitBtn) {
       if (tool === 'profile-line') commitBtn.textContent = '完成并打开 2D 剖面';
+      else if (tool === 'measure-dist') commitBtn.textContent = '结束三维测距';
+      else if (tool === 'measure-area') commitBtn.textContent = '计算 3D 贴地表面积';
       else if (tool === 'grading-poly') commitBtn.textContent = '设为放坡轮廓';
       else if (tool === 'clip-poly') commitBtn.textContent = '执行多边形裁剪';
       else commitBtn.textContent = '完成并嵌入特征线';
@@ -633,12 +638,30 @@ export class PeriodController {
     const tool = this.ctx.activeTool;
     if (tool === 'orbit') return;
 
-    // 1. 折线/多边形草图类工具（含第三阶段实时剖面拉线 profile-line）
+    // 1. 第四阶段：点击落水点实时追踪 RK2 连续径流路径（支持连续多点投放）
+    if (tool === 'water-drop') {
+      if (ev.button === 2) {
+        this.switchTool('orbit');
+        this.ctx.setStatus('已退出落水径流追踪模式（历史径流线保留在 3D 视口中）');
+        return;
+      }
+      if (ev.button !== 0) return;
+      if (!ev.hit.hit) {
+        this.ctx.setStatus('请点击地形三角网有效表面以放置落水起始点');
+        return;
+      }
+      this.hooks.onWaterDropClick([...ev.hit.hitLocalPos]);
+      return;
+    }
+
+    // 2. 折线/多边形草图类工具（特征线 / 裁剪 / 放坡轮廓 / 实时剖面 / 三维测距 / 贴地表面积）
     if (
       tool === 'breakline' ||
       tool === 'clip-poly' ||
       tool === 'grading-poly' ||
-      tool === 'profile-line'
+      tool === 'profile-line' ||
+      tool === 'measure-dist' ||
+      tool === 'measure-area'
     ) {
       if (ev.button === 2) {
         await this.commitActiveDraftPolyline();
@@ -650,11 +673,27 @@ export class PeriodController {
         return;
       }
       this.ctx.draftVertices.push([...ev.hit.hitLocalPos]);
-      const closeLoop = tool === 'clip-poly' || tool === 'grading-poly';
+      const closeLoop =
+        tool === 'clip-poly' || tool === 'grading-poly' || tool === 'measure-area';
       this.ctx.viewport.updateDraftPolyline(this.ctx.draftVertices, closeLoop);
 
       const n = this.ctx.draftVertices.length;
-      if (tool === 'profile-line') {
+      if (tool === 'measure-dist') {
+        if (n >= 2) {
+          this.hooks.onMeasureDistanceUpdate(
+            this.ctx.draftVertices.map((p) => [p[0], p[1], p[2]])
+          );
+        } else {
+          this.ctx.viewport.updateMeasurementOverlay(this.ctx.draftVertices, false);
+          this.ctx.setStatus('已确定测距起点 (第 1 点)，请左键点击下一点位即时计算斜距与坡比');
+        }
+      } else if (tool === 'measure-area') {
+        this.ctx.setStatus(
+          n >= 3
+            ? `已采集面积量测第 ${n} 顶点：继续左键添加顶点，右键短按立即积分计算 3D 贴地斜表面积`
+            : `已采集第 ${n} 个面积边界点（至少需 3 点构成闭合区）`
+        );
+      } else if (tool === 'profile-line') {
         this.ctx.setStatus(
           n >= 2
             ? `已采集剖面切线第 ${n} 点：左键可继续添加折点，右键短按立即采样并打开 2D 多期剖面窗`
@@ -666,7 +705,7 @@ export class PeriodController {
       return;
     }
 
-    // 2. 单点/单边拓扑编辑工具
+    // 3. 单点/单边拓扑编辑工具
     if (ev.button !== 0 || !ev.hit.hit) return;
     const slot = this.ctx.activeEditSlot;
     if (slot === null) {
@@ -743,7 +782,26 @@ export class PeriodController {
     const tool = this.ctx.activeTool;
     const pts = this.ctx.draftVertices.map<[number, number, number]>((p) => [p[0], p[1], p[2]]);
 
-    // 1. 第三阶段实时剖面拉线提交
+    if (tool === 'measure-dist') {
+      this.switchTool('orbit');
+      if (pts.length >= 2) {
+        this.hooks.onMeasureDistanceUpdate(pts);
+      } else {
+        this.ctx.setStatus('测距节点不足 2 个，已取消');
+      }
+      return;
+    }
+
+    if (tool === 'measure-area') {
+      this.switchTool('orbit');
+      if (pts.length < 3) {
+        this.ctx.setStatus('贴地表面积量测闭合多边形至少需要 3 个顶点，已取消');
+        return;
+      }
+      this.hooks.onCommitMeasureArea(pts);
+      return;
+    }
+
     if (tool === 'profile-line') {
       this.switchTool('orbit');
       if (pts.length < 2) {
@@ -754,7 +812,6 @@ export class PeriodController {
       return;
     }
 
-    // 2. 手动绘制多级放坡基准轮廓提交
     if (tool === 'grading-poly') {
       this.switchTool('orbit');
       if (pts.length < 3) {
@@ -770,7 +827,6 @@ export class PeriodController {
       return;
     }
 
-    // 3. 嵌入特征线与多边形裁剪提交
     const slot = this.ctx.activeEditSlot;
     if (slot === null) {
       this.switchTool('orbit');

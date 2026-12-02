@@ -1,16 +1,17 @@
 /**
  * @file main.ts
- * @brief GeoStudio 3D v3.2 工程化六步闭环总控装配与启动容错入口（第三阶段核验分析与行业交付完整版）
+ * @brief GeoStudio 3D v3.3 七步全过程土石方协同系统总控装配与启动容错入口 (v3.3.0 第四阶段完整版)
  *
  * 模块化架构总览（高内聚、低耦合、严格三阶段零重入装配）：
- *   1. `AppSharedContext` (`controllers/app_state.ts`)：工程级单一真相状态中心、算量/核验缓存与全链路错误诊断总线；
+ *   1. `AppSharedContext` (`controllers/app_state.ts`)：工程级单一真相状态中心、全量分析缓存与诊断总线；
  *   2. `ProjectExplorerController` (`controllers/project_explorer_controller.ts`)：左侧唯一工程资源树；
- *   3. `InspectorController` (`controllers/inspector_controller.ts`)：6 步工程流水线 Ribbon、视口悬浮条与右侧上下文属性面板；
+ *   3. `InspectorController` (`controllers/inspector_controller.ts`)：7 步工程流水线 Ribbon、视口悬浮条与右侧检查器；
  *   4. `ProjectIoController` (`controllers/project_io_controller.ts`)：`.geoproj` v1.1 工程原子防损读写引擎；
- *   5. `PeriodController` (`controllers/period_controller.ts`)：多期 `.dat`/`.sjw` 读写、曲面拓扑修编与实时剖面拉线；
+ *   5. `PeriodController` (`controllers/period_controller.ts`)：多期 `.dat`/`.sjw` 读写、曲面修编与三维交互拾取路由；
  *   6. `CadController` (`controllers/cad_controller.ts`)：AutoCAD `SELECT`/`ERASE`/`OOPS`/`POINT`/`PLINE`/`3DPOLY` 与工程角色绑定；
- *   7. `EarthworkGradingController` (`controllers/earthwork_grading_controller.ts`)：四大土方算量（三棱柱 / 方格网 / 横断面 / 平衡标高）与多级放坡建模；
- *   8. `VerificationDeliveryController` (`controllers/verification_delivery_controller.ts`)：第三阶段多期实时 2D 剖面对比窗、3D 红蓝热力图、分层 AutoCAD `.dxf` 导出与审计级 `.xlsx` 计算书导出。
+ *   7. `EarthworkGradingController` (`controllers/earthwork_grading_controller.ts`)：四大土方算量与多级放坡建模；
+ *   8. `AdvancedAnalysisController` (`controllers/advanced_analysis_controller.ts`)：第四阶段 DXF 红线双向导入、多地层土石方剥离计量、场地水文积水/落水径流追踪与三维精密空间量测；
+ *   9. `VerificationDeliveryController` (`controllers/verification_delivery_controller.ts`)：实时 2D 多期剖面对比窗、3D 红蓝热力图、分层 AutoCAD `.dxf` 导出与五表审计级 `.xlsx` 计算书导出。
  */
 
 import {
@@ -18,6 +19,8 @@ import {
   formatErrorDetails,
   frontendLogger,
 } from './bridge/kernel_bridge';
+import { CadPolylineEntity } from './cad/cad_types';
+import { AdvancedAnalysisController } from './controllers/advanced_analysis_controller';
 import { AppSharedContext } from './controllers/app_state';
 import { CadController } from './controllers/cad_controller';
 import { EarthworkGradingController } from './controllers/earthwork_grading_controller';
@@ -27,10 +30,8 @@ import { ProjectExplorerController } from './controllers/project_explorer_contro
 import { ProjectIoController } from './controllers/project_io_controller';
 import { VerificationDeliveryController } from './controllers/verification_delivery_controller';
 import { GeoViewport3D } from './renderer/geo_viewport';
+import { DxfImportedEntityRecord, PERIOD_COLOR_PALETTE } from './types/geo_protocol';
 
-/**
- * 在应用主体尚未就绪的极端启动异常阶段，直接向控制台、界面状态栏与 Tauri 原生日志上报致命错误
- */
 function reportBootstrapFatalError(stage: string, err: unknown): void {
   const details = formatErrorDetails(err);
   const shortMsg = err instanceof Error ? err.message : String(err);
@@ -61,11 +62,25 @@ function reportBootstrapFatalError(stage: string, err: unknown): void {
   }
 }
 
+/**
+ * 按 DXF 原始图层名称计算确定性主题配色，确保同一 CAD 图层的图元视觉统一
+ */
+function pickColorForDxfLayer(layerName: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < layerName.length; ++i) {
+    hash ^= layerName.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const idx = Math.abs(hash) % PERIOD_COLOR_PALETTE.length;
+  return PERIOD_COLOR_PALETTE[idx];
+}
+
 class GeoStudioApplication {
   private readonly ctx: AppSharedContext;
   private readonly periodCtrl: PeriodController;
   private readonly cadCtrl: CadController;
   private readonly ewGradingCtrl: EarthworkGradingController;
+  private readonly advAnalysisCtrl: AdvancedAnalysisController;
   private readonly verifDelivCtrl: VerificationDeliveryController;
   private readonly explorerCtrl: ProjectExplorerController;
   private readonly inspectorCtrl: InspectorController;
@@ -86,7 +101,7 @@ class GeoStudioApplication {
     this.ctx = new AppSharedContext(bridge, viewport);
 
     // =========================================================================
-    // 阶段 A：构建全部业务控制器实例（严格零构造期回调重入副作用）
+    // 阶段 A：构建全部 9 大业务控制器实例（严格零构造期回调重入副作用）
     // =========================================================================
 
     this.cadCtrl = new CadController(this.ctx, {
@@ -107,10 +122,32 @@ class GeoStudioApplication {
       },
     });
 
+    this.advAnalysisCtrl = new AdvancedAnalysisController(this.ctx, {
+      getActiveRoiPolygon: () => this.cadCtrl.getActiveRoiPolygon(),
+      getCadEntities: () => this.cadCtrl.getEngine().getEntities(),
+      getSelectedCadEntityId: () => this.cadCtrl.getEngine().getSelectedEntityId(),
+      onImportDxfEntitiesToCad: (importedList, rtcOrigin, localMin, localMax) =>
+        this.mergeImportedDxfIntoCad(importedList, rtcOrigin, localMin, localMax),
+      onStartWaterDropTool: () => {
+        this.cadCtrl.cancelDrawingOrSelectIfActive(true);
+        this.periodCtrl.switchTool('water-drop');
+      },
+      onStartMeasureDistTool: () => {
+        this.cadCtrl.cancelDrawingOrSelectIfActive(true);
+        this.periodCtrl.switchTool('measure-dist');
+      },
+      onStartMeasureAreaTool: () => {
+        this.cadCtrl.cancelDrawingOrSelectIfActive(true);
+        this.periodCtrl.switchTool('measure-area');
+      },
+      onResetToolToOrbit: () => this.periodCtrl.switchTool('orbit'),
+    });
+
     this.periodCtrl = new PeriodController(this.ctx, {
       onMasterRtcInitialized: (midGlobalZ) => {
         this.cadCtrl.setUniformGlobalElevation(midGlobalZ);
         this.ewGradingCtrl.syncSuggestedDesignElevation(midGlobalZ);
+        this.advAnalysisCtrl.syncSuggestedDesignElevation(midGlobalZ);
         const hmDesignInp = document.getElementById('num-hm-design-z') as HTMLInputElement | null;
         if (hmDesignInp && Number.isFinite(midGlobalZ)) {
           hmDesignInp.value = midGlobalZ.toFixed(2);
@@ -130,6 +167,15 @@ class GeoStudioApplication {
       },
       onCommitProfileLine: (polyline) => {
         void this.verifDelivCtrl.runProfileComparison(polyline);
+      },
+      onWaterDropClick: (localPos) => {
+        void this.advAnalysisCtrl.handleTraceWaterDropAt(localPos);
+      },
+      onMeasureDistanceUpdate: (points) => {
+        this.advAnalysisCtrl.handleMeasureDistancePoints(points);
+      },
+      onCommitMeasureArea: (polygon) => {
+        void this.advAnalysisCtrl.handleMeasureAreaPolygon(polygon);
       },
     });
 
@@ -274,6 +320,9 @@ class GeoStudioApplication {
       onDisplayHistoricalEarthworkTask: (taskId) => {
         this.ewGradingCtrl.displayHistoricalEarthworkTask(taskId);
       },
+      onSwitchAnalysisSubMode: (mode) => {
+        this.advAnalysisCtrl.switchAnalysisSubMode(mode);
+      },
     });
 
     // =========================================================================
@@ -283,6 +332,7 @@ class GeoStudioApplication {
     this.ctx.onExplorerNeedsRefresh = () => this.explorerCtrl.render();
     this.ctx.onInspectorNeedsRefresh = () => this.inspectorCtrl.renderInspector();
     this.ctx.onRibbonTabChanged = (tab) => this.inspectorCtrl.switchRibbonTab(tab, false);
+    this.ctx.onPeriodSelectorsSynced = () => this.advAnalysisCtrl.refreshStrataLayerTinSelectors();
 
     this.installGlobalErrorHooks();
     this.bindViewportBridgeEvents();
@@ -290,6 +340,7 @@ class GeoStudioApplication {
     this.periodCtrl.bindEvents();
     this.cadCtrl.bindEvents();
     this.ewGradingCtrl.bindEvents();
+    this.advAnalysisCtrl.bindEvents();
     this.verifDelivCtrl.bindEvents();
     this.explorerCtrl.bindEvents();
     this.inspectorCtrl.bindEvents();
@@ -312,12 +363,73 @@ class GeoStudioApplication {
     });
 
     this.ctx.setStatus(
-      `系统就绪 (${bridge.backendName}) — 完整支持四大土方算量、实时 2D 剖面对比、3D 红蓝热力图及 DXF/Excel 行业交付`
+      `系统就绪 (${bridge.backendName}) — 完整支持七步土石方全流程（DXF双向读写 / 多地层剥离 / 水文积水 / 3D量测 / 核验与审计交付）`
     );
     frontendLogger.info(
       'APP',
-      () => `GeoStudio 3D v3.2 六步工程闭环系统启动完毕 | 后端: ${bridge.backendName}`
+      () => `GeoStudio 3D v3.3 七步全过程土石方系统启动完毕 | 后端: ${bridge.backendName}`
     );
+  }
+
+  /**
+   * 将 C++20 流式导入的 AutoCAD DXF 矢量记录无损并入原生 CAD 引擎，并同步初始化主 RTC 原点与视图焦点
+   */
+  private mergeImportedDxfIntoCad(
+    importedList: DxfImportedEntityRecord[],
+    rtcOrigin: [number, number, number],
+    localMin: [number, number, number],
+    localMax: [number, number, number]
+  ): number {
+    if (this.ctx.masterRtcOrigin === null) {
+      this.ctx.masterRtcOrigin = [...rtcOrigin];
+      this.periodCtrl.updateRtcHudDisplay();
+      const midGlobalZ = rtcOrigin[2] + 0.5 * (localMin[2] + localMax[2]);
+      this.cadCtrl.setUniformGlobalElevation(midGlobalZ);
+      this.ewGradingCtrl.syncSuggestedDesignElevation(midGlobalZ);
+      this.advAnalysisCtrl.syncSuggestedDesignElevation(midGlobalZ);
+    }
+
+    const baseTs = Date.now();
+    const converted: CadPolylineEntity[] = [];
+    for (let i = 0; i < importedList.length; ++i) {
+      const rec = importedList[i];
+      if (!rec.vertices || rec.vertices.length === 0) continue;
+      const kind: CadPolylineEntity['kind'] =
+        rec.kind === 0 ? 'POINT' : rec.kind === 2 ? '3DPOLY' : 'PLINE';
+
+      converted.push({
+        id: `dxf_${baseTs}_${i}_${Math.floor(Math.random() * 10000)}`,
+        name: rec.displayName || `DXF-${rec.layerName}-${i + 1}`,
+        kind,
+        closed: kind !== 'POINT' && rec.closed,
+        constantLocalZ: rec.constantLocalZ,
+        vertices: rec.vertices.map((v) => ({
+          x: v.x,
+          y: v.y,
+          z: v.z,
+          bulge: Number.isFinite(v.bulge) ? v.bulge : 0,
+        })),
+        colorHex: pickColorForDxfLayer(rec.layerName || '0'),
+        visible: true,
+        role: 'general',
+        createdAt: baseTs + i,
+      });
+    }
+
+    if (converted.length > 0) {
+      const existing = this.cadCtrl.getEntitiesSnapshot();
+      const drawCfg = this.cadCtrl.getDrawConfigSnapshot();
+      this.cadCtrl.restoreFromProject([...existing, ...converted], drawCfg);
+
+      // 若工程尚未导入点云/三角网，自动居中聚焦到刚导入的 DXF 红线范围
+      if (this.ctx.periods.length === 0) {
+        this.ctx.viewport.focusOnLocalBounds(localMin, localMax);
+      }
+    }
+
+    this.ctx.notifyExplorerChanged();
+    this.ctx.notifyInspectorChanged();
+    return converted.length;
   }
 
   private installGlobalContextMenuShield(): void {

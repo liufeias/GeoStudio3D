@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 # ==============================================================================
-# 项目名称：GeoKernelCore（三维测绘点云、多期三角网、四大土方算量、核验出图与多级放坡空间几何内核）
-# 版本：2.7.0（第三阶段：新增多期实时剖面对比、3D 填挖高差热力图与 AutoCAD 分层 DXF 导出引擎）
+# 项目名称：GeoKernelCore（三维测绘点云、多期三角网、四大土方算量、核验出图、DXF双向导入、多地层剥离与水文分析内核）
+# 版本：2.8.0（第四阶段：完成 C ABI 模块化拆分与全量深化分析引擎集成）
 # ==============================================================================
 project(GeoKernelCore
-    VERSION 2.7.0
-    DESCRIPTION "Enterprise C++20 Geospatial Point Cloud, SJW TIN, Multi-Method Earthwork, Verification & DXF Kernel"
+    VERSION 2.8.0
+    DESCRIPTION "Enterprise C++20 Geospatial Point Cloud, TIN, Earthwork, Strata, Hydrology & CAD DXF Kernel"
     LANGUAGES CXX C
 )
 
@@ -68,7 +68,7 @@ endif()
 find_package(Threads REQUIRED)
 
 # ------------------------------------------------------------------------------
-# 严格声明模块化核心几何内核头文件与实现源文件路径（含第三阶段核验与 DXF 出图模块）
+# 严格声明模块化核心几何内核头文件与实现源文件路径（含第一~四阶段全部拆分模块）
 # ------------------------------------------------------------------------------
 set(GEO_KERNEL_HEADERS
     include/geo_kernel/core_types.hpp
@@ -87,9 +87,13 @@ set(GEO_KERNEL_HEADERS
     include/geo_kernel/balance_elevation.hpp
     include/geo_kernel/verification_analysis.hpp
     include/geo_kernel/dxf_exporter.hpp
+    include/geo_kernel/dxf_importer.hpp
+    include/geo_kernel/strata_earthwork.hpp
+    include/geo_kernel/hydrology_analysis.hpp
     include/geo_kernel/slope_grading.hpp
     include/geo_kernel/geo_kernel_c_api.h
     src/slope_grading_internal.hpp
+    src/geo_kernel_c_api_internal.hpp
 )
 
 set(GEO_KERNEL_SOURCES
@@ -108,19 +112,20 @@ set(GEO_KERNEL_SOURCES
     src/balance_elevation.cpp
     src/verification_analysis.cpp
     src/dxf_exporter.cpp
+    src/dxf_importer.cpp
+    src/strata_earthwork.cpp
+    src/hydrology_analysis.cpp
     src/slope_grading_geometry.cpp
     src/slope_grading_daylight.cpp
     src/slope_grading.cpp
     src/geo_kernel_c_api.cpp
+    src/geo_kernel_c_api_advanced.cpp
 )
 
 set(GEO_BENCHMARK_SOURCES
     src/main_benchmark.cpp
 )
 
-# ------------------------------------------------------------------------------
-# 严格路径完整性预检：确保全部声明文件已提交且路径完全匹配
-# ------------------------------------------------------------------------------
 set(GEO_REQUIRED_FILES ${GEO_KERNEL_HEADERS} ${GEO_KERNEL_SOURCES})
 if(GEO_BUILD_BENCHMARK)
     list(APPEND GEO_REQUIRED_FILES ${GEO_BENCHMARK_SOURCES})
